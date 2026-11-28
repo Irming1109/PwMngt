@@ -265,6 +265,128 @@ function pwmFindEntityId(hass, deviceRef, domain, key) {
   return entity ? entity.entity_id : undefined;
 }
 
+/* ---------------------------------------------------------------------------
+ * Issue #145: a power or current sensor that stands still. On Claus's
+ * install (2026-11-28) the main panel's meter stopped reporting without
+ * going unavailable, and the power flow card kept showing its last value.
+ * Home Assistant only moves last_updated when the value (or an attribute)
+ * changes, and a real meter's reading always moves a little -- but 0 W can
+ * stand still for hours (a device switched off), and so can counters and
+ * the SoC, so only power/current sensors with a value other than 0 count.
+ * The cards keep using the value; they only mark it.
+ * ------------------------------------------------------------------------- */
+const PWM_STALE_DEFAULT_MINUTES = 5;
+const PWM_STALE_UNITS = ["W", "kW", "MW", "A", "mA"];
+// How often a card looks again -- a sensor that stands still sends no update.
+const PWM_STALE_RECHECK_MS = 30000;
+
+const PWM_STALE_TEXTS = {
+  en: { line: (name, time) => `${name}: no new value since ${time}` },
+  da: { line: (name, time) => `${name}: ingen ny værdi siden ${time}` },
+};
+
+function pwmLanguage(hass) {
+  return (
+    (hass && ((hass.locale && hass.locale.language) || hass.language)) ||
+    document.documentElement.lang ||
+    "en"
+  );
+}
+
+function pwmStaleTexts(hass) {
+  return PWM_STALE_TEXTS[String(pwmLanguage(hass)).split("-")[0]] || PWM_STALE_TEXTS.en;
+}
+
+/** The card's stale_minutes: 5 when not set, 0 (off) for anything not above 0. */
+function pwmStaleMinutes(config) {
+  const value = config && config.stale_minutes;
+  if (value === undefined || value === null || value === "") return PWM_STALE_DEFAULT_MINUTES;
+  const minutes = Number(value);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : 0;
+}
+
+/** When a power/current sensor with a value other than 0 last changed, if
+ * that is at least `minutes` ago; otherwise null. */
+function pwmStaleSince(state, minutes) {
+  if (!state || !(minutes > 0)) return null;
+  const unit = String(state.attributes.unit_of_measurement || "").trim();
+  const deviceClass = state.attributes.device_class;
+  if (deviceClass !== "power" && deviceClass !== "current" && !PWM_STALE_UNITS.includes(unit)) return null;
+  const value = parseFloat(state.state);
+  if (!Number.isFinite(value) || value === 0) return null;
+  const since = new Date(state.last_updated);
+  return Date.now() - since.getTime() >= minutes * 60000 ? since : null;
+}
+
+/** "Grid: no new value since 11:52" (the date too when it is not today). */
+function pwmStaleLine(hass, name, since) {
+  const today = since.toDateString() === new Date().toDateString();
+  const time = since.toLocaleString(pwmLanguage(hass), {
+    ...(today ? {} : { day: "numeric", month: "short" }),
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return pwmStaleTexts(hass).line(name, time);
+}
+
+/** The display name of an entity: the card's own name, else its friendly name. */
+function pwmEntityName(hass, entityId, name) {
+  const state = hass.states[entityId];
+  return name || (state && state.attributes.friendly_name) || entityId;
+}
+
+/** The lines for those of these entity ids that stand still -- also part
+ * of a card's render signature, so the card re-renders when one starts or
+ * stops standing still. */
+function pwmStaleLinesFor(hass, entityIds, minutes) {
+  return entityIds
+    .map((entityId) => {
+      const since = entityId ? pwmStaleSince(hass.states[entityId], minutes) : null;
+      return since ? pwmStaleLine(hass, pwmEntityName(hass, entityId), since) : null;
+    })
+    .filter(Boolean);
+}
+
+/** For the cards that re-render on a signature: hand them hass again every
+ * PWM_STALE_RECHECK_MS, so a sensor that has started standing still shows. */
+function pwmStartStaleRecheck(card) {
+  clearInterval(card._staleTimer);
+  card._staleTimer = setInterval(() => {
+    if (card._hass) card.hass = card._hass;
+  }, PWM_STALE_RECHECK_MS);
+}
+
+/** A warning box for a card's content, or null when nothing stands still. */
+function pwmStaleBox(lines) {
+  if (!lines.length) return null;
+  const box = document.createElement("div");
+  box.className = "pwm-stale";
+  pwmShowStaleLines(box, lines);
+  return box;
+}
+
+/** Fills a card's warning box with one line per stale sensor, hidden when there are none. */
+function pwmShowStaleLines(box, lines) {
+  box.replaceChildren(
+    ...lines.map((text) => {
+      const row = document.createElement("div");
+      const icon = document.createElement("ha-icon");
+      icon.setAttribute("icon", "mdi:alert-outline");
+      const span = document.createElement("span");
+      span.textContent = text;
+      row.append(icon, span);
+      return row;
+    })
+  );
+  box.style.display = lines.length ? "" : "none";
+}
+
+const PWM_STALE_STYLE = `
+  .pwm-stale { display:flex; flex-direction:column; gap:2px; padding:6px 8px 2px;
+               color:var(--warning-color, #ffa600); font-size:.85em; }
+  .pwm-stale div { display:flex; align-items:center; gap:6px; }
+  .pwm-stale ha-icon { --mdc-icon-size:16px; flex:none; }`;
+
 function pwmFieldDomain(field) {
   return field.type === "sensor" ? "sensor" : field.type;
 }
@@ -2700,8 +2822,19 @@ class PwMBatteryRingCard extends HTMLElement {
     return 5;
   }
 
+  // Issue #145: a sensor that stands still sends no update, so look again now and then.
+  connectedCallback() {
+    pwmStartStaleRecheck(this);
+  }
+
   disconnectedCallback() {
     this._hideTip();
+    clearInterval(this._staleTimer);
+  }
+
+  /** Issue #145: the battery's power, when it stands still. */
+  _staleLines() {
+    return pwmStaleLinesFor(this._hass, [this._ids.power], pwmStaleMinutes(this._config));
   }
 
   _language() {
@@ -2920,7 +3053,7 @@ class PwMBatteryRingCard extends HTMLElement {
       const state = this._state(name);
       return state ? `${state.state}|${JSON.stringify(state.attributes)}` : "-";
     });
-    parts.push(this._texts().title);
+    parts.push(this._texts().title, ...this._staleLines());
     return parts.join("#");
   }
 
@@ -2929,7 +3062,7 @@ class PwMBatteryRingCard extends HTMLElement {
     const root = this.shadowRoot;
     root.innerHTML = "";
     const style = document.createElement("style");
-    style.textContent = PWM_RING_CARD_STYLE;
+    style.textContent = PWM_RING_CARD_STYLE + PWM_STALE_STYLE;
     const card = document.createElement("ha-card");
     if (this._config.title) card.header = this._config.title;
     root.append(style, card);
@@ -2966,6 +3099,8 @@ class PwMBatteryRingCard extends HTMLElement {
       line.textContent = status;
       card.appendChild(line);
     }
+    const stale = pwmStaleBox(this._staleLines());
+    if (stale) card.appendChild(stale);
     this._card = card;
     this._values = { soc, minSoc, target, size, empty };
     // A rebuild (new states) keeps an open explanation open.
@@ -3185,6 +3320,21 @@ class PwMPhaseLoadCard extends HTMLElement {
     return 5;
   }
 
+  // Issue #145: a sensor that stands still sends no update, so look again now and then.
+  connectedCallback() {
+    pwmStartStaleRecheck(this);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._staleTimer);
+  }
+
+  /** Issue #145: the phases that stand still. */
+  _staleLines() {
+    const ids = PWM_PHASES.map((phase) => this._ids[phase.key]);
+    return pwmStaleLinesFor(this._hass, ids, pwmStaleMinutes(this._config));
+  }
+
   _texts() {
     const language = (this._hass.locale && this._hass.locale.language) || this._hass.language || "en";
     return PWM_PHASE_TEXTS[String(language).split("-")[0]] || PWM_PHASE_TEXTS.en;
@@ -3227,7 +3377,7 @@ class PwMPhaseLoadCard extends HTMLElement {
       const state = this._state(name);
       return state ? state.state : "-";
     });
-    parts.push(this._texts().title);
+    parts.push(this._texts().title, ...this._staleLines());
     return parts.join("#");
   }
 
@@ -3236,7 +3386,7 @@ class PwMPhaseLoadCard extends HTMLElement {
     const root = this.shadowRoot;
     root.innerHTML = "";
     const style = document.createElement("style");
-    style.textContent = PWM_PHASE_CARD_STYLE;
+    style.textContent = PWM_PHASE_CARD_STYLE + PWM_STALE_STYLE;
     const card = document.createElement("ha-card");
     if (this._config.title) card.header = this._config.title;
     root.append(style, card);
@@ -3263,6 +3413,8 @@ class PwMPhaseLoadCard extends HTMLElement {
       line.textContent = status;
       card.appendChild(line);
     }
+    const stale = pwmStaleBox(this._staleLines());
+    if (stale) card.appendChild(stale);
   }
 
   _ring(t, phases, fuse, limit) {
@@ -3396,6 +3548,7 @@ const PWM_FLOW_TEXTS = {
       background: "Background (#000, theme, transparent)",
       show_date: "Show date",
       min_power: "Min. power for flow (W)",
+      stale_minutes: "Warn when a sensor stands still (min, 0 = off)",
       entity: "Power entity (W/kW)",
       name: "Name",
       icon: "Icon",
@@ -3456,6 +3609,7 @@ const PWM_FLOW_TEXTS = {
       background: "Baggrund (#000, theme, transparent)",
       show_date: "Vis dato",
       min_power: "Min. effekt for flow (W)",
+      stale_minutes: "Advar når en sensor står stille (min, 0 = fra)",
       entity: "Effekt-entitet (W/kW)",
       name: "Navn",
       icon: "Ikon",
@@ -3626,11 +3780,22 @@ class PwMPowerFlowCard extends HTMLElement {
     // replaced -- card-mod puts its own <card-mod> element in here, and a
     // rebuild only redraws the .stage, so outside styling survives it.
     this.shadowRoot.innerHTML = `
-      <style>${PWM_FLOW_CARD_STYLE}</style>
+      <style>${PWM_FLOW_CARD_STYLE}${PWM_STALE_STYLE}</style>
       <ha-card>
         <div class="header"><span class="title"></span><span class="date"></span></div>
         <div class="stage"></div>
+        <div class="pwm-stale" style="display:none"></div>
       </ha-card>`;
+  }
+
+  // Issue #145: a sensor that stands still sends no update, so look again now and then.
+  connectedCallback() {
+    clearInterval(this._staleTimer);
+    this._staleTimer = setInterval(() => this._update(), PWM_STALE_RECHECK_MS);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._staleTimer);
   }
 
   static getConfigElement() {
@@ -4087,6 +4252,21 @@ class PwMPowerFlowCard extends HTMLElement {
     this.dispatchEvent(event);
   }
 
+  /** Issue #145: dims the circles whose sensor stands still and says so below the drawing. */
+  _markStale() {
+    const h = this._hass;
+    const minutes = pwmStaleMinutes(this._config);
+    const lines = [];
+    const mark = (node, cfg) => {
+      const since = cfg.entity ? pwmStaleSince(h.states[cfg.entity], minutes) : null;
+      node.el.classList.toggle("stale", !!since);
+      if (since) lines.push(pwmStaleLine(h, pwmEntityName(h, cfg.entity, cfg.name), since));
+    };
+    mark(this._center, this._config.center);
+    this._config.devices.forEach((d, i) => this._nodes[i] && mark(this._nodes[i], d));
+    pwmShowStaleLines(this.shadowRoot.querySelector(".pwm-stale"), lines);
+  }
+
   /** `arrow` (#121): "up"/"down"/"left"/"right" shows the power without its sign behind that arrow. */
   _fill(node, cfg, watts, language, defaultIcon, arrow) {
     const state = this._hass.states[cfg.entity];
@@ -4209,6 +4389,7 @@ class PwMPowerFlowCard extends HTMLElement {
       else if (watts < 0) towardsHouse = !towardsHouse;
       this._animate(line, this._durations, i, amount, towardsHouse);
     });
+    this._markStale();
 
     // Issue #113: the lines between solar, grid and battery, in the colour
     // of where the power comes from.
@@ -4278,6 +4459,8 @@ const PWM_FLOW_CARD_STYLE = `
   .sec-value .center .sec { font-size:calc(14cqw * var(--ts,1)); }
   .center .val { font-size:calc(14cqw * var(--ts,1)); }
   .center .name, .center .sec { font-size:calc(10cqw * var(--ts,1)); }
+  /* Issue #145: the sensor behind this circle stands still. */
+  .node.stale { border-style:dashed; opacity:.55; }
 `;
 
 pwmDefine("pwm-power-flow-card", PwMPowerFlowCard);
@@ -4296,6 +4479,7 @@ function pwmFlowGeneralSchema(t) {
     { type: "grid", name: "", schema: [
       { name: "show_date", selector: { boolean: {} } },
       { name: "min_power", selector: { number: { min: 0, max: 1000, mode: "box", unit_of_measurement: "W" } } },
+      { name: "stale_minutes", selector: { number: { min: 0, max: 1440, mode: "box", unit_of_measurement: "min" } } },
       { name: "node_size", selector: { number: { min: 12, max: 40, step: 1, mode: "slider" } } },
       { name: "center_size", selector: { number: { min: 16, max: 40, step: 1, mode: "slider" } } },
       { name: "text_size", selector: { number: { min: 50, max: 200, step: 5, mode: "slider" } } },
@@ -4452,11 +4636,11 @@ class PwMPowerFlowCardEditor extends HTMLElement {
     this.querySelector("#add").textContent = t.add;
     this.querySelector(".pwm-flow-hint").textContent = t.secondaryHint;
 
-    const generalKeys = ["title", "background", "layout", "show_date", "min_power", "node_size", "center_size",
+    const generalKeys = ["title", "background", "layout", "show_date", "min_power", "stale_minutes", "node_size", "center_size",
       "text_size", "icon_size", "flow_time", "name_on_arc", "secondary_above", "header_size", "scale", "secondary_size", "direction_display"];
     this._form(this.querySelector("#g"), pwmFlowGeneralSchema(t),
       { title: c.title, background: c.background, layout: c.layout || "column",
-        show_date: c.show_date, min_power: c.min_power,
+        show_date: c.show_date, min_power: c.min_power, stale_minutes: pwmStaleMinutes(c),
         node_size: c.node_size || 26, center_size: c.center_size || 32,
         text_size: c.text_size || 100, icon_size: c.icon_size || 100, flow_time: c.flow_time || 100,
         name_on_arc: c.name_on_arc, secondary_above: c.secondary_above,
@@ -4468,6 +4652,7 @@ class PwMPowerFlowCardEditor extends HTMLElement {
           if (v[key] === undefined || v[key] === "") delete c[key]; else c[key] = v[key];
           // Leave the defaults out of the YAML.
           if (key === "scale" && Number(c.scale) >= 100) delete c.scale;
+          if (key === "stale_minutes" && Number(c.stale_minutes) === PWM_STALE_DEFAULT_MINUTES) delete c.stale_minutes;
           if (key === "secondary_size" && c.secondary_size === "small") delete c.secondary_size;
           if (key === "direction_display" && c.direction_display === "sign") delete c.direction_display;
         });

@@ -12,7 +12,11 @@ _CHECK_INTERVAL, the first time 10 minutes after setup:
   consumption sources) -- not the seed fields, used once and cleared
   (issue #91): a Repair when its entity doesn't exist, or has been
   unavailable/unknown for _UNAVAILABLE_FOR (a Kostal can be unavailable
-  for hours at night while the inverter sleeps).
+  for hours at night while the inverter sleeps). Issue #145: also when
+  it is a power/current sensor with a value other than 0 that hasn't
+  reported for _STALE_FOR (helpers/state_helper.stands_still()) -- on
+  Claus's install the main panel's meter stood still for hours without
+  going unavailable.
 - The five fields that must be a raw, ever-increasing counter
   (_RAW_COUNTER_KEYS): a Repair when one points at a Utility Meter
   helper -- PwMngt reads them right after its reset and books ~0.
@@ -67,6 +71,7 @@ from .const import (
     ENTITY_KEY_SEED_PURCHASE_PRICE_REAL,
     ENTITY_KEY_SEED_PURCHASE_PRICE_REAL_WITHOUT_PV,
 )
+from .helpers.state_helper import stands_still
 from .inverter.control import ISSUE_INVERTER_CONTROL_OFF, inverter_writer
 from .properties import charger_properties, pv_properties
 
@@ -76,6 +81,7 @@ LOGGER = logging.getLogger(__name__)
 # restart before every integration's entities exist.
 _CHECK_INTERVAL = timedelta(minutes=10)
 _UNAVAILABLE_FOR = timedelta(hours=12)
+_STALE_FOR = timedelta(minutes=30)
 
 _SEED_KEYS = frozenset(
     {
@@ -107,6 +113,7 @@ _STROMLIGNING_RECOMMENDED = (("sensor", "production_price_ex_vat"),)
 # Repair translation keys (strings.json "issues").
 ISSUE_FIELD_MISSING = "field_missing"
 ISSUE_FIELD_UNAVAILABLE = "field_unavailable"
+ISSUE_FIELD_STALE = "field_stale"
 ISSUE_FIELD_UTILITY_METER = "field_utility_meter"
 ISSUE_STROMLIGNING_REQUIRED = "stromligning_entity_required"
 ISSUE_STROMLIGNING_RECOMMENDED = "stromligning_entity_recommended"
@@ -207,6 +214,8 @@ class _ConfigCheck:
                 self._no_state_since.get(field.entity_id),
                 now,
             )
+            if problem is None and stands_still(state, _STALE_FOR, now):
+                problem = ISSUE_FIELD_STALE
             if problem is None and field.issue_key in _RAW_COUNTER_KEYS and entry is not None:
                 if entry.platform == _UTILITY_METER_PLATFORM:
                     problem = ISSUE_FIELD_UTILITY_METER

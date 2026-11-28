@@ -98,6 +98,9 @@ fuse rule for the automatic and the manual charge (fuse_check()):
 - A phase sensor picked in the wizard that can't be read blocks the grid
   charge ("internal"); before, it read as 0 A -- all the room there is.
   It going unavailable during a charge runs the fuse check at once.
+  Issue #145 (Claus 2026-11-28): so does one that has stood still for
+  _FUSE_STALE_FOR (helpers/state_helper.stands_still()) -- a frozen meter
+  could hide an overload; last_fuse_check's "stale" names those phases.
 - Every command change it makes carries what the check read and decided
   as battery_command's last_fuse_check attribute (select.py).
 - Issue #116 (Claus 2026-11-23): a level above the running one needs
@@ -181,7 +184,7 @@ from ..const import (
     ENTITY_KEY_MAIN_FUSE_LOAD_L2,
     ENTITY_KEY_MAIN_FUSE_LOAD_L3,
 )
-from ..helpers.state_helper import read_float_state
+from ..helpers.state_helper import read_float_state, stands_still
 from ..properties import hub_properties, pv_properties
 from ..select import (
     ATTR_MANUAL_CHARGE,
@@ -248,6 +251,9 @@ _HOURLY_SECOND_DELAY_SECONDS = 30
 # Fuse-overload trigger: at most 1 run/minute (Node-RED: delay node,
 # pauseType "rate", rate 1/minute, drop=true).
 _FUSE_RATE_LIMIT_SECONDS = 60
+# Issue #145: a phase sensor without a new value for this long reads as
+# unreadable -- the same 5 minutes the cards warn after.
+_FUSE_STALE_FOR = timedelta(minutes=5)
 
 # DIFF (issue #15, Claus 2026-11-03): after the fuse has forced a lower
 # level, wait this long before going up again -- see module docstring.
@@ -732,6 +738,8 @@ class PwMngtBatteryChargeLevelController:
         self._fuse_entity_ids = [
             entity_id for entity_id in self._fuse_entity_ids_by_phase if entity_id
         ]
+        # Issue #145: the phases the last read found standing still.
+        self._fuse_stale: list[bool] = [False, False, False]
         self._unsubscribers: list = []
         self._pending_hourly_run: Any = None
         self._pending_fuse_run: Any = None
@@ -850,6 +858,10 @@ class PwMngtBatteryChargeLevelController:
         # stops it too (the run reads it as unreadable).
         if load is not None and load < _FUSE_OVERLOAD_THRESHOLD:
             return
+        self._run_fuse_check_if_charging()
+
+    def _run_fuse_check_if_charging(self) -> None:
+        """The fuse check during a grid charge, at most once a minute."""
         if not currently_charging(self._read_battery_command()):
             return
         if (
@@ -900,7 +912,18 @@ class PwMngtBatteryChargeLevelController:
             self._run_manual_charge(manual_charge)
         else:
             self._manual_idle_since = None
+            # Issue #145: a phase that stands still sends no event, so the
+            # fuse trigger never sees it -- look for it here instead.
+            if self._fuse_phase_stands_still():
+                self._run_fuse_check_if_charging()
         self._check_charge_response()
+
+    def _fuse_phase_stands_still(self) -> bool:
+        now = dt_util.utcnow()
+        return any(
+            stands_still(self.hass.states.get(entity_id), _FUSE_STALE_FOR, now)
+            for entity_id in self._fuse_entity_ids
+        )
 
     # -- runs ----------------------------------------------------------------
 
@@ -972,6 +995,7 @@ class PwMngtBatteryChargeLevelController:
                 inputs.battery_charge_power,
                 check,
                 result,
+                stale=self._stale_phases(),
                 night_plan=night_plan,
                 soc=inputs.battery_soc,
                 target=battery_target,
@@ -1040,6 +1064,7 @@ class PwMngtBatteryChargeLevelController:
                 inputs.battery_charge_power,
                 manual_fuse_check(inputs),
                 result,
+                stale=self._stale_phases(),
                 requested=requested,
             ),
         )
@@ -1421,9 +1446,20 @@ class PwMngtBatteryChargeLevelController:
         #101: None when the picked sensor can't be read -- before, that
         read as 0 A (all the room in the world) and could start a charge."""
         entity_id = self._fuse_entity_ids_by_phase[phase_index]
+        self._fuse_stale[phase_index] = False
         if not entity_id:
             return 0.0
-        return read_float_state(self.hass.states.get(entity_id))
+        state = self.hass.states.get(entity_id)
+        # Issue #145: a frozen value could hide an overload.
+        if stands_still(state, _FUSE_STALE_FOR, dt_util.utcnow()):
+            self._fuse_stale[phase_index] = True
+            return None
+        return read_float_state(state)
+
+    def _stale_phases(self) -> list[str]:
+        """Issue #145: last_fuse_check's "stale" -- the phases read as
+        unreadable because they stood still."""
+        return [f"L{index + 1}" for index, stale in enumerate(self._fuse_stale) if stale]
 
     def _read_grid_charge_power(self) -> float:
         """W the battery is charging with while a charge_now_* command is

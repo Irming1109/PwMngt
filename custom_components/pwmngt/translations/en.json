@@ -326,6 +326,10 @@
       "title": "PwMngt: the sensor for \"{field}\" has been unavailable for 12 hours",
       "description": "PwMngt's field **{field}** points at `{entity_id}`, which has been unavailable for at least 12 hours. PwMngt calculates without it, so the numbers that depend on it are wrong or stand still.\n\nCheck the integration behind the sensor, or pick another sensor in PwMngt's options (Settings -> Devices & services -> PwMngt -> Configure). This warning clears itself once the sensor works again."
     },
+    "field_stale": {
+      "title": "PwMngt: the sensor for \"{field}\" has stood still for 30 minutes",
+      "description": "PwMngt's field **{field}** points at `{entity_id}`, which has not reported a new value for at least 30 minutes, although it shows power. A meter that has stopped reporting often keeps its last value without becoming unavailable, so PwMngt calculates with an old number.\n\nCheck the meter and the integration behind the sensor (power, Wi-Fi, connection). This warning clears itself once the sensor reports again."
+    },
     "field_utility_meter": {
       "title": "PwMngt: \"{field}\" points at a Utility Meter",
       "description": "PwMngt's field **{field}** points at `{entity_id}`, a Utility Meter helper. This field must be a raw counter that never resets: PwMngt reads it just after the top of the hour, takes the meter's reset for a new counter and books the hour as about 0 kWh.\n\nPick the underlying total counter instead in PwMngt's options (Settings -> Devices & services -> PwMngt -> Configure). This warning clears itself once the field is changed."

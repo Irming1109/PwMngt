@@ -439,6 +439,10 @@
       "title": "PwMngt: sensoren til \"{field}\" har været utilgængelig i 12 timer",
       "description": "PwMngt's felt **{field}** peger på `{entity_id}`, som har været utilgængelig i mindst 12 timer. PwMngt regner videre uden den, så de tal, der afhænger af den, er forkerte eller står stille.\n\nTjek integrationen bag sensoren, eller vælg en anden sensor i PwMngt's indstillinger (Indstillinger -> Enheder og tjenester -> PwMngt -> Konfigurer). Advarslen forsvinder af sig selv, når sensoren virker igen."
     },
+    "field_stale": {
+      "title": "PwMngt: sensoren til \"{field}\" har stået stille i 30 minutter",
+      "description": "PwMngt's felt **{field}** peger på `{entity_id}`, som ikke har meldt en ny værdi i mindst 30 minutter, selv om den viser effekt. En måler, der er holdt op med at melde, beholder ofte sin sidste værdi uden at blive utilgængelig, så PwMngt regner med et gammelt tal.\n\nTjek måleren og integrationen bag sensoren (strøm, wifi, forbindelse). Advarslen forsvinder af sig selv, når sensoren melder igen."
+    },
     "field_utility_meter": {
       "title": "PwMngt: \"{field}\" peger på en forbrugsmåler (Utility Meter)",
       "description": "PwMngt's felt **{field}** peger på `{entity_id}`, en Utility Meter-hjælper. Feltet skal være en rå tæller, der aldrig nulstilles: PwMngt læser den lige efter hel time, tager målerens nulstilling for en ny tæller og bogfører timen som ca. 0 kWh.\n\nVælg i stedet den samlede tæller bag måleren i PwMngt's indstillinger (Indstillinger -> Enheder og tjenester -> PwMngt -> Konfigurer). Advarslen forsvinder af sig selv, når feltet er rettet."
