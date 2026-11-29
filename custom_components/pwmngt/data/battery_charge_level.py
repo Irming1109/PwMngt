@@ -161,6 +161,22 @@ battery card, cleared by the next charge that works. Not once the target
 (or, manual, 95 %) is reached, nor while Battery power is missing. On
 2026-11-05 Rene's Kostal ignored its charge relays all night after a deep
 discharge, and nobody knew before the morning.
+Issue #146 (Claus 2026-11-29): when its pause is over, the watchdog only
+sends the command again while that charge is still wanted -- the target
+not reached, and for an automatic charge still a "yes_today" plan or one
+of today's charge hours. It also doesn't count within
+_WATCHDOG_TAPER_POINTS of the target, where the battery tapers off by
+itself. On Torsten's Kostal the battery tapered to ~970 W at 99 %, the
+watchdog paused at 05:15, the target was reached at 05:17 while the
+command was "internal" (nothing to stop), and the resend then left
+"charge_now_75" standing all day.
+
+New in PwMngt (issue #146): a safety net. An automatic charge_now_*
+command (no manual charge) with no plan behind it -- battery_charge_status
+isn't "yes_today" and the hour isn't one of today's charge hours -- for
+_UNPLANNED_CHARGE_STOP_SECONDS is stopped ("internal"). This also covers a
+restart that restores an old charge command. The wait lets a plan that is
+being recalculated settle first.
 """
 
 from __future__ import annotations
@@ -313,6 +329,12 @@ _WATCHDOG_MAX_RETRIES = 3
 _WATCHDOG_MIN_SHARE = 0.30
 _WATCHDOG_MIN_W = 300.0
 _WATCHDOG_ISSUE_ID = "charge_not_responding"
+# Issue #146: this close to the target (SoC points) the battery tapers off
+# by itself -- the watchdog doesn't count it as not charging.
+_WATCHDOG_TAPER_POINTS = 2.0
+# Issue #146: an automatic charge command with no plan behind it for this
+# long is stopped -- see module docstring.
+_UNPLANNED_CHARGE_STOP_SECONDS = 5 * 60
 # Manual levels, highest first, for stepping down from the chosen one.
 _MANUAL_LEVELS = (100, 75, 50, 25)
 # "Bestem ladeeffekt"'s levels, highest first (Node-RED: no 100 %).
@@ -756,6 +778,8 @@ class PwMngtBatteryChargeLevelController:
         self._watch_resend: str | None = None
         self._watch_manual = False
         self._watch_failed = False
+        # Issue #146: since when a charge command has had no plan behind it.
+        self._unplanned_since = None
         # Issue #75: (date, SoC) when today's first charge hour started.
         self._today_charge_start: tuple[str, float] | None = None
 
@@ -916,7 +940,41 @@ class PwMngtBatteryChargeLevelController:
             # fuse trigger never sees it -- look for it here instead.
             if self._fuse_phase_stands_still():
                 self._run_fuse_check_if_charging()
+            self._stop_unplanned_charge()
         self._check_charge_response()
+
+    def _charge_planned_now(self) -> bool:
+        """A "yes_today" plan, or one of today's charge hours (issue #75)."""
+        return (
+            self._read_charge_status() == _STATUS_YES_TODAY
+            or dt_util.now().hour in self._today_charge_hours()
+        )
+
+    def _stop_unplanned_charge(self) -> None:
+        """Issue #146 (see module docstring): stop an automatic charge
+        command that has had no plan behind it for a while."""
+        if (
+            self._watchdog_paused()
+            or pv_properties.is_battery_mode_manual(self.hass, self._entry)
+            or not currently_charging(self._read_battery_command())
+            or self._charge_planned_now()
+        ):
+            self._unplanned_since = None
+            return
+        now = dt_util.utcnow()
+        if self._unplanned_since is None:
+            self._unplanned_since = now
+            return
+        if (now - self._unplanned_since).total_seconds() < _UNPLANNED_CHARGE_STOP_SECONDS:
+            return
+        self._unplanned_since = None
+        LOGGER.warning(
+            "PwMngt: %s without a charge plan (status %s) -- stopping it",
+            self._read_battery_command(),
+            self._read_charge_status() or "unknown",
+        )
+        self._today_charge_start = None
+        self._apply_result(_COMMAND_INTERNAL)
 
     def _fuse_phase_stands_still(self) -> bool:
         now = dt_util.utcnow()
@@ -1128,6 +1186,15 @@ class PwMngtBatteryChargeLevelController:
             self._watch_pause_until = None
             self._watch_resend = None
             self._watch_since = now
+            reason = self._resend_unwanted_reason(manual)
+            if reason is not None:
+                # Issue #146: the charge ended during the pause -- it stays
+                # at "internal", and the next charge starts the count over.
+                LOGGER.info("PwMngt: charge watchdog -- not sending %s again: %s", option, reason)
+                self._watch_since = None
+                self._watch_retries = 0
+                self._publish_watchdog()
+                return
             LOGGER.info("PwMngt: charge watchdog -- sending %s again", option)
             self._send_watchdog_command(option, manual)
             self._publish_watchdog()
@@ -1146,7 +1213,7 @@ class PwMngtBatteryChargeLevelController:
         if self._watch_since is None:
             self._watch_since = command.last_changed
 
-        if self._charge_target_reached():
+        if self._charge_target_reached(_WATCHDOG_TAPER_POINTS):
             return
         power = self._read_battery_power()
         if power is None:
@@ -1195,15 +1262,29 @@ class PwMngtBatteryChargeLevelController:
             )
             self._publish_watchdog()
 
-    def _charge_target_reached(self) -> bool:
-        """The battery stops charging by itself here -- not a fault."""
+    def _charge_target_reached(self, margin: float = 0.0) -> bool:
+        """The battery stops charging by itself here -- not a fault.
+        margin: SoC points below the target that count as reached already
+        (issue #146: the battery tapers off before it is full)."""
         soc = self._read_soc()
         if soc is None:
             return False
         if self._read_manual_charge() is not None:
-            return soc >= min(self._read_manual_charge_target(), _MANUAL_IDLE_STOP_MIN_SOC)
-        target = self._read_target()
-        return target is not None and soc >= target
+            target = min(self._read_manual_charge_target(), _MANUAL_IDLE_STOP_MIN_SOC)
+        elif dt_util.now().hour in self._today_charge_hours():
+            target = self._today_charge_target()
+        else:
+            target = self._read_target()
+        return target is not None and soc >= target - margin
+
+    def _resend_unwanted_reason(self, manual: bool) -> str | None:
+        """Issue #146: why the paused charge command must not be sent again,
+        None when it is still wanted."""
+        if self._charge_target_reached():
+            return "target reached"
+        if not manual and not self._charge_planned_now():
+            return "no charge plan any more"
+        return None
 
     def _send_watchdog_command(self, option: str | None, manual: bool) -> None:
         """A manual charge keeps its flag (issue #17): its own signal."""
