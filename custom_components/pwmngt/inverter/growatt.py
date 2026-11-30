@@ -35,12 +35,14 @@ is checked: under a remote command "released" is wrong, after PwMngt's
 own release charge/discharge/armed_idle is (other states, unknown and
 unavailable don't count). Wrong for VPP_MISMATCH_SECONDS (and at least
 that long after the last mode write) -> the command is sent again, at
-most MAX_RESENDS times per command since each costs an EEPROM write;
-then a warning and a Repair, cleared when the state is right again.
+most MAX_RESENDS times per command since each costs an EEPROM write
+(counted per command, also when the inverter follows in between); then a
+warning and a Repair, cleared when the state is right again.
 Under hold, the remote power number itself is also compared with the
 power PwMngt wrote, and put right when it differs (no EEPROM write; at
 most MAX_POWER_CORRECTIONS in a row, so a number that rounds or clamps
-the value isn't written every 31 s).
+the value isn't written every 31 s) -- and not until 31 s after the
+number's own last change, since a write by hand starts the lockout too.
 
 DIFF: Node-RED uses a fixed 150 W per Growatt-% (15 kW / 100); PwMngt
 takes 1 % of "Solar inverter max AC output", as data/battery_hold.py does
@@ -67,6 +69,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.util import dt as dt_util
 
 from ..const import CONF_ENTITY_MAP, DOMAIN, ENTITY_KEY_GROWATT_REMOTE_POWER
 from ..helpers.state_helper import read_float_state
@@ -221,6 +224,15 @@ class GrowattWriter(InverterWriter):
         value = self._read(pv_properties.battery_max_charge_effect_entity_id(self.hass, self.entry))
         return value if value else DEFAULT_MAX_CHARGE_W
 
+    def _foreign_power_write_wait(self) -> float:
+        """Seconds until a write to the remote power number is allowed after
+        its last change, measured from the number's own last_changed."""
+        state = self.hass.states.get(self._power_entity_id) if self._power_entity_id else None
+        if state is None:
+            return 0.0
+        elapsed = (dt_util.utcnow() - state.last_changed).total_seconds()
+        return max(0.0, LOCKOUT_SECONDS - elapsed)
+
     def _hold_power_w(self) -> float | None:
         return self._read(pv_properties.battery_hold_power_entity_id(self.hass, self.entry))
 
@@ -314,9 +326,12 @@ class GrowattWriter(InverterWriter):
         if not vpp_mismatch(self._remote_expected, vpp_state):
             self._mismatch_since = None
             if vpp_state in VPP_REMOTE_STATES or vpp_state == VPP_RELEASED:
-                if self._resends or self._vpp_issue_raised:
+                if self._vpp_issue_raised:
                     LOGGER.info("Growatt: VPP Control State follows %s again (%s)", command, vpp_state)
-                self._resends = 0
+                # The resends are NOT reset here, only by a new command:
+                # something that keeps releasing the inverter (another
+                # automation) would otherwise get an EEPROM write every
+                # 3 min without end (seen in Claus's test 2026-11-30).
                 self._clear_vpp_issue()
             return None
 
@@ -437,6 +452,11 @@ class GrowattWriter(InverterWriter):
         # The lockout also gives a fresh write time to show in the number
         # before it is compared again.
         wait = self._wait(REGISTER_POWER)
+        if correcting:
+            # A change PwMngt didn't make (by hand, another automation)
+            # starts growatt_modbus' lockout too -- writing before it ends
+            # is rejected ("Rate limit: Register 30409 write blocked").
+            wait = max(wait, self._foreign_power_write_wait())
         if wait > 0:
             self.schedule_check(wait)
             return
