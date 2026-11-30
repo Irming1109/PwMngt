@@ -360,7 +360,11 @@
     },
     "kostal_relay_unavailable": {
       "title": "A Kostal relay is unavailable",
-      "description": "These relays for the battery control have been unavailable for 3 minutes: {entities}.\n\nWhile a relay is unavailable PwMngt can't switch it, so the inverter may run the wrong battery command. Check the device (power, Wi-Fi). This warning clears itself when the relay is back."
+      "description": "These relays for the battery control have been unavailable for 3 minutes: {entities}.\n\nWhile a relay is unavailable PwMngt can't switch it, so the inverter may run the wrong battery command. Meanwhile PwMngt holds the battery's min SoC at the level it had when the relay went missing, so the battery can't be emptied through a relay that may be stuck on (it can still be charged). Check the device (power, Wi-Fi). This warning and the lock clear themselves when the relay is back."
+    },
+    "kostal_unexpected_discharge": {
+      "title": "The battery discharges into the grid without a command",
+      "description": "The battery command is \"{command}\", but the battery has sent about {power} W into the grid for 2 minutes. PwMngt has locked the battery's min SoC at its level, so it can't be emptied.\n\nCheck the relays ({entities}) -- one may be on although Home Assistant shows it off -- and the inverter's table for the digital inputs. Then turn \"Inverter control\" off and on again to release the lock (a restart of Home Assistant releases it too)."
     },
     "growatt_vpp_not_following": {
       "title": "The Growatt doesn't follow the battery command",

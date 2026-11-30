@@ -44,6 +44,26 @@ only notifies when a relay has been neither on nor off for 3 minutes --
 here also a Repair (RELAY_UNAVAILABLE_SECONDS); checking the combination
 itself is new in PwMngt.
 
+Issue #147 (Kasper's HA 2026-11-30: relay 4 unavailable, the battery
+emptied 3 kW into the grid under "internal" once min SoC went down) --
+two safety locks on min SoC, the one thing PwMngt can still set when it
+can't trust the relays. While either stands, min SoC is held at the SoC
+the battery had when it started (rounded up, and raised in steps of
+LOCK_RAISE_POINTS when it is charged meanwhile), so the battery can't
+discharge -- not into the house either -- but can still be charged:
+- A relay unreadable for RELAY_LOCK_SECONDS: it may be stuck on, and
+  PwMngt can't switch it. Released once all relays can be read and stand
+  as the command wants.
+- The battery sends more than UNEXPECTED_DISCHARGE_W into the grid for
+  UNEXPECTED_DISCHARGE_SECONDS while the command doesn't discharge (no
+  relays on) -- e.g. a relay that is on although Home Assistant shows it
+  off. A Repair; the lock stands until "Inverter control" is turned off
+  (or Home Assistant restarts), since a locked battery can't show whether
+  the cause has gone.
+Switching other relays to "neutralise" one that can't be read is
+deliberately not done: with the wrong guess the combination becomes a
+grid charge. No Node-RED counterpart.
+
 Node-RED sensor -> PwMngt:
 | Node-RED                                       | PwMngt (wizard field)        |
 |------------------------------------------------|------------------------------|
@@ -57,6 +77,7 @@ Node-RED sensor -> PwMngt:
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass
 
@@ -72,6 +93,7 @@ from ..const import (
     ENTITY_KEYS_KOSTAL_RELAYS,
 )
 from ..helpers.state_helper import read_float_state
+from ..properties import pv_properties
 from .writer import COMMAND_INTERNAL, InverterWriter
 
 LOGGER = logging.getLogger(__name__)
@@ -86,6 +108,17 @@ MAX_CORRECTIONS = 3
 RELAY_UNAVAILABLE_SECONDS = 3 * 60.0
 ISSUE_RELAYS_NOT_FOLLOWING = "kostal_relays_not_following"
 ISSUE_RELAY_UNAVAILABLE = "kostal_relay_unavailable"
+
+# Issue #147 -- see the module docstring. A relay that is unknown for a
+# moment while Home Assistant starts doesn't lock (one min SoC write
+# fewer); 30 s at full discharge is about 1 % of a battery.
+RELAY_LOCK_SECONDS = 30.0
+LOCK_RAISE_POINTS = 10.0
+UNEXPECTED_DISCHARGE_W = 500.0
+UNEXPECTED_DISCHARGE_SECONDS = 2 * 60.0
+ISSUE_UNEXPECTED_DISCHARGE = "kostal_unexpected_discharge"
+LOCK_RELAY_UNREADABLE = "relay unavailable"
+LOCK_UNEXPECTED_DISCHARGE = "discharge without command"
 
 _UNREADABLE_STATES = (None, STATE_UNAVAILABLE, STATE_UNKNOWN)
 
@@ -171,6 +204,13 @@ class KostalWriter(InverterWriter):
         self._not_following_raised = False
         self._unreadable_raised = False
         self._warned_options: set[str] = set()
+        # Issue #147: the min SoC lock (None: none), why it stands, and
+        # since when the battery has discharged into the grid without a
+        # command (time.monotonic(), None: it doesn't).
+        self._lock_soc: float | None = None
+        self._lock_reasons: set[str] = set()
+        self._discharge_since: float | None = None
+        self._discharge_raised = False
 
     def is_configured(self) -> bool:
         return bool(self._min_soc_entity_id or self._usage_mode_entity_id or self._relay_entity_ids)
@@ -181,7 +221,19 @@ class KostalWriter(InverterWriter):
         entity_ids = list(self._relay_entity_ids.values())
         if self._usage_mode_entity_id:
             entity_ids.append(self._usage_mode_entity_id)
+        # Issue #147: the battery's and the grid's power, for the lock on
+        # a discharge without a command.
+        if self._relay_entity_ids:
+            for entity_id in (
+                pv_properties.battery_power_entity_id(self.hass, self.entry),
+                pv_properties.grid_power_entity_id(self.hass, self.entry),
+            ):
+                if entity_id:
+                    entity_ids.append(entity_id)
         return entity_ids
+
+    def min_soc_lock(self) -> float | None:
+        return self._lock_soc
 
     async def async_write_command(
         self, command: str, previous: str | None, startup: bool
@@ -189,17 +241,17 @@ class KostalWriter(InverterWriter):
         # A new command starts with a clean slate of corrections.
         self._corrections = 0
         written = await self._async_apply(kostal_command(command))
-        if not written:
-            return None
-        return f"{previous or '-'} -> {command}: {', '.join(written)}"
+        lock_notes = self._update_locks(command, time.monotonic())
+        notes = [f"{previous or '-'} -> {command}: {', '.join(written)}"] if written else []
+        notes += lock_notes
+        return "; ".join(notes) or None
 
     async def async_follow(self, command: str) -> str | None:
         """Issue #134: put relays and usage mode right while the command
         stands still -- see the module docstring."""
         now = time.monotonic()
         recheck: list[float] = []
-        if (left := self._check_unreadable(now)) is not None:
-            recheck.append(left)
+        lock_notes = self._update_locks(command, now)
 
         description = None
         wanted = kostal_command(command)
@@ -241,8 +293,10 @@ class KostalWriter(InverterWriter):
             description = f"{command}: relays/usage mode don't follow -- Repair raised"
 
         if recheck:
-            self.schedule_sync(min(recheck))
-        return description
+            # schedule_check: keeps a lock check _update_locks() asked for
+            # sooner.
+            self.schedule_check(min(recheck))
+        return "; ".join(([description] if description else []) + lock_notes) or None
 
     @callback
     def stop(self) -> None:
@@ -250,6 +304,120 @@ class KostalWriter(InverterWriter):
         self._clear_issue_not_following()
         self._clear_issue_unreadable()
         self._unreadable_since = None
+        if self._discharge_raised:
+            self._discharge_raised = False
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_UNEXPECTED_DISCHARGE)
+        self._lock_soc = None
+        self._lock_reasons = set()
+        self._discharge_since = None
+
+    # -- Issue #147: min SoC locks ------------------------------------------
+
+    def _update_locks(self, command: str, now: float) -> list[str]:
+        """Set or release the min SoC lock (see the module docstring), and
+        ask for a sync when a lock may start later. Returns logbook notes."""
+        if not self._relay_entity_ids:
+            return []
+        wanted = kostal_command(command)
+        rechecks: list[float] = []
+        reasons = set(self._lock_reasons)
+
+        unreadable_left = self._check_unreadable(now)
+        if unreadable_left is not None:
+            rechecks.append(unreadable_left)
+        if self._unreadable_since is not None:
+            left = self._unreadable_since + RELAY_LOCK_SECONDS - now
+            if left <= 0:
+                reasons.add(LOCK_RELAY_UNREADABLE)
+            else:
+                rechecks.append(left)
+        elif LOCK_RELAY_UNREADABLE in reasons and not self._differs(wanted):
+            reasons.discard(LOCK_RELAY_UNREADABLE)
+
+        battery_to_grid = self._battery_to_grid() if not wanted.relays_on else 0.0
+        if battery_to_grid > UNEXPECTED_DISCHARGE_W:
+            if self._discharge_since is None:
+                self._discharge_since = now
+            left = self._discharge_since + UNEXPECTED_DISCHARGE_SECONDS - now
+            if left <= 0:
+                if LOCK_UNEXPECTED_DISCHARGE not in reasons:
+                    reasons.add(LOCK_UNEXPECTED_DISCHARGE)
+                    self._raise_unexpected_discharge(command, battery_to_grid)
+            else:
+                rechecks.append(left)
+        else:
+            self._discharge_since = None
+
+        if rechecks:
+            self.schedule_check(min(rechecks))
+        return self._set_lock_reasons(reasons)
+
+    def _set_lock_reasons(self, reasons: set[str]) -> list[str]:
+        notes: list[str] = []
+        if reasons and self._lock_soc is None:
+            soc = self._read_soc()
+            if soc is None:
+                # Without a SoC: keep what the inverter has, so min SoC at
+                # least never goes down.
+                soc = self.read_min_soc()
+            if soc is not None:
+                self._lock_soc = float(min(100, math.ceil(soc)))
+                LOGGER.warning(
+                    "Kostal: min SoC locked at %g %% (%s)", self._lock_soc, ", ".join(sorted(reasons))
+                )
+                notes.append(f"min SoC locked at {self._lock_soc:g} % ({', '.join(sorted(reasons))})")
+        elif reasons and self._lock_soc is not None:
+            # Charged while locked (a grid charge still runs): the lock
+            # follows up in steps of LOCK_RAISE_POINTS, so the new charge
+            # can't be emptied either -- not at every point (flash writes).
+            soc = self._read_soc()
+            if soc is not None and soc >= self._lock_soc + LOCK_RAISE_POINTS:
+                self._lock_soc = float(min(100, math.ceil(soc)))
+                notes.append(f"min SoC lock raised to {self._lock_soc:g} %")
+        elif not reasons and self._lock_soc is not None:
+            LOGGER.info("Kostal: min SoC lock released")
+            notes.append("min SoC lock released")
+            self._lock_soc = None
+        # Reasons without a lock (no SoC to lock at yet) try again next sync.
+        self._lock_reasons = reasons
+        return notes
+
+    def _read_soc(self) -> float | None:
+        entity_id = pv_properties.battery_soc_entity_id(self.hass, self.entry)
+        return read_float_state(self.hass.states.get(entity_id)) if entity_id else None
+
+    def _battery_to_grid(self) -> float:
+        """W the battery sends into the grid: its discharge, as far as the
+        grid takes it (PwM PV's mirrors -- positive = discharging/buying).
+        0 when either can't be read."""
+        battery_id = pv_properties.battery_power_entity_id(self.hass, self.entry)
+        grid_id = pv_properties.grid_power_entity_id(self.hass, self.entry)
+        battery = read_float_state(self.hass.states.get(battery_id)) if battery_id else None
+        grid = read_float_state(self.hass.states.get(grid_id)) if grid_id else None
+        if battery is None or grid is None:
+            return 0.0
+        return max(0.0, min(battery, -grid))
+
+    def _raise_unexpected_discharge(self, command: str, power: float) -> None:
+        if self._discharge_raised:
+            return
+        self._discharge_raised = True
+        LOGGER.warning(
+            "Kostal: the battery discharges %.0f W into the grid under '%s' -- Repair raised", power, command
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            ISSUE_UNEXPECTED_DISCHARGE,
+            is_fixable=False,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key=ISSUE_UNEXPECTED_DISCHARGE,
+            translation_placeholders={
+                "command": command,
+                "power": f"{power:.0f}",
+                "entities": ", ".join(self._relay_entity_ids.values()),
+            },
+        )
 
     # -- Relays and usage mode --------------------------------------------
 

@@ -81,6 +81,14 @@ class InverterWriter:
         """Whether this writer writes min_soc at all."""
         return False
 
+    def min_soc_lock(self) -> float | None:
+        """Issue #147: a min SoC (%) the inverter must not go below right
+        now, whatever Battery data says -- a safety lock while the writer
+        can't trust what the inverter does. None = no lock.
+        inverter/control.py writes it at once (not held back by the write
+        interval) and never writes a lower min SoC while it stands."""
+        return None
+
     def read_min_soc(self) -> float | None:
         """The min SoC the inverter has now, or None when it can't be
         read -- then inverter/control.py writes it to be sure."""

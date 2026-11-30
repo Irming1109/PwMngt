@@ -19,6 +19,9 @@ What it does while the switch is on:
   writes the newest value then. The inverter keeps min SoC in permanent
   memory (flash/EEPROM), so every write counts. At startup nothing is
   written when the inverter already has the value.
+- Issue #147: a writer can lock min SoC (InverterWriter.min_soc_lock())
+  while it can't trust what the inverter does -- the lock is written at
+  once, and nothing lower is written while it stands.
 - Each write to the inverter gets an entry in Home Assistant's logbook,
   as the Node-RED translators did.
 
@@ -117,6 +120,18 @@ def should_write_min_soc(
     last. Neither known: write, to be sure."""
     reference = inverter_min_soc if inverter_min_soc is not None else last_written
     return reference is None or abs(min_soc - reference) >= MIN_SOC_MIN_CHANGE
+
+
+def should_write_min_soc_lock(
+    lock: float,
+    inverter_min_soc: float | None,
+    last_written: float | None,
+) -> bool:
+    """Issue #147: whether the writer's safety lock must be written -- only
+    when the inverter (or, unreadable, the last write) is below it. A
+    higher min SoC already keeps the battery from discharging."""
+    reference = inverter_min_soc if inverter_min_soc is not None else last_written
+    return reference is None or reference < lock
 
 
 def next_min_soc_write(last_write: datetime | None, now: datetime) -> datetime | None:
@@ -374,6 +389,16 @@ class PwMngtInverterControlSwitch(SwitchEntity, RestoreEntity):
         entity_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
         min_soc = read_float_state(self.hass.states.get(entity_id) if entity_id else None)
         if min_soc is None or not writer.supports_min_soc():
+            return
+        # Issue #147: the writer's safety lock wins over Battery data, and
+        # is written at once -- a battery emptying itself can't wait for
+        # the write interval.
+        lock = writer.min_soc_lock()
+        if lock is not None and lock > min_soc:
+            if should_write_min_soc_lock(lock, writer.read_min_soc(), self._last_min_soc):
+                if await self._async_write(writer.async_write_min_soc(lock)):
+                    self._last_min_soc = lock
+                    self._last_min_soc_write = dt_util.utcnow()
             return
         if not should_write_min_soc(min_soc, writer.read_min_soc(), self._last_min_soc):
             self._last_min_soc = min_soc

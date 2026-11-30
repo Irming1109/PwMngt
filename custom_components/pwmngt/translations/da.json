@@ -473,7 +473,11 @@
     },
     "kostal_relay_unavailable": {
       "title": "Et Kostal-relæ er utilgængeligt",
-      "description": "Disse relæer til batteristyringen har været utilgængelige i 3 minutter: {entities}.\n\nSå længe et relæ er utilgængeligt, kan PwMngt ikke skifte det, og inverteren kan køre den forkerte batterikommando. Tjek enheden (strøm, wifi). Advarslen forsvinder af sig selv, når relæet er tilbage."
+      "description": "Disse relæer til batteristyringen har været utilgængelige i 3 minutter: {entities}.\n\nSå længe et relæ er utilgængeligt, kan PwMngt ikke skifte det, og inverteren kan køre den forkerte batterikommando. Imens holder PwMngt batteriets min SoC på det niveau, det havde, da relæet forsvandt, så batteriet ikke kan tømmes gennem et relæ, der måske står tændt (det kan stadig lades). Tjek enheden (strøm, wifi). Advarslen og låsen forsvinder af sig selv, når relæet er tilbage."
+    },
+    "kostal_unexpected_discharge": {
+      "title": "Batteriet aflader til nettet uden kommando",
+      "description": "Batterikommandoen er \"{command}\", men batteriet har sendt ca. {power} W ud på nettet i 2 minutter. PwMngt har låst batteriets min SoC på dets niveau, så det ikke kan tømmes.\n\nTjek relæerne ({entities}) -- et af dem kan være tændt, selvom Home Assistant viser det slukket -- og inverterens tabel for de digitale indgange. Slå derefter \"Inverter control\" fra og til igen for at løfte låsen (en genstart af Home Assistant løfter den også)."
     },
     "growatt_vpp_not_following": {
       "title": "Growatt-inverteren følger ikke batterikommandoen",
