@@ -1536,12 +1536,15 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         # Price-difference threshold change (Node-RED: ha-select "PV batteri
         # ladning pris difference", gated 18:00-23:30). Issue #64: the sale
         # threshold too, issue #141: the full-charge price too. DIFF (issue #93): not only 18:00-23:30 -- see
-        # _handle_price_difference_change().
+        # _handle_price_difference_change(). The battery's minimum SoC
+        # ("calculation only") too: the plan counts the charge from it, so a
+        # new value re-plans at once instead of at the next hourly recheck.
         unconditional_watched = []
         for entity_id in (
             pv_properties.battery_price_difference_entity_id(self.hass, self._entry),
             pv_properties.battery_sell_price_difference_entity_id(self.hass, self._entry),
             pv_properties.battery_always_charge_price_entity_id(self.hass, self._entry),
+            pv_properties.battery_min_soc_entity_id(self.hass, self._entry),
         ):
             if entity_id:
                 unconditional_watched.append(entity_id)
