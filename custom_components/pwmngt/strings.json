@@ -43,7 +43,7 @@
             "data": {
               "battery_soc": "Battery SoC",
               "battery_pv_charged": "Battery PV charged",
-              "battery_pv_discharged": "Battery PV discharged",
+              "battery_pv_discharged": "Battery discharged",
               "battery_power": "Battery power",
               "invert_battery_power": "Invert battery power sign",
               "battery_grid_charged_day": "Battery grid charged (day)"
@@ -203,7 +203,7 @@
           "sell_force_override": "Force sell override",
           "battery_soc": "Battery SoC",
           "battery_pv_charged": "Battery PV charged",
-          "battery_pv_discharged": "Battery PV discharged",
+          "battery_pv_discharged": "Battery discharged",
           "battery_power": "Battery power",
           "invert_battery_power": "Invert battery power sign",
           "pv1_power": "PV1 power",

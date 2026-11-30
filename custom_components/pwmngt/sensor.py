@@ -448,7 +448,7 @@ PwM_PV_MIRROR_SENSORS: list[tuple[SensorEntityDescription, str]] = [
     (
         SensorEntityDescription(
             key="battery_pv_discharged",
-            name="Battery PV discharged",
+            name="Battery discharged",
             icon="mdi:battery-arrow-down-outline",
             device_class=SensorDeviceClass.ENERGY,  # issue #79, as battery_pv_charged
             state_class=SensorStateClass.TOTAL_INCREASING,

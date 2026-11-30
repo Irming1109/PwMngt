@@ -337,7 +337,7 @@ _AUTO_DETECT_LABELS: dict[str, str] = {
     ENTITY_KEY_SPOT_ELECTRICITY_PRICE: "Electricity price (incl. VAT)",
     ENTITY_KEY_BATTERY_SOC: "Battery SoC",
     ENTITY_KEY_BATTERY_PV_CHARGED: "Battery PV charged",
-    ENTITY_KEY_BATTERY_PV_DISCHARGED: "Battery PV discharged",
+    ENTITY_KEY_BATTERY_PV_DISCHARGED: "Battery discharged",
     ENTITY_KEY_BATTERY_POWER: "Battery power",
     ENTITY_KEY_BATTERY_GRID_CHARGED_DAY: "Battery grid charged (day)",
     ENTITY_KEY_PV1_POWER: "PV1 power",
