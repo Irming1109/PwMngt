@@ -198,8 +198,9 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
 - DIFF (Claus 2026-11-20 -- no Node-RED counterpart): the night charge is
   planned to at most 95 % (_DAY_CHARGE_CEILING) -- or 100 % when
   tomorrow's PV forecast 08-16 is at most a fifth of the average daytime
-  consumption 08-16 (night_charge_ceiling(), attribute charge_ceiling):
-  on such a dark day the PV won't fill the last 5 % anyway.
+  consumption 08-16, or at most _LOW_PV_TOLERANCE_KWH above that
+  (night_charge_ceiling(), attribute charge_ceiling): on such a dark day
+  the PV won't fill the last 5 % anyway.
 - DIFF (Claus 2026-11-26 -- no Node-RED counterpart): a planned target at
   most 2 points below the ceiling (_ROUND_UP_TO_CEILING_POINTS) is planned
   to the ceiling itself (99 -> 100, 93 -> 95). Not for a manual target.
@@ -422,6 +423,9 @@ _DAY_CHARGE_CEILING = 95
 # this share of the average daytime consumption 08-16 (a dark day), the
 # night charge may go all the way to 100 % -- the PV won't fill it anyway.
 _LOW_PV_RATIO = 0.2
+# DIFF (Claus 2026-11-30): a forecast only just above that share still
+# counts as a dark day -- up to a kWh more PV won't fill the last 5 %.
+_LOW_PV_TOLERANCE_KWH = 1.0
 _LOW_PV_CHARGE_CEILING = 100
 # Issue #105 (Claus 2026-11-20): a manual night target may always be 100 %.
 _MANUAL_CHARGE_CEILING = 100
@@ -885,11 +889,11 @@ def move_to_today(
 def night_charge_ceiling(pv_forecast_8_16: float | None, day_consumption: float | None) -> int:
     """The highest SoC (%) tonight's grid charge is planned to: 95, or 100
     when tomorrow's PV forecast 08-16 (Solcast's normal estimate) is at
-    most _LOW_PV_RATIO of the average daytime consumption 08-16 -- both
-    must be known (see _DAY_CHARGE_CEILING)."""
+    most _LOW_PV_RATIO of the average daytime consumption 08-16 plus
+    _LOW_PV_TOLERANCE_KWH -- both must be known (see _DAY_CHARGE_CEILING)."""
     if pv_forecast_8_16 is None or day_consumption is None or day_consumption <= 0:
         return _DAY_CHARGE_CEILING
-    if pv_forecast_8_16 <= day_consumption * _LOW_PV_RATIO:
+    if pv_forecast_8_16 <= day_consumption * _LOW_PV_RATIO + _LOW_PV_TOLERANCE_KWH:
         return _LOW_PV_CHARGE_CEILING
     return _DAY_CHARGE_CEILING
 
