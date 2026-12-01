@@ -403,31 +403,76 @@
         "name": "Grid purchase cost"
       },
       "grid_purchase_cost_today": {
-        "name": "Grid purchase cost today"
+        "name": "Grid purchase cost today",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "grid_purchase_cost_month": {
-        "name": "Grid purchase cost this month"
+        "name": "Grid purchase cost this month",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "grid_purchase_cost_year": {
-        "name": "Grid purchase cost this year"
+        "name": "Grid purchase cost this year",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "own_production_savings_today": {
-        "name": "Own production savings today"
+        "name": "Own production savings today",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "own_production_savings_month": {
-        "name": "Own production savings this month"
+        "name": "Own production savings this month",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "own_production_savings_year": {
-        "name": "Own production savings this year"
+        "name": "Own production savings this year",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "battery_charging_savings_today": {
-        "name": "Battery charging savings today"
+        "name": "Battery charging savings today",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "battery_charging_savings_month": {
-        "name": "Battery charging savings this month"
+        "name": "Battery charging savings this month",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "battery_charging_savings_year": {
-        "name": "Battery charging savings this year"
+        "name": "Battery charging savings this year",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "battery_charge_status": {
         "state": {
@@ -491,7 +536,12 @@
         }
       },
       "inverter_own_consumption_today": {
-        "name": "Inverter own consumption today"
+        "name": "Inverter own consumption today",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
       },
       "pv_production_today": {
         "name": "PV production today"

@@ -96,6 +96,7 @@ from .data.inverter_own_consumption import (
     PwMngtInverterOwnConsumptionSensor,
 )
 from .base import use_description_key_as_translation_key
+from .helpers.last_period_helper import LastPeriodMixin
 from .helpers.state_helper import read_float_state
 from .properties import hub_properties, pv_properties
 
@@ -177,7 +178,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         LOGGER.info("Added PV inverter own consumption sensor with entity_id '%s'", entity.entity_id)
         sensors.append(entity)
     for description, source_key in PwM_PV_DAILY_INTEGRAL_SENSORS:
-        entity = PwMngtDailyEnergyIntegrationSensor(description, entry, source_key)
+        sensor_class = (
+            PwMngtDailyEnergyLastPeriodSensor
+            if description.key in _LAST_PERIOD_DAILY_KEYS
+            else PwMngtDailyEnergyIntegrationSensor
+        )
+        entity = sensor_class(description, entry, source_key)
         LOGGER.info("Added PV daily energy-integration sensor with entity_id '%s'", entity.entity_id)
         sensors.append(entity)
 
@@ -871,6 +877,12 @@ PwM_PV_INTEGRAL_SENSORS: list[tuple[SensorEntityDescription, str]] = [
 ]
 
 
+# Issue #151: the daily totals with a last_period attribute (yesterday's
+# total). Not PV production today -- Claus 2026-12-01: that one is on the
+# Energy dashboard.
+_LAST_PERIOD_DAILY_KEYS = {"inverter_own_consumption_today"}
+
+
 # Issue #77: like PwM_PV_INTEGRAL_SENSORS, but back to 0 at local
 # midnight (PwMngtDailyEnergyIntegrationSensor). The source key is a PwM PV
 # sensor's description key.
@@ -1523,23 +1535,48 @@ class PwMngtDailyEnergyIntegrationSensor(PwMngtEnergyIntegrationSensor):
     restored from before today (HA was down over midnight) starts at 0
     too."""
 
+    # The restored value was from before today -- see async_added_to_hass().
+    _restored_from_earlier_day = False
+
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
         if last_state is not None and (
             dt_util.as_local(last_state.last_updated).date() != dt_util.now().date()
         ):
+            self._restored_from_earlier_day = True
             self._reset()
 
         @callback
         def _midnight(_now) -> None:
-            self._reset()
+            self._end_of_day()
 
         self.async_on_remove(
             async_track_time_change(self.hass, _midnight, hour=0, minute=0, second=0)
         )
 
     @callback
+    def _end_of_day(self) -> None:
+        self._reset()
+
+    @callback
     def _reset(self) -> None:
         self._set_total(0.0)
         self.async_write_ha_state()
+
+
+class PwMngtDailyEnergyLastPeriodSensor(LastPeriodMixin, PwMngtDailyEnergyIntegrationSensor):
+    """Issue #151: a daily total with last_period -- yesterday's total, set
+    at midnight. After a restart over midnight the restored last_period
+    belongs to an older day, so it is filled from statistics instead."""
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_state = None if self._restored_from_earlier_day else await self.async_get_last_state()
+        self._async_init_last_period(last_state, "today")
+        self.async_write_ha_state()
+
+    @callback
+    def _end_of_day(self) -> None:
+        self._set_last_period(self._total)
+        self._reset()

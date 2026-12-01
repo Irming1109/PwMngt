@@ -389,6 +389,76 @@
             "name": "Husets effekt-sensor"
           }
         }
+      },
+      "grid_purchase_cost_today": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "grid_purchase_cost_month": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "grid_purchase_cost_year": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "own_production_savings_today": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "own_production_savings_month": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "own_production_savings_year": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "battery_charging_savings_today": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "battery_charging_savings_month": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "battery_charging_savings_year": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "inverter_own_consumption_today": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
       }
     },
     "switch": {

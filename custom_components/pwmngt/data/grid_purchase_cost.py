@@ -31,7 +31,9 @@ period sensors are the total now minus the total at the period's start,
 state_class "total" with last_reset at the period start, like the savings
 periods in #53. The ledger (total, the counter's last reading, the period
 baselines) survives a restart via extra_restore_state_data, so nothing is
-counted twice. Counter drops are handled by savings_data.read_counter_delta()
+counted twice. Each period sensor also has last_period (issue #151) --
+what the previous period ended at, kept in the ledger when it rolls over.
+Counter drops are handled by savings_data.read_counter_delta()
 (a small drop is noise, a drop below half is a reset).
 """
 
@@ -61,6 +63,7 @@ from homeassistant.util import dt as dt_util
 
 from ..const import CONF_ENTITY_MAP, DOMAIN, ENTITY_KEY_SPOT_ELECTRICITY_PRICE
 from ..devices import hub_device_info
+from ..helpers.last_period_helper import LastPeriodMixin
 from ..helpers.state_helper import read_float_state
 from ..properties import hub_properties
 from .savings_data import HourlyCounterState, read_counter_delta
@@ -117,11 +120,12 @@ PwM_GRID_PURCHASE_COST_PERIOD_SENSORS: dict[str, SensorEntityDescription] = {
 class PurchaseCostLedger:
     """total: DKK since installation (unrounded). counter: Energy import's
     last booked reading. periods: period -> (period id, total at its
-    start)."""
+    start). last_periods: period -> what the previous one ended at."""
 
     total: float = 0.0
     counter: HourlyCounterState = field(default_factory=HourlyCounterState)
     periods: dict[str, tuple[str, float]] = field(default_factory=dict)
+    last_periods: dict[str, float] = field(default_factory=dict)
 
 
 def book_purchase(
@@ -142,18 +146,27 @@ def book_purchase(
         total=ledger.total + delta * price,
         counter=counter,
         periods=dict(ledger.periods),
+        last_periods=dict(ledger.last_periods),
     )
 
 
 def roll_periods(ledger: PurchaseCostLedger, now: datetime) -> PurchaseCostLedger:
     """Starts every period whose id differs from now's at the current
-    total, so its value starts at 0."""
+    total, so its value starts at 0 -- and keeps what the period that
+    ended came to as its last_period."""
     periods = dict(ledger.periods)
+    last_periods = dict(ledger.last_periods)
     for period, fmt in PURCHASE_COST_PERIODS.items():
         period_id = now.strftime(fmt)
-        if periods.get(period, (None, 0.0))[0] != period_id:
-            periods[period] = (period_id, ledger.total)
-    return PurchaseCostLedger(total=ledger.total, counter=ledger.counter, periods=periods)
+        previous = periods.get(period)
+        if previous is not None and previous[0] == period_id:
+            continue
+        if previous is not None:
+            last_periods[period] = round(ledger.total - previous[1], 2) + 0.0
+        periods[period] = (period_id, ledger.total)
+    return PurchaseCostLedger(
+        total=ledger.total, counter=ledger.counter, periods=periods, last_periods=last_periods
+    )
 
 
 def period_values(ledger: PurchaseCostLedger) -> dict[str, float]:
@@ -188,6 +201,7 @@ class PurchaseCostStoredData(ExtraStoredData):
                 period: [period_id, start_total]
                 for period, (period_id, start_total) in self.ledger.periods.items()
             },
+            "last_periods": dict(self.ledger.last_periods),
         }
 
     @classmethod
@@ -199,6 +213,13 @@ class PurchaseCostStoredData(ExtraStoredData):
                     periods[period] = (str(value[0]), float(value[1]))
                 except (TypeError, ValueError):
                     continue
+        last_periods: dict[str, float] = {}
+        for period, value in (restored.get("last_periods") or {}).items():
+            if period in PURCHASE_COST_PERIODS:
+                try:
+                    last_periods[period] = float(value)
+                except (TypeError, ValueError):
+                    continue
         raw = restored.get("counter_raw_value")
         return cls(
             PurchaseCostLedger(
@@ -208,6 +229,7 @@ class PurchaseCostStoredData(ExtraStoredData):
                     last_raw_value=float(raw) if raw is not None else None,
                 ),
                 periods=periods,
+                last_periods=last_periods,
             )
         )
 
@@ -217,7 +239,7 @@ class PurchaseCostStoredData(ExtraStoredData):
 # ---------------------------------------------------------------------------
 
 
-class PwMngtGridPurchaseCostPeriodSensor(RestoreEntity, SensorEntity):
+class PwMngtGridPurchaseCostPeriodSensor(LastPeriodMixin, RestoreEntity, SensorEntity):
     """One period (today / this month / this year). Its value is pushed by
     PwMngtGridPurchaseCostSensor; until then the restored value stands, so
     a restart never shows a dip to 0 that statistics would read as a
@@ -243,11 +265,14 @@ class PwMngtGridPurchaseCostPeriodSensor(RestoreEntity, SensorEntity):
                 self._attr_native_value = read_float_state(last_state)
                 last_reset = last_state.attributes.get("last_reset")
                 self._attr_last_reset = dt_util.parse_datetime(last_reset) if last_reset else None
+        self._async_init_last_period(await self.async_get_last_state(), self.period)
         self.async_write_ha_state()
 
     @callback
-    def set_value(self, value: float, period_id: str | None) -> None:
+    def set_value(self, value: float, period_id: str | None, last_period: float | None) -> None:
         self._pushed = True
+        if last_period is not None:
+            self._set_last_period(last_period)
         self._attr_native_value = value
         self._attr_last_reset = period_start(self.period, period_id)
         if self.hass is not None:
@@ -369,7 +394,11 @@ class PwMngtGridPurchaseCostSensor(RestoreEntity, SensorEntity):
         values = period_values(self._ledger)
         for sensor in self._period_sensors:
             if sensor.period in values:
-                sensor.set_value(values[sensor.period], self._ledger.periods[sensor.period][0])
+                sensor.set_value(
+                    values[sensor.period],
+                    self._ledger.periods[sensor.period][0],
+                    self._ledger.last_periods.get(sensor.period),
+                )
         self.async_write_ha_state()
 
 

@@ -192,6 +192,7 @@ from ..const import (
     ENTITY_KEY_SEED_PURCHASE_PRICE_REAL_WITHOUT_PV,
 )
 from ..devices import hub_device_info
+from ..helpers.last_period_helper import LastPeriodMixin
 from ..helpers.state_helper import read_float_state
 from ..properties import hub_properties, pv_properties
 from . import DATA_SENSOR_STATE
@@ -1644,13 +1645,17 @@ def _period_start(period: str, period_id: str | None) -> datetime | None:
     return start.replace(tzinfo=dt_util.get_default_time_zone())
 
 
-class PwMngtSavingsPeriodSensor(RestoreEntity, SensorEntity):
+class PwMngtSavingsPeriodSensor(LastPeriodMixin, RestoreEntity, SensorEntity):
     """Issue #53: one period total (own production or battery, today /
     this month / this year) -- see PwM_SAVINGS_PERIOD_SENSORS. May go
     down, so state_class "total" with last_reset at the period start
     instead of total_increasing. Same startup handling as
     PwMngtSavingsHeadlineSensor: restored value, then the live one off
-    savings_data's attributes, then the dispatcher signal."""
+    savings_data's attributes, then the dispatcher signal.
+
+    Issue #151: last_period is the value the period ended at --
+    savings_data writes the final total (with the hour 23-24, booked at
+    00:01) under the old period id before it rolls over."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
@@ -1663,6 +1668,7 @@ class PwMngtSavingsPeriodSensor(RestoreEntity, SensorEntity):
         self._attr_last_reset = None
         self._entry = entry
         _kind, self._period = ADJUSTABLE_SAVINGS_PERIODS[description.key]
+        self._period_id: str | None = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -1672,6 +1678,8 @@ class PwMngtSavingsPeriodSensor(RestoreEntity, SensorEntity):
             value = read_float_state(last_state)
             if value is not None:
                 self._attr_native_value = value
+        # Booked at hh:01 -- read the statistics an hour after each boundary.
+        self._async_init_last_period(last_state, self._period, offset_hours=1)
 
         entity_id = _savings_data_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
@@ -1691,6 +1699,9 @@ class PwMngtSavingsPeriodSensor(RestoreEntity, SensorEntity):
         self.async_write_ha_state()
 
     def _apply(self, value: float, period_id: str | None) -> None:
+        if None not in (self._period_id, period_id) and period_id != self._period_id:
+            self._set_last_period(self._attr_native_value)
+        self._period_id = period_id
         self._attr_native_value = value
         self._attr_last_reset = _period_start(self._period, period_id)
 
