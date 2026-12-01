@@ -83,6 +83,7 @@ from .data.savings_data import (
     PwMngtSavingsHeadlineSensor,
     PwMngtSavingsPeriodSensor,
 )
+from .data.grid_purchase_cost import grid_purchase_cost_entities
 from .data.inverter_derived_data import (
     PwMngtBatteryPvChargedDerivedSensor,
     PwMngtPvDirectConsumptionDerivedSensor,
@@ -251,6 +252,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         entity = PwMngtSavingsPeriodSensor(description, entry)
         LOGGER.info("Added savings period sensor with entity_id '%s'", entity.entity_id)
         sensors.append(entity)
+
+    # Issue #150: what the electricity bought has cost -- running total
+    # plus today / this month / this year. See data/grid_purchase_cost.py.
+    sensors.extend(grid_purchase_cost_entities(entry))
 
     # Not an entity -- only writes to battery_command (select.py) and
     # signals battery_charge_decision.py. See data/battery_charge_level.py.

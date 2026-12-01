@@ -399,6 +399,18 @@
       }
     },
     "sensor": {
+      "grid_purchase_cost": {
+        "name": "Grid purchase cost"
+      },
+      "grid_purchase_cost_today": {
+        "name": "Grid purchase cost today"
+      },
+      "grid_purchase_cost_month": {
+        "name": "Grid purchase cost this month"
+      },
+      "grid_purchase_cost_year": {
+        "name": "Grid purchase cost this year"
+      },
       "own_production_savings_today": {
         "name": "Own production savings today"
       },
