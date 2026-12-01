@@ -3025,6 +3025,9 @@ class PwMBatteryRingCard extends HTMLElement {
     this._ids = {
       soc: pwmFindEntityId(this._hass, "pv", "sensor", "battery_soc"),
       power: pwmFindEntityId(this._hass, "pv", "sensor", "battery_power"),
+      // Issue #154: where a charge comes from (both normalized: grid + = buying).
+      pvPower: pwmFindEntityId(this._hass, "pv", "sensor", "pv_total"),
+      gridPower: pwmFindEntityId(this._hass, "pv", "sensor", "grid_power"),
       data: pwmFindEntityId(this._hass, "pv", "sensor", "battery_data"),
       target: pwmFindEntityId(this._hass, "pv", "sensor", "battery_nightly_target"),
       size: pwmFindEntityId(this._hass, "pv", "select", "battery_size"),
@@ -3049,11 +3052,16 @@ class PwMBatteryRingCard extends HTMLElement {
   }
 
   _stateSignature() {
-    const parts = Object.keys(this._ids).map((name) => {
-      const state = this._state(name);
-      return state ? `${state.state}|${JSON.stringify(state.attributes)}` : "-";
-    });
-    parts.push(this._texts().title, ...this._staleLines());
+    // PV total and Grid power change every few seconds but only decide what
+    // pulses (issue #154) -- a rebuild would restart the pulse each time.
+    const parts = Object.keys(this._ids)
+      .filter((name) => name !== "pvPower" && name !== "gridPower")
+      .map((name) => {
+        const state = this._state(name);
+        return state ? `${state.state}|${JSON.stringify(state.attributes)}` : "-";
+      });
+    const pulse = this._pulse(this._number("power") || 0);
+    parts.push(this._texts().title, pulse.gridLive, pulse.pvLive, ...this._staleLines());
     return parts.join("#");
   }
 
@@ -3107,6 +3115,30 @@ class PwMBatteryRingCard extends HTMLElement {
     if (this._tipKey) this._showTip(this._tipKey, this._tipPinned, this._tipIndex);
   }
 
+  /**
+   * Which part of the ring pulses ("live" or ""): only while charging, and
+   * only the part being filled. Issue #154: from where the power actually
+   * comes (PV first, then the grid -- as the power flow card), so a charge
+   * the inverter starts itself (e.g. an equalization charge under
+   * "internal") shows as grid. Without PV total or Grid power: grid while
+   * PwMngt's command is charge_now_X, else solar.
+   */
+  _pulse(power) {
+    if (!(power < -PWM_RING_IDLE_W)) return { gridLive: "", pvLive: "" };
+    const pvPower = this._number("pvPower");
+    const gridPower = this._number("gridPower");
+    if (Number.isFinite(pvPower) && Number.isFinite(gridPower)) {
+      const split = pwmFlowSplit(pvPower, gridPower, power);
+      return {
+        gridLive: split.gridToBattery > PWM_RING_IDLE_W ? "live" : "",
+        pvLive: split.pvToBattery > PWM_RING_IDLE_W ? "live" : "",
+      };
+    }
+    const command = this._state("command");
+    const gridCharging = Boolean(command && /^charge_now_/.test(command.state));
+    return { gridLive: gridCharging ? "live" : "", pvLive: gridCharging ? "" : "live" };
+  }
+
   _ring(t, soc, pv, grid, minSoc, target, size, power, empty) {
     const charging = power < -PWM_RING_IDLE_W;
     const discharging = power > PWM_RING_IDLE_W;
@@ -3114,12 +3146,7 @@ class PwMBatteryRingCard extends HTMLElement {
     const gridShare = Number.isFinite(grid) ? grid : 0;
     // battery_data's floor below its counted cells has no source.
     const reserve = Math.max(0, soc - pvShare - gridShare);
-    // Only charging pulses, and only the part being filled: grid power
-    // while PwMngt's command is a grid charge (charge_now_X), else solar.
-    const command = this._state("command");
-    const gridCharging = charging && command && /^charge_now_/.test(command.state);
-    const gridLive = gridCharging ? "live" : "";
-    const pvLive = charging && !gridCharging ? "live" : "";
+    const { gridLive, pvLive } = this._pulse(power);
     const kw = pwmFormatKw(Math.abs(power));
     const powerColor = charging ? "#43a047" : discharging ? "#fb8c00" : "var(--secondary-text-color)";
     const powerText = charging ? t.charging(kw) : discharging ? t.discharging(kw) : t.idle;
