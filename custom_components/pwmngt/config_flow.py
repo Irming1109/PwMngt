@@ -35,6 +35,7 @@ from .const import (
     ENTITY_KEY_PV_DIRECT_CONSUMPTION,
     ENTITY_KEY_PV_TOTAL_CONSUMPTION,
     ENTITY_KEY_GRID_POWER,
+    ENTITY_KEY_MAIN_METER_POWER,
     ENTITY_KEY_PV_FORECAST_TODAY,
     ENTITY_KEY_PV_FORECAST_TOMORROW,
     ENTITY_KEY_SPOT_ELECTRICITY_PRICE,
@@ -70,6 +71,7 @@ from .const import (
     INVERTER_CORE_AUTO_DETECT_NAMES,
     CONF_INVERT_BATTERY_POWER,
     CONF_INVERT_GRID_POWER,
+    CONF_INVERT_MAIN_METER_POWER,
     POWER_SIGN_OPTIONS,
     SIGN_INVERTED_PLATFORMS,
     SEGMENT_EV_CHARGING,
@@ -95,6 +97,8 @@ _SOLAR_PV_PLANT_FIELDS = [
     (ENTITY_KEY_PV_DIRECT_CONSUMPTION, "W", True),
     (ENTITY_KEY_PV_TOTAL_CONSUMPTION, "kWh", True),
     (ENTITY_KEY_GRID_POWER, "W", True),
+    # Issue #152: optional, only for Grid purchase cost.
+    (ENTITY_KEY_MAIN_METER_POWER, "W", False),
     (ENTITY_KEY_PV_FORECAST_TODAY, "kWh", True),
     (ENTITY_KEY_PV_FORECAST_TOMORROW, "kWh", True),
     # Hub value (Stromligning spot price) -- lives here rather than a
@@ -197,6 +201,8 @@ _SOLAR_PV_PLANT_GROUPS: list[tuple[str, bool, list[str]]] = [
         [
             ENTITY_KEY_GRID_POWER,
             CONF_INVERT_GRID_POWER,
+            ENTITY_KEY_MAIN_METER_POWER,
+            CONF_INVERT_MAIN_METER_POWER,
             ENTITY_KEY_PV_DIRECT_CONSUMPTION,
             ENTITY_KEY_PV_TOTAL_CONSUMPTION,
             ENTITY_KEY_PROPERTY_CONSUMPTION_TOTAL,
@@ -982,7 +988,7 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
                         auto_filled_keys.add(key)
                         auto_filled_labels.append(_AUTO_DETECT_LABELS.get(key, key))
 
-        # The two "invert sign" checkboxes (POWER_SIGN_OPTIONS in const.py):
+        # The "invert sign" checkboxes (POWER_SIGN_OPTIONS in const.py):
         # the saved choice -- unless the power field was just auto-filled
         # or the option was never saved, then whatever the source's own
         # integration needs (SIGN_INVERTED_PLATFORMS).

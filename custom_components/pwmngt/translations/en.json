@@ -75,6 +75,8 @@
             "data": {
               "grid_power": "Grid power",
               "invert_grid_power": "Invert grid power sign",
+              "main_meter_power": "Main meter power",
+              "invert_main_meter_power": "Invert main meter power sign",
               "pv_direct_consumption": "PV direct consumption",
               "pv_total_consumption": "PV total consumption",
               "property_consumption_total": "Total property consumption"
@@ -82,6 +84,8 @@
             "data_description": {
               "grid_power": "The entity that reports current power flow to/from the grid (W). Only \"W\"-unit sensors are listed.",
               "invert_grid_power": "Tick if the grid power entity reports export as positive. PwMngt expects positive = buying from the grid.",
+              "main_meter_power": "The entity that reports current power flow to/from the grid (W) measured at the property's main board -- e.g. when a rental unit sits outside the inverter's own meter. Only \"W\"-unit sensors are listed. Used only for \"Grid purchase cost\" -- all other control and calculations still use the grid power. Optional -- leave empty (\"Not available\") if the inverter's meter sits at the main board; purchased electricity is then calculated from the grid power.",
+              "invert_main_meter_power": "Tick if the main meter reports export as positive. PwMngt expects positive = buying from the grid.",
               "pv_direct_consumption": "Growatt Modbus: leave empty -- PwMngt calculates it from House Consumption, PV, grid import and battery discharge. Otherwise: the entity that reports power currently consumed directly from PV production (W), without going through the battery. Only \"W\"-unit sensors are listed.",
               "pv_total_consumption": "Growatt Modbus: leave empty -- PwMngt sums PV direct consumption over time. Otherwise: the entity that reports total cumulative PV consumption (kWh). Only \"kWh\"-unit sensors are listed.",
               "property_consumption_total": "The house's own cumulative consumption (kWh) -- WITHOUT the battery's charging, from the grid or PV. A counter that includes battery charging makes the night consumption, and so Battery nightly target, too high: the battery is then charged more every night. Use your inverter's own house consumption counter -- pre-filled automatically for supported brands. Must be a raw, ever-increasing lifetime counter, not a Daily Utility Meter helper (PwMngt tracks the local-midnight reset itself). Only \"kWh\"-unit sensors are listed."
@@ -213,6 +217,8 @@
           "pv_total_consumption": "PV total consumption",
           "grid_power": "Grid power",
           "invert_grid_power": "Invert grid power sign",
+          "main_meter_power": "Main meter power",
+          "invert_main_meter_power": "Invert main meter power sign",
           "pv_forecast_today": "PV forecast today",
           "pv_forecast_tomorrow": "PV forecast tomorrow",
           "spot_electricity_price": "Electricity price (incl. VAT)",
@@ -251,6 +257,8 @@
           "pv_total_consumption": "Growatt Modbus: leave empty -- PwMngt sums PV direct consumption over time. Otherwise: the entity that reports total cumulative PV consumption (kWh). Only \"kWh\"-unit sensors are listed.",
           "grid_power": "The entity that reports current power flow to/from the grid (W). Only \"W\"-unit sensors are listed.",
           "invert_grid_power": "Tick if the grid power entity reports export as positive. PwMngt expects positive = buying from the grid.",
+          "main_meter_power": "The entity that reports current power flow to/from the grid (W) measured at the property's main board -- e.g. when a rental unit sits outside the inverter's own meter. Only \"W\"-unit sensors are listed. Used only for \"Grid purchase cost\" -- all other control and calculations still use the grid power. Optional -- leave empty (\"Not available\") if the inverter's meter sits at the main board; purchased electricity is then calculated from the grid power.",
+          "invert_main_meter_power": "Tick if the main meter reports export as positive. PwMngt expects positive = buying from the grid.",
           "pv_forecast_today": "The entity that reports today's forecasted PV production for the whole plant (kWh), e.g. from a solar forecast integration. Only \"kWh\"-unit sensors are listed. Pre-filled automatically if Solcast PV Forecast is installed and unambiguous -- pick a different entity if you don't want that.",
           "pv_forecast_tomorrow": "The entity that reports tomorrow's forecasted PV production for the whole plant (kWh), e.g. from a solar forecast integration. Only \"kWh\"-unit sensors are listed. Pre-filled automatically if Solcast PV Forecast is installed and unambiguous -- pick a different entity if you don't want that.",
           "spot_electricity_price": "The entity that reports your current total electricity price including VAT/tariffs (kr/kWh) -- not the raw spot price -- e.g. Strømligning's own VAT-inclusive price sensor. Only \"kr/kWh\"-unit sensors are listed.",

@@ -9,7 +9,10 @@ share of the battery's discharge on top of what was bought, so a night
 charge counted twice. This module counts what was bought, once, at the
 hour it was bought -- the electricity bill:
 
-- every rise in PwM PV's "Energy import" (kWh) x the current price
+- every rise in PwM PV's "Energy import" (kWh) -- or, issue #152, its
+  "Main meter energy import" when the optional field Main meter power is
+  picked (the purchase at the main board, e.g. a rental unit included) --
+  x the current price
   (hub_properties.electricity_price(), Strømligning + surcharge -- the
   same price the savings use), booked continuously, not once an hour
 - everything bought counts, the battery's grid charging included; sales
@@ -61,7 +64,12 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import dt as dt_util
 
-from ..const import CONF_ENTITY_MAP, DOMAIN, ENTITY_KEY_SPOT_ELECTRICITY_PRICE
+from ..const import (
+    CONF_ENTITY_MAP,
+    DOMAIN,
+    ENTITY_KEY_MAIN_METER_POWER,
+    ENTITY_KEY_SPOT_ELECTRICITY_PRICE,
+)
 from ..devices import hub_device_info
 from ..helpers.last_period_helper import LastPeriodMixin
 from ..helpers.state_helper import read_float_state
@@ -71,8 +79,11 @@ from .savings_data import HourlyCounterState, read_counter_delta
 LOGGER = logging.getLogger(__name__)
 
 # PwM PV's "Energy import" (sensor.py, PwM_PV_INTEGRAL_SENSORS), found by
-# its unique_id suffix -- never by entity_id.
+# its unique_id suffix -- never by entity_id. Issue #152: with the optional
+# field Main meter power picked, PwM PV's "Main meter energy import"
+# instead -- the inverter's own meter may sit behind e.g. a rental unit.
 _SOURCE_KEY = "energy_import"
+_MAIN_METER_SOURCE_KEY = "main_meter_energy_import"
 
 _TOTAL_KEY = "grid_purchase_cost"
 
@@ -345,8 +356,15 @@ class PwMngtGridPurchaseCostSensor(RestoreEntity, SensorEntity):
             self.async_on_remove(async_call_later(self.hass, 2, _retry))
 
     def _start_source_tracking(self) -> bool:
+        # A switch of source re-anchors the counter (read_counter_delta: a
+        # new entity_id books 0 and becomes the baseline) -- no jump.
+        source_key = (
+            _MAIN_METER_SOURCE_KEY
+            if self._entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_MAIN_METER_POWER)
+            else _SOURCE_KEY
+        )
         source_entity_id = er.async_get(self.hass).async_get_entity_id(
-            "sensor", DOMAIN, f"{self._entry.entry_id}_pv_{_SOURCE_KEY}"
+            "sensor", DOMAIN, f"{self._entry.entry_id}_pv_{source_key}"
         )
         if not source_entity_id:
             return False

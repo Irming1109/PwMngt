@@ -170,6 +170,11 @@ ENTITY_KEY_PV3_POWER = "pv3_power"
 ENTITY_KEY_PV_DIRECT_CONSUMPTION = "pv_direct_consumption"
 ENTITY_KEY_PV_TOTAL_CONSUMPTION = "pv_total_consumption"
 ENTITY_KEY_GRID_POWER = "grid_power"
+# Issue #152: optional -- the power (W) at the property's main board, for
+# installs where the inverter's own meter (Grid power) sits behind e.g. a
+# rental unit. Read only by data/grid_purchase_cost.py (via PwM PV's Main
+# meter energy import); everything else keeps using Grid power.
+ENTITY_KEY_MAIN_METER_POWER = "main_meter_power"
 ENTITY_KEY_PV_FORECAST_TODAY = "pv_forecast_today"
 ENTITY_KEY_PV_FORECAST_TOMORROW = "pv_forecast_tomorrow"
 # Current load (A) on each phase of the property's main fuse. Optional --
@@ -489,15 +494,18 @@ INVERTER_CORE_AUTO_DETECT_NAMES: dict[str, dict[str, dict[str, str]]] = {
 
 CONF_INVERT_GRID_POWER = "invert_grid_power"
 CONF_INVERT_BATTERY_POWER = "invert_battery_power"
+CONF_INVERT_MAIN_METER_POWER = "invert_main_meter_power"
 
 POWER_SIGN_OPTIONS: dict[str, str] = {
     ENTITY_KEY_GRID_POWER: CONF_INVERT_GRID_POWER,
     ENTITY_KEY_BATTERY_POWER: CONF_INVERT_BATTERY_POWER,
+    ENTITY_KEY_MAIN_METER_POWER: CONF_INVERT_MAIN_METER_POWER,
 }
 
 SIGN_INVERTED_PLATFORMS: dict[str, frozenset[str]] = {
     ENTITY_KEY_GRID_POWER: frozenset(),
     ENTITY_KEY_BATTERY_POWER: frozenset({GROWATT_MODBUS_PLATFORM}),
+    ENTITY_KEY_MAIN_METER_POWER: frozenset(),
 }
 
 # growatt_modbus sensors (original_name) that data/inverter_derived_data.py

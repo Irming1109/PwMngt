@@ -40,6 +40,7 @@ from .const import (
     ENTITY_KEY_PV_DIRECT_CONSUMPTION,
     ENTITY_KEY_PV_TOTAL_CONSUMPTION,
     ENTITY_KEY_GRID_POWER,
+    ENTITY_KEY_MAIN_METER_POWER,
     ENTITY_KEY_PV_FORECAST_TODAY,
     ENTITY_KEY_PV_FORECAST_TOMORROW,
     ENTITY_KEY_SPOT_ELECTRICITY_PRICE,
@@ -166,6 +167,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         entity = PwMngtEnergyIntegrationSensor(description, entry, source_split_key)
         LOGGER.info("Added PV energy-integration sensor with entity_id '%s'", entity.entity_id)
         sensors.append(entity)
+
+    # Issue #152: the main meter's purchase -- only when that optional
+    # field is picked, and read only by Grid purchase cost.
+    if entity_map.get(ENTITY_KEY_MAIN_METER_POWER):
+        description, entity_map_key, split_fn = PwM_PV_MAIN_METER_SPLIT_SENSOR
+        sensors.append(PwMngtGridSplitSensor(description, entry, entity_map_key, split_fn))
+        description, source_split_key = PwM_PV_MAIN_METER_INTEGRAL_SENSOR
+        sensors.append(PwMngtEnergyIntegrationSensor(description, entry, source_split_key))
 
     # Issue #77: the inverter's own consumption (W) and today's kWh of it.
     # Issue #97: the house's power.
@@ -875,6 +884,36 @@ PwM_PV_INTEGRAL_SENSORS: list[tuple[SensorEntityDescription, str]] = [
         "battery_discharge_power",
     ),
 ]
+
+
+# Issue #152 -- no Node-RED counterpart: the purchase measured at the
+# property's main board (optional field Main meter power), split and
+# integrated exactly like Grid import power / Energy import. Only created
+# when the field is picked; only data/grid_purchase_cost.py reads it.
+PwM_PV_MAIN_METER_SPLIT_SENSOR: tuple[SensorEntityDescription, str, Callable[[float], float]] = (
+    SensorEntityDescription(
+        key="main_meter_import_power",
+        name="Main meter import power",
+        icon="mdi:transmission-tower-import",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="W",
+    ),
+    ENTITY_KEY_MAIN_METER_POWER,
+    lambda value: value if value > 0 else 0.0,
+)
+PwM_PV_MAIN_METER_INTEGRAL_SENSOR: tuple[SensorEntityDescription, str] = (
+    SensorEntityDescription(
+        key="main_meter_energy_import",
+        name="Main meter energy import",
+        icon="mdi:import",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement="kWh",
+        suggested_display_precision=2,
+    ),
+    "main_meter_import_power",
+)
 
 
 # Issue #151: the daily totals with a last_period attribute (yesterday's

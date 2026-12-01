@@ -75,6 +75,8 @@
             "data": {
               "grid_power": "Neteffekt",
               "invert_grid_power": "Vend fortegn på neteffekt",
+              "main_meter_power": "Hovedmåler effekt",
+              "invert_main_meter_power": "Vend fortegn på hovedmåler effekt",
               "pv_direct_consumption": "PV direkte forbrug",
               "pv_total_consumption": "PV samlet forbrug",
               "property_consumption_total": "Ejendommens samlede forbrug"
@@ -82,6 +84,8 @@
             "data_description": {
               "grid_power": "Den entity, der viser den aktuelle effekt til/fra nettet (W). Kun sensorer med enheden \"W\" vises.",
               "invert_grid_power": "Sæt flueben, hvis neteffekten viser salg som positiv. PwMngt forventer positiv = køb fra nettet.",
+              "main_meter_power": "Den entity, der viser den aktuelle effekt til/fra nettet målt ved ejendommens hovedtavle (W), fx når et lejemål ligger uden for inverterens egen måler. Kun sensorer med enheden \"W\" vises. Bruges kun til \"Grid purchase cost\" -- al anden styring og beregning bruger stadig neteffekten. Valgfri -- lad feltet stå tomt (\"Ikke tilgængelig\"), hvis inverterens måler sidder ved hovedtavlen; så regnes købt strøm ud fra neteffekten.",
+              "invert_main_meter_power": "Sæt flueben, hvis hovedmåleren viser salg som positiv. PwMngt forventer positiv = køb fra nettet.",
               "pv_direct_consumption": "Growatt Modbus: lad feltet stå tomt -- PwMngt beregner det selv ud fra husforbrug, PV, netkøb og batteriafladning. Ellers: den entity, der viser den effekt, der lige nu bruges direkte fra PV-produktionen (W) uden om batteriet. Kun sensorer med enheden \"W\" vises.",
               "pv_total_consumption": "Growatt Modbus: lad feltet stå tomt -- PwMngt summerer selv PV direkte forbrug over tid. Ellers: den entity, der viser det samlede, akkumulerede PV-forbrug (kWh). Kun sensorer med enheden \"kWh\" vises.",
               "property_consumption_total": "Husets eget akkumulerede forbrug (kWh) -- UDEN batteriets ladning, hverken fra nettet eller PV. Tæller sensoren batteriladningen med, bliver natforbruget og dermed Battery nightly target for højt, og batteriet lades mere for hver nat. Brug inverterens egen tæller for husforbrug -- den udfyldes automatisk for understøttede mærker. Skal være en rå tæller, der kun stiger og aldrig nulstilles, ikke en Daily Utility Meter-hjælper (PwMngt håndterer selv nulstillingen ved midnat). Kun sensorer med enheden \"kWh\" vises."
@@ -213,6 +217,8 @@
           "pv_total_consumption": "PV samlet forbrug",
           "grid_power": "Neteffekt",
           "invert_grid_power": "Vend fortegn på neteffekt",
+          "main_meter_power": "Hovedmåler effekt",
+          "invert_main_meter_power": "Vend fortegn på hovedmåler effekt",
           "pv_forecast_today": "PV-prognose i dag",
           "pv_forecast_tomorrow": "PV-prognose i morgen",
           "spot_electricity_price": "Elpris (inkl. moms)",
@@ -251,6 +257,8 @@
           "pv_total_consumption": "Growatt Modbus: lad feltet stå tomt -- PwMngt summerer selv PV direkte forbrug over tid. Ellers: den entity, der viser det samlede, akkumulerede PV-forbrug (kWh). Kun sensorer med enheden \"kWh\" vises.",
           "grid_power": "Den entity, der viser den aktuelle effekt til/fra nettet (W). Kun sensorer med enheden \"W\" vises.",
           "invert_grid_power": "Sæt flueben, hvis neteffekten viser salg som positiv. PwMngt forventer positiv = køb fra nettet.",
+          "main_meter_power": "Den entity, der viser den aktuelle effekt til/fra nettet målt ved ejendommens hovedtavle (W), fx når et lejemål ligger uden for inverterens egen måler. Kun sensorer med enheden \"W\" vises. Bruges kun til \"Grid purchase cost\" -- al anden styring og beregning bruger stadig neteffekten. Valgfri -- lad feltet stå tomt (\"Ikke tilgængelig\"), hvis inverterens måler sidder ved hovedtavlen; så regnes købt strøm ud fra neteffekten.",
+          "invert_main_meter_power": "Sæt flueben, hvis hovedmåleren viser salg som positiv. PwMngt forventer positiv = køb fra nettet.",
           "pv_forecast_today": "Den entity, der viser dagens forventede PV-produktion for hele anlægget (kWh), fx fra en solprognose-integration. Kun sensorer med enheden \"kWh\" vises. Udfyldes automatisk, hvis Solcast PV Forecast er installeret og entydig -- vælg en anden entity, hvis du ikke vil det.",
           "pv_forecast_tomorrow": "Den entity, der viser morgendagens forventede PV-produktion for hele anlægget (kWh), fx fra en solprognose-integration. Kun sensorer med enheden \"kWh\" vises. Udfyldes automatisk, hvis Solcast PV Forecast er installeret og entydig -- vælg en anden entity, hvis du ikke vil det.",
           "spot_electricity_price": "Den entity, der viser din samlede elpris lige nu inkl. moms og tariffer (kr/kWh) -- ikke den rå spotpris -- fx Strømlignings egen pris-sensor inkl. moms. Kun sensorer med enheden \"kr/kWh\" vises.",
