@@ -482,6 +482,30 @@
           }
         }
       },
+      "own_production_export_today": {
+        "name": "Own production export today",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
+      },
+      "own_production_export_month": {
+        "name": "Own production export this month",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
+      },
+      "own_production_export_year": {
+        "name": "Own production export this year",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
+      },
       "battery_charge_status": {
         "state": {
           "not_calculated": "Not calculated",
@@ -642,7 +666,11 @@
         "own_production_savings_year": "Own production savings this year",
         "battery_charging_savings_today": "Battery charging savings today",
         "battery_charging_savings_month": "Battery charging savings this month",
-        "battery_charging_savings_year": "Battery charging savings this year"
+        "battery_charging_savings_year": "Battery charging savings this year",
+        "own_production_export": "Own production export (sum)",
+        "own_production_export_today": "Own production export today",
+        "own_production_export_month": "Own production export this month",
+        "own_production_export_year": "Own production export this year"
       }
     }
   },

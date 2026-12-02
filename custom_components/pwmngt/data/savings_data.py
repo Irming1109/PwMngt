@@ -143,6 +143,24 @@ pwmngt.adjust_savings can move a period total too (it shifts the
 period's baseline) -- e.g. to start "this year" from an existing utility
 meter's value instead of 0.
 
+Own production export (issue #164, Claus 2026-12-02, no Node-RED
+counterpart): what the PV sent to the grid earned -- every hour's rise in
+PwM PV's "Energy export" (found by unique_id) x that hour's sale price
+(hub_properties.sale_price_now(), Strømligning's sale price for surplus
+production without VAT, shifted at +60 s like the purchase price),
+whether the PV went straight out (charging blocked, a full battery) or
+the battery sold it. The battery's grid-share sale is left out -- it is
+in battery_charging_savings already. Unlike the two above it may fall (a
+negative sale price), has no high-water mark, and it is part of Total
+savings, with today / this month / this year as the other kinds.
+battery_sale_pv_kwh/battery_sale_pv_revenue show the PV part of the
+battery's sales.
+
+| Node-RED sensor | PwMngt |
+|---|---|
+| (none) | sensor "Own production export" (hub "PwM", since installation) |
+| (none) | sensors "Own production export today / this month / this year" |
+
 Triggers: every hour, on the hour (00:00-23:00), all day. Two separately-
 delayed runs off that same trigger, exactly matching Claus's own delay
 nodes (randomFirst/randomLast on Node-RED's "delay" pauseType are inert,
@@ -235,7 +253,9 @@ SAVINGS_PERIODS: dict[str, str] = {
 # the matching headline sensor's key.
 _PRODUCTION = "own_production_savings"
 _BATTERY = "battery_charging_savings"
-SAVINGS_PERIOD_KINDS: tuple[str, ...] = (_PRODUCTION, _BATTERY)
+# Issue #164: the income from the PV sent to the grid.
+_EXPORT = "own_production_export"
+SAVINGS_PERIOD_KINDS: tuple[str, ...] = (_PRODUCTION, _BATTERY, _EXPORT)
 
 
 def period_total_key(kind: str, period: str) -> str:
@@ -298,7 +318,8 @@ PwM_SAVINGS_HEADLINE_SENSORS: list[SensorEntityDescription] = [
         state_class=SensorStateClass.TOTAL,
         native_unit_of_measurement="DKK",
     ),
-    # Issue #98 (Claus 2026-11-17): the two above added together.
+    # Issue #98 (Claus 2026-11-17): the two above added together --
+    # issue #164: and Own production export.
     SensorEntityDescription(
         key="total_savings",
         name="Total savings",
@@ -307,11 +328,28 @@ PwM_SAVINGS_HEADLINE_SENSORS: list[SensorEntityDescription] = [
         state_class=SensorStateClass.TOTAL,
         native_unit_of_measurement="DKK",
     ),
+    # Issue #164 (Claus 2026-12-02): what the PV sent to the grid earned.
+    SensorEntityDescription(
+        key="own_production_export",
+        name="Own production export",
+        icon="mdi:transmission-tower-export",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement="DKK",
+    ),
 ]
 
 _PERIOD_NAMES = {"today": "today", "month": "this month", "year": "this year"}
-_KIND_NAMES = {_PRODUCTION: "Own production savings", _BATTERY: "Battery charging savings"}
-_KIND_ICONS = {_PRODUCTION: "mdi:solar-power-variant", _BATTERY: "mdi:battery-heart-variant"}
+_KIND_NAMES = {
+    _PRODUCTION: "Own production savings",
+    _BATTERY: "Battery charging savings",
+    _EXPORT: "Own production export",
+}
+_KIND_ICONS = {
+    _PRODUCTION: "mdi:solar-power-variant",
+    _BATTERY: "mdi:battery-heart-variant",
+    _EXPORT: "mdi:transmission-tower-export",
+}
 
 # Issue #53: the period totals, which may go down -- state_class "total"
 # with last_reset at the period start (see PwMngtSavingsPeriodSensor).
@@ -366,13 +404,16 @@ ADJUSTABLE_SAVINGS_TOTALS: dict[str, tuple[str, str]] = {
     "purchase_price_real_without_pv": ("purchase", "purchase_price_real_without_pv"),
     "battery_grid_charge_sum": ("battery", "battery_grid_charge_sum"),
     "battery_grid_discharge_sum": ("battery", "battery_grid_discharge_sum"),
+    # Issue #164.
+    "own_production_export": ("export", "own_production_export"),
 }
 
 
 def signal_savings_update(entry_id: str) -> str:
     """Dispatcher signal PwMngtSavingsDataSensor sends after every +75 s
-    run -- the two headline sensors listen and update themselves. Payload:
-    (own_production_savings, battery_charging_savings)."""
+    run -- the headline sensors listen and update themselves. Payload:
+    (own_production_savings, battery_charging_savings, issue #164:
+    own_production_export)."""
     return f"{DOMAIN}_{entry_id}_savings_update"
 
 
@@ -435,6 +476,22 @@ class BatteryGridBalanceState:
     # and revenue (kr, the sale price, issue #72), running totals for display.
     battery_sale_kwh: float = 0.0
     battery_sale_revenue: float = 0.0
+    # Issue #164: the rest of what the battery sold -- PV -- kWh and
+    # revenue, for display; the money is in ExportIncomeState.
+    battery_sale_pv_kwh: float = 0.0
+    battery_sale_pv_revenue: float = 0.0
+    # This run's grid-share sale (kWh) -- read by calculate_export_income()
+    # in the same hour, not stored.
+    hour_sold_from_grid_kwh: float = 0.0
+
+
+@dataclass
+class ExportIncomeState:
+    """Issue #164: own_production_export -- DKK the PV sent to the grid
+    earned since installation (may fall in an hour with a negative sale
+    price)."""
+
+    own_production_export: float = 0.0
 
 
 @dataclass
@@ -454,6 +511,8 @@ class HourlyCountersState:
     grid_import: HourlyCounterState = field(default_factory=HourlyCounterState)
     battery_grid_charge: HourlyCounterState = field(default_factory=HourlyCounterState)
     battery_discharge: HourlyCounterState = field(default_factory=HourlyCounterState)
+    # Issue #164: PwM PV's Energy export.
+    grid_export: HourlyCounterState = field(default_factory=HourlyCounterState)
 
 
 @dataclass
@@ -464,6 +523,7 @@ class PeriodBaseline:
     period_id: str | None = None
     own_production_savings: float = 0.0
     battery_charging_savings: float = 0.0
+    own_production_export: float = 0.0
 
 
 def _new_period_baselines() -> dict[str, PeriodBaseline]:
@@ -475,6 +535,7 @@ class SavingsLedger:
     purchase: PurchasePriceState = field(default_factory=PurchasePriceState)
     battery: BatteryGridBalanceState = field(default_factory=BatteryGridBalanceState)
     counters: HourlyCountersState = field(default_factory=HourlyCountersState)
+    export: ExportIncomeState = field(default_factory=ExportIncomeState)
     # Plain floats, not PriceSnapshot, since 2026-10-16: there's only one
     # price left to delay by an hour (see module docstring) -- the
     # electricity tax split happens in calculate_purchase_prices() itself,
@@ -482,6 +543,11 @@ class SavingsLedger:
     # tier ahead of time.
     last_hour_price: float | None = None
     this_hour_price: float | None = None
+    # Issue #164: the sale price (kr/kWh) of the hour just ended and of
+    # this one, shifted like the prices above -- Stromligning's sale-price
+    # sensors only carry today, so 23-24 would be gone at 00:01.
+    last_hour_sale_price: float | None = None
+    this_hour_sale_price: float | None = None
     # Issue #53: period -> its baseline (see roll_periods()).
     periods: dict[str, PeriodBaseline] = field(default_factory=_new_period_baselines)
 
@@ -494,6 +560,7 @@ def real_savings(ledger: SavingsLedger) -> dict[str, float]:
         - ledger.purchase.purchase_price_real,
         _BATTERY: ledger.battery.battery_grid_discharge_sum
         - ledger.battery.battery_grid_charge_sum,
+        _EXPORT: ledger.export.own_production_export,
     }
 
 
@@ -517,6 +584,7 @@ def roll_periods(ledger: SavingsLedger, now: datetime, only_unstarted: bool = Fa
         baseline.period_id = new_id
         baseline.own_production_savings = round(current[_PRODUCTION], 2)
         baseline.battery_charging_savings = round(current[_BATTERY], 2)
+        baseline.own_production_export = round(current[_EXPORT], 2)
 
 
 def period_totals(ledger: SavingsLedger) -> dict[str, float]:
@@ -588,6 +656,29 @@ def shift_prices(ledger: SavingsLedger, new_price: float) -> SavingsLedger:
     ledger.last_hour_price = ledger.this_hour_price
     ledger.this_hour_price = new_price
     return ledger
+
+
+def shift_sale_prices(ledger: SavingsLedger, new_price: float | None) -> SavingsLedger:
+    """Issue #164: the same for the sale price -- None while there is none."""
+    ledger.last_hour_sale_price = ledger.this_hour_sale_price
+    ledger.this_hour_sale_price = new_price
+    return ledger
+
+
+def calculate_export_income(
+    state: ExportIncomeState,
+    export_kwh: float,
+    sold_from_grid_kwh: float,
+    sale_price: float,
+) -> ExportIncomeState:
+    """Issue #164 (Claus 2026-12-02): the hour's export (kWh) x its sale
+    price -- PV sent straight to the grid (charging blocked, a full
+    battery) and PV the battery sold alike. The battery's grid-share sale
+    is already in battery_charging_savings, so it is left out."""
+    pv_kwh = max(export_kwh - sold_from_grid_kwh, 0.0)
+    return ExportIncomeState(
+        own_production_export=round(state.own_production_export + pv_kwh * sale_price, 2)
+    )
 
 
 def tax_period_id(now, billing_period_is_quarter: bool) -> str:
@@ -794,6 +885,7 @@ def calculate_battery_grid_balance(
     sold_from_grid = (
         min(max(sold_kwh, 0.0), battery_discharge_from_grid) if sale_price is not None else 0.0
     )
+    sold_pv = max(sold_kwh - sold_from_grid, 0.0) if sale_price is not None else 0.0
     house_from_grid = battery_discharge_from_grid - sold_from_grid
     battery_grid_discharge_sum = round(
         state.battery_grid_discharge_sum
@@ -820,6 +912,12 @@ def calculate_battery_grid_balance(
         battery_sale_revenue=round(
             state.battery_sale_revenue + sold_from_grid * (sale_price or 0.0), 2
         ),
+        # Issue #164: the rest of the sale was PV.
+        battery_sale_pv_kwh=round(state.battery_sale_pv_kwh + sold_pv, 3),
+        battery_sale_pv_revenue=round(
+            state.battery_sale_pv_revenue + sold_pv * (sale_price or 0.0), 2
+        ),
+        hour_sold_from_grid_kwh=sold_from_grid,
     )
 
 
@@ -857,6 +955,14 @@ def _price_from_restored(raw: Any) -> float | None:
         return None
 
 
+def _sale_price_from_restored(raw: Any) -> float | None:
+    """Issue #164 -- None when missing (stored before #164) or broken."""
+    try:
+        return float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _periods_from_restored(raw: Any) -> dict[str, PeriodBaseline]:
     """Issue #53 -- missing (stored before 0.4.56) or broken: not started,
     roll_periods() starts it at 0."""
@@ -872,6 +978,7 @@ def _periods_from_restored(raw: Any) -> dict[str, PeriodBaseline]:
                 period_id=str(item["period_id"]),
                 own_production_savings=float(item.get(_PRODUCTION) or 0.0),
                 battery_charging_savings=float(item.get(_BATTERY) or 0.0),
+                own_production_export=float(item.get(_EXPORT) or 0.0),
             )
         except (TypeError, ValueError):
             continue
@@ -909,15 +1016,21 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                 "grid_charge_pct_prev": battery.grid_charge_pct_prev,
                 "battery_sale_kwh": battery.battery_sale_kwh,
                 "battery_sale_revenue": battery.battery_sale_revenue,
+                "battery_sale_pv_kwh": battery.battery_sale_pv_kwh,
+                "battery_sale_pv_revenue": battery.battery_sale_pv_revenue,
             },
+            "export": {"own_production_export": self.ledger.export.own_production_export},
             "counters": {
                 "household_consumption": vars(counters.household_consumption),
                 "grid_import": vars(counters.grid_import),
                 "battery_grid_charge": vars(counters.battery_grid_charge),
                 "battery_discharge": vars(counters.battery_discharge),
+                "grid_export": vars(counters.grid_export),
             },
             "last_hour_price": self.ledger.last_hour_price,
             "this_hour_price": self.ledger.this_hour_price,
+            "last_hour_sale_price": self.ledger.last_hour_sale_price,
+            "this_hour_sale_price": self.ledger.this_hour_sale_price,
             "periods": {period: vars(baseline) for period, baseline in self.ledger.periods.items()},
         }
 
@@ -953,6 +1066,15 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                     grid_charge_pct_prev=battery_raw.get("grid_charge_pct_prev"),
                     battery_sale_kwh=float(battery_raw.get("battery_sale_kwh") or 0.0),
                     battery_sale_revenue=float(battery_raw.get("battery_sale_revenue") or 0.0),
+                    battery_sale_pv_kwh=float(battery_raw.get("battery_sale_pv_kwh") or 0.0),
+                    battery_sale_pv_revenue=float(
+                        battery_raw.get("battery_sale_pv_revenue") or 0.0
+                    ),
+                ),
+                export=ExportIncomeState(
+                    own_production_export=float(
+                        (restored.get("export") or {}).get("own_production_export") or 0.0
+                    )
                 ),
                 counters=HourlyCountersState(
                     household_consumption=_counter_from_restored(
@@ -965,9 +1087,12 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                     battery_discharge=_counter_from_restored(
                         counters_raw.get("battery_discharge")
                     ),
+                    grid_export=_counter_from_restored(counters_raw.get("grid_export")),
                 ),
                 last_hour_price=_price_from_restored(last_hour_raw),
                 this_hour_price=_price_from_restored(this_hour_raw),
+                last_hour_sale_price=_sale_price_from_restored(restored.get("last_hour_sale_price")),
+                this_hour_sale_price=_sale_price_from_restored(restored.get("this_hour_sale_price")),
                 periods=_periods_from_restored(restored.get("periods")),
             )
         )
@@ -1260,8 +1385,13 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
     @callback
     def _handle_price_shift(self, _now=None) -> None:
         self._pending_shift = None
+        # Issue #164: the sale price is shifted on its own -- it does not
+        # wait for the purchase price.
+        sale_price, _source = hub_properties.sale_price_now(self.hass, dt_util.now())
+        self._ledger = shift_sale_prices(self._ledger, sale_price)
         new_price = self._read_real_price()
         if new_price is None:
+            self._write_state()
             return
         self._ledger = shift_prices(self._ledger, new_price)
         self._write_state()
@@ -1271,6 +1401,7 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
         self._pending_accumulate = None
         last_hour_real_price = self._ledger.last_hour_price
         if last_hour_real_price is None:
+            self._book_export(0.0)
             # No shift has ever completed yet (fresh install, or this is
             # the very first hourly cycle since startup) -- nothing to
             # price this hour's energy at. Node-RED: global.get() returns
@@ -1311,6 +1442,7 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
         # Issue #56: the battery first -- the purchase run takes the house's
         # grid purchase net of this hour's battery charge and discharge.
         battery_hour = (0.0, 0.0)
+        sold_from_grid = 0.0
         if battery_ready:
             self._ledger.battery = calculate_battery_grid_balance(
                 self._ledger.battery,
@@ -1327,6 +1459,7 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                 self._ledger.battery.hour_grid_charge_kwh,
                 self._ledger.battery.hour_discharge_from_grid_kwh,
             )
+            sold_from_grid = self._ledger.battery.hour_sold_from_grid_kwh
         else:
             LOGGER.debug(
                 "PwMngt: savings_data skipping this hour's battery-grid-"
@@ -1359,10 +1492,36 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                 "run -- a required hourly reading is missing"
             )
 
+        self._book_export(sold_from_grid)
+
         # Issue #53: after the booking, so the hour just booked counts in
         # the period it belongs to.
         self._roll_periods_and_write()
         self._dispatch_headline_values()
+
+    def _book_export(self, sold_from_grid: float) -> None:
+        """Issue #164: the hour's export at the hour's sale price. Without
+        a sale price the counter keeps its baseline, so the hour is booked
+        with the next one that has a price."""
+        price = self._ledger.last_hour_sale_price
+        if price is None:
+            return
+        export_kwh, export_state = self._read_counter(
+            self._grid_export_entity_id(), self._ledger.counters.grid_export
+        )
+        if export_kwh is None:
+            return
+        self._ledger.counters.grid_export = export_state
+        self._ledger.export = calculate_export_income(
+            self._ledger.export, export_kwh, sold_from_grid, price
+        )
+
+    def _grid_export_entity_id(self) -> str | None:
+        """Issue #164: PwM PV's Energy export (sensor.py), found by its
+        unique_id -- never by entity_id."""
+        return er.async_get(self.hass).async_get_entity_id(
+            "sensor", DOMAIN, f"{self._entry.entry_id}_pv_energy_export"
+        )
 
     def _roll_periods_and_write(self) -> None:
         """Issue #53: when a period is about to roll over, first write its
@@ -1498,6 +1657,11 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
             # Issue #64: the battery's sales, in all.
             "battery_sale_kwh": round(battery.battery_sale_kwh, 2),
             "battery_sale_revenue": battery.battery_sale_revenue,
+            # Issue #164: the PV the battery sold, and all PV sent to the
+            # grid (read by the headline sensors at startup, as above).
+            "battery_sale_pv_kwh": round(battery.battery_sale_pv_kwh, 2),
+            "battery_sale_pv_revenue": battery.battery_sale_pv_revenue,
+            "own_production_export": self._ledger.export.own_production_export,
         }
         # Issue #53: the period totals and each period's id.
         totals = period_totals(self._ledger)
@@ -1515,6 +1679,7 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
             signal_savings_update(self._entry.entry_id),
             self._ledger.purchase.own_production_savings,
             self._ledger.battery.battery_charging_savings,
+            self._ledger.export.own_production_export,
         )
 
 
@@ -1561,7 +1726,8 @@ class PwMngtSavingsHeadlineSensor(RestoreEntity, SensorEntity):
         self._attr_native_value = 0.0
         self._entry = entry
         # 0 = own_production_savings, 1 = battery_charging_savings -- see
-        # signal_savings_update()'s payload order -- 2 = both (issue #98).
+        # signal_savings_update()'s payload order -- 2 = all together
+        # (issue #98), 3 = own_production_export (issue #164).
         self._value_index = value_index
 
     async def async_added_to_hass(self) -> None:
@@ -1607,30 +1773,43 @@ class PwMngtSavingsHeadlineSensor(RestoreEntity, SensorEntity):
             return None
         own = _read_float_attribute(state, "own_production_savings")
         battery = _read_float_attribute(state, "battery_charging_savings")
+        export = _read_float_attribute(state, "own_production_export")
         if self._value_index == 0:
             return own
         if self._value_index == 1:
             return battery
+        if self._value_index == 3:
+            return export
         if own is None or battery is None:
             return None
-        return _headline_value(own, battery, self._value_index)
+        return _headline_value(own, battery, export or 0.0, self._value_index)
 
     @callback
-    def _handle_update(self, own_production_savings: float, battery_charging_savings: float) -> None:
+    def _handle_update(
+        self,
+        own_production_savings: float,
+        battery_charging_savings: float,
+        own_production_export: float,
+    ) -> None:
         self._attr_native_value = _headline_value(
-            own_production_savings, battery_charging_savings, self._value_index
+            own_production_savings, battery_charging_savings, own_production_export, self._value_index
         )
         self.async_write_ha_state()
 
 
-def _headline_value(own_production: float, battery_charging: float, value_index: int) -> float:
+def _headline_value(
+    own_production: float, battery_charging: float, export: float, value_index: int
+) -> float:
     """The value of headline sensor value_index (see PwMngtSavingsHeadline
-    Sensor) -- issue #98: index 2 is both together."""
+    Sensor) -- issue #98: index 2 is all of them together, issue #164:
+    index 3 is Own production export."""
     if value_index == 0:
         return own_production
     if value_index == 1:
         return battery_charging
-    return round(own_production + battery_charging, 2)
+    if value_index == 3:
+        return export
+    return round(own_production + battery_charging + export, 2)
 
 
 def _period_start(period: str, period_id: str | None) -> datetime | None:
