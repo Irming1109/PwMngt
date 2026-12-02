@@ -289,6 +289,11 @@ _STEP_UP_HOLD_SECONDS = 10 * 60
 # charge resumes or steps up in the same hour once there is room -- the
 # fuse trigger only fires at >= 20 A, never when the load falls.
 _FUSE_BLOCKED_RETRY_SECONDS = 5 * 60
+# Issue #162: right after a start the phase sensors have no value yet -- a
+# charge already running carries on this long instead of being stopped
+# for want of data (it ran before the restart; the inverter kept charging
+# through it). A new charge still waits for readable phases.
+_STARTUP_GRACE = timedelta(minutes=3)
 
 # DIFF (issue #22, Claus 2026-11-03): the night plan -- see module
 # docstring. Night = hours 0-5; the safety net stops at 06:00.
@@ -832,6 +837,12 @@ class PwMngtBatteryChargeLevelController:
         self._last_fuse_run = None
         self._last_step_down = None
         self._pending_step_up_recheck: Any = None
+        # Issue #162: when async_start() ran, whether the last run was held
+        # back only because a phase couldn't be read, and the run at the
+        # end of the start-up grace.
+        self._started_at = dt_util.utcnow()
+        self._blocked_unreadable = False
+        self._pending_grace_run: Any = None
         # Issue #17: when the battery stopped showing charge power during
         # a manual charge (None while it charges).
         self._manual_idle_since = None
@@ -867,6 +878,7 @@ class PwMngtBatteryChargeLevelController:
     @callback
     def async_start(self) -> None:
         """Subscribe to the three Node-RED triggers."""
+        self._started_at = dt_util.utcnow()
         self._unsubscribers.append(
             event.async_track_time_change(
                 self.hass, self._handle_hourly_trigger, minute=0, second=0
@@ -906,6 +918,9 @@ class PwMngtBatteryChargeLevelController:
         if self._pending_step_up_recheck is not None:
             self._pending_step_up_recheck()
             self._pending_step_up_recheck = None
+        if self._pending_grace_run is not None:
+            self._pending_grace_run()
+            self._pending_grace_run = None
 
     # -- triggers ----------------------------------------------------------
 
@@ -948,8 +963,36 @@ class PwMngtBatteryChargeLevelController:
         # Issue #101: a phase sensor that stops answering during a charge
         # stops it too (the run reads it as unreadable).
         if load is not None and load < _FUSE_OVERLOAD_THRESHOLD:
+            # Issue #162: a phase that is readable again lets a charge it
+            # held back start at once, not at the next retry.
+            if self._blocked_unreadable and self._fuse_phases_readable():
+                self._schedule_rate_limited_run()
             return
         self._run_fuse_check_if_charging()
+
+    def _fuse_phases_readable(self) -> bool:
+        return all(
+            read_float_state(self.hass.states.get(entity_id)) is not None
+            for entity_id in self._fuse_entity_ids
+        )
+
+    def _in_startup_grace(self) -> bool:
+        return dt_util.utcnow() - self._started_at < _STARTUP_GRACE
+
+    def _schedule_grace_end_run(self) -> None:
+        """Issue #162: one run when the start-up grace is over, in case the
+        phases never come back -- then the charge stops as before."""
+        if self._pending_grace_run is not None:
+            return
+        remaining = (self._started_at + _STARTUP_GRACE - dt_util.utcnow()).total_seconds()
+        self._pending_grace_run = event.async_call_later(
+            self.hass, max(remaining, 0.0) + 1, self._handle_grace_end_run
+        )
+
+    @callback
+    def _handle_grace_end_run(self, _now) -> None:
+        self._pending_grace_run = None
+        self._run_charge_level()
 
     def _run_fuse_check_if_charging(self) -> None:
         """The fuse check during a grid charge, at most once a minute."""
@@ -1121,12 +1164,24 @@ class PwMngtBatteryChargeLevelController:
                 )
             self._extending_hour = this_hour
         self._mark_night_hour(inputs.current_hour, result, night_plan)
-        if inputs.hour_is_cheap and not self._step_allowed(result):
-            return
         reached = (
             inputs.battery_soc is not None and inputs.battery_soc >= battery_target
         )
         check = automatic_fuse_check(inputs)
+        unreadable = bool(check and check.unreadable)
+        if (
+            unreadable
+            and self._in_startup_grace()
+            and currently_charging(self._read_battery_command())
+            and not reached
+        ):
+            # Issue #162: keep the charge that was running -- see
+            # _STARTUP_GRACE.
+            self._blocked_unreadable = True
+            self._schedule_grace_end_run()
+            return
+        if inputs.hour_is_cheap and not self._step_allowed(result, unreadable):
+            return
         self._apply_result(
             result,
             reached_target=battery_target if reached else None,
@@ -1143,10 +1198,9 @@ class PwMngtBatteryChargeLevelController:
                 target=battery_target,
             ),
         )
-        if (
-            fuse_limited(result, night_plan, inputs.hour_is_cheap, reached)
-            and self._pending_step_up_recheck is None
-        ):
+        held_back = fuse_limited(result, night_plan, inputs.hour_is_cheap, reached)
+        self._blocked_unreadable = unreadable and held_back
+        if held_back and self._pending_step_up_recheck is None:
             self._schedule_step_up_recheck(_FUSE_BLOCKED_RETRY_SECONDS)
 
     def _mark_night_hour(self, hour: int | None, result: str, night_plan: str | None) -> None:
@@ -1193,7 +1247,10 @@ class PwMngtBatteryChargeLevelController:
         result = calculate_manual_charge_level(inputs)
         if result is None or result == self._read_battery_command():
             return
-        if not self._step_allowed(result):
+        unreadable = any(
+            load is None for load in (inputs.fuse_load_l1, inputs.fuse_load_l2, inputs.fuse_load_l3)
+        )
+        if not self._step_allowed(result, unreadable):
             return
         async_dispatcher_send(
             self.hass,
@@ -1399,16 +1456,18 @@ class PwMngtBatteryChargeLevelController:
             return None
         return power * pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER)
 
-    def _step_allowed(self, result: str) -> bool:
+    def _step_allowed(self, result: str, unreadable: bool = False) -> bool:
         """Issue #15's step-up wait (see module docstring): records a step
         down during a cheap hour, and holds back a step up until
-        _STEP_UP_HOLD_SECONDS after the last one."""
+        _STEP_UP_HOLD_SECONDS after the last one. Issue #162: a step down
+        because a phase couldn't be read is no load to wait out."""
         current_rank = _CHARGE_LEVEL_RANK.get(self._read_battery_command() or "", 0)
         result_rank = _CHARGE_LEVEL_RANK.get(result, 0)
         now = dt_util.utcnow()
         if result_rank < current_rank:
-            self._last_step_down = now
-            self._schedule_step_up_recheck(_STEP_UP_HOLD_SECONDS)
+            if not unreadable:
+                self._last_step_down = now
+                self._schedule_step_up_recheck(_STEP_UP_HOLD_SECONDS)
             return True
         if result_rank > current_rank and self._last_step_down is not None:
             remaining = (
