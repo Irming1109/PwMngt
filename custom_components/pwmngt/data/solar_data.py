@@ -128,6 +128,9 @@ KEY_BATTERY_NIGHTLY_TARGET_BASIS = "battery_nightly_target_basis"
 # Issue #59: tomorrow's forecast (kWh, Solcast's normal estimate) for each
 # hour 06, 07 ... 16 -- a list, read by data/battery_charge_decision.py.
 KEY_PV_FORECAST_HOURLY_6_17_TOMORROW = "pv_forecast_hourly_6_17_tomorrow"
+# Issue #167: the same for today -- read by data/battery_plan.py's SoC
+# estimate (via data/battery_data.py).
+KEY_PV_FORECAST_HOURLY_6_17_TODAY = "pv_forecast_hourly_6_17_today"
 PV_FORECAST_DAY_HOURS = range(6, 17)
 
 # Old key="udsving_60min" (sensor.udsving_60min) -- see data/pv_shift_data.py.
@@ -314,6 +317,10 @@ def calculate_solar_data(inputs: SolarInputs) -> dict[str, float | None]:
 
     values[KEY_PV_FORECAST_HOURLY_6_17_TOMORROW] = [
         round(sum_pv_forecast(inputs.tomorrow_hourly, hour, hour + 1), 2)
+        for hour in PV_FORECAST_DAY_HOURS
+    ]
+    values[KEY_PV_FORECAST_HOURLY_6_17_TODAY] = [
+        round(sum_pv_forecast(inputs.today_hourly, hour, hour + 1), 2)
         for hour in PV_FORECAST_DAY_HOURS
     ]
 
@@ -639,9 +646,8 @@ class PwMngtSolarDataSensor(RestoreEntity, _PwMngtSolarEntity):
     def extra_state_attributes(self) -> dict[str, float | None]:
         data = self.coordinator.data or {}
         attributes = {key: data.get(key) for key in PwM_SOLAR_DATA_ATTRIBUTES}
-        attributes[KEY_PV_FORECAST_HOURLY_6_17_TOMORROW] = data.get(
-            KEY_PV_FORECAST_HOURLY_6_17_TOMORROW
-        )
+        for key in (KEY_PV_FORECAST_HOURLY_6_17_TOMORROW, KEY_PV_FORECAST_HOURLY_6_17_TODAY):
+            attributes[key] = data.get(key)
         return attributes
 
 

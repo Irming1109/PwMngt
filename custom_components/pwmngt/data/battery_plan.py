@@ -9,10 +9,14 @@ running the very same calculate_battery_data() once per hour on the
 inputs that hour is expected to have, so the rules exist in one place
 only -- this module holds no rule of its own, only the assumptions about
 the future:
-- the SoC stays where it is now, except in a planned grid charge hour
-  (Battery charge status: hour_N, charge_target; issue #75's
-  today_charge_hours), where it rises evenly towards the charge target,
-  and in a sale hour (#64), where it ends at the hour's floor;
+- the SoC rises evenly towards the charge target in a planned grid
+  charge hour (Battery charge status: hour_N, charge_target; issue #75's
+  today_charge_hours) and ends at the hour's floor in a sale hour (#64);
+  issue #167: in every other hour it follows the solar forecast less the
+  house's average consumption for the hour (SocForecast) -- never above
+  100 % and never under the hour's floor (or the SoC, when that is
+  lower: the battery holds, the grid covers the house). Without the
+  numbers (no battery size) it stays where it is, as before #167;
 - the hour's price is Strømligning's for that hour (with the surcharge);
 - no car charges, nothing is blocked, the battery command is "internal"
   (a planned charge hour: charge_now_100);
@@ -61,8 +65,54 @@ _PLAN_HOURS = 2 * 24  # today 00:00 to tomorrow 24:00
 _PLANNED_MINUTE = 30
 _COMMAND_INTERNAL = "internal"
 _COMMAND_CHARGE = "charge_now_100"
+# The commands a grid charge runs under -- its hour doesn't follow the
+# forecast (issue #167).
+_CHARGING_COMMANDS = frozenset({"charge_now_25", "charge_now_50", "charge_now_75", "charge_now_100"})
 _STATUS_YES_TODAY = "yes_today"
 _STATUS_YES_TOMORROW = "yes_tomorrow"
+
+
+@dataclass
+class SocForecast:
+    """Issue #167: what the SoC estimate needs -- kWh per hour.
+
+    pv_today/pv_tomorrow: Solcast's normal forecast for 06-16 (solar_data's
+    pv_forecast_hourly_6_17_today/_tomorrow); evening_need: what the
+    battery covers 17-23 (evening_hourly_need(), already net of the PV
+    17-21); day_need: the house 06-16; night_need_per_hour: 00-05. The
+    same consumption serves today and tomorrow."""
+
+    pv_today: dict[int, float]
+    pv_tomorrow: dict[int, float]
+    day_need: dict[int, float]
+    evening_need: dict[int, float]
+    night_need_per_hour: float
+    battery_size: float
+    battery_factor: float
+
+    def change(self, hour: int, is_today: bool) -> float:
+        """The SoC points the hour adds (PV surplus) or takes (the house)."""
+        pv = (self.pv_today if is_today else self.pv_tomorrow).get(hour, 0.0)
+        if hour in self.evening_need:
+            need = self.evening_need[hour]
+        elif hour in self.day_need:
+            need = self.day_need[hour]
+        else:
+            need = self.night_need_per_hour
+        net = pv - need
+        # The battery factor is SoC kWh per house kWh -- a charge gets it
+        # the other way round.
+        kwh = net / self.battery_factor if net > 0 else net * self.battery_factor
+        return kwh / self.battery_size * 100
+
+
+def follow_forecast(soc: float, points: float, floor: float, share: float = 1.0) -> float:
+    """Issue #167: the SoC after (a share of) an hour of PV and house --
+    at most 100, and never under the floor (or the SoC, when lower)."""
+    after = soc + points * share
+    if points >= 0:
+        return min(100.0, max(soc, after))
+    return max(after, min(floor, soc))
 
 
 @dataclass
@@ -129,6 +179,7 @@ def plan_battery_day(
     prices_today: dict[int, float],
     prices_tomorrow: dict[int, float],
     past: dict[int, dict[str, Any]],
+    forecast: SocForecast | None = None,
 ) -> list[dict[str, Any]]:
     """The plan, one entry per hour -- see the module docstring. inputs and
     ledger are this run's (the ledger after it); neither is changed."""
@@ -149,6 +200,9 @@ def plan_battery_day(
             entries.append(
                 {**rule_now.as_dict(), "start": start.isoformat(), "floor": round(min_soc_now), "planned": False}
             )
+            if forecast is not None and inputs.battery_command not in _CHARGING_COMMANDS and not ledger.selling:
+                # The rest of this hour.
+                soc = follow_forecast(soc, forecast.change(hour, True), min_soc_now, 1 - now.minute / 60)
             continue
         prices = prices_today if is_today else prices_tomorrow
         price = prices.get(hour)
@@ -191,6 +245,8 @@ def plan_battery_day(
             # The sale runs the battery down to the hour's floor.
             soc = min(soc, float(min_soc))
             ledger = replace(ledger, selling=False)
+        elif forecast is not None and not charging:
+            soc = follow_forecast(soc, forecast.change(hour, is_today), float(min_soc))
     return entries
 
 

@@ -4891,6 +4891,7 @@ const PWM_PLAN_TEXTS = {
   en: {
     title: "Battery plan",
     soc: "SoC",
+    socExpected: "Expected SoC",
     minSoc: "Min SoC",
     planned: "Planned min SoC",
     target: "Target",
@@ -4936,6 +4937,7 @@ const PWM_PLAN_TEXTS = {
   da: {
     title: "Batteriplan",
     soc: "SoC",
+    socExpected: "Forventet SoC",
     minSoc: "Min-SoC",
     planned: "Planlagt min-SoC",
     target: "Target",
@@ -5545,7 +5547,9 @@ class PwMBatteryPlanCard extends HTMLElement {
         dot.setAttribute("cx", sx);
         dot.setAttribute("cy", y(value));
         const color = getComputedStyle(dot).fill;
-        rows.push(`<tr><td><i style="background: ${color}"></i>${labels[name]}</td><td>${Math.round(value)} %</td></tr>`);
+        // Issue #167: ahead of now the SoC is the plan's estimate.
+        const label = name === "soc" && time > now ? t.socExpected : labels[name];
+        rows.push(`<tr><td><i style="background: ${color}"></i>${label}</td><td>${Math.round(value)} %</td></tr>`);
       }
       const clock = new Date(time).toLocaleTimeString(this._language(), { hour: "2-digit", minute: "2-digit" });
       const readout = `<div class="values"><div class="time">${clock}</div><table>${rows.join("")}</table></div>`;

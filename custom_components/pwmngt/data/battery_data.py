@@ -1093,6 +1093,19 @@ def _float_or_none(value: Any) -> float | None:
         return None
 
 
+def _day_hour_kwh(value: Any) -> dict[int, float]:
+    """Issue #167: solar_data's hourly list for 06, 07 ... 16 as hour ->
+    kWh (missing or unknown hours left out, so they count as no PV)."""
+    if not isinstance(value, list):
+        return {}
+    hours: dict[int, float] = {}
+    for index, item in enumerate(value):
+        kwh = _float_or_none(item)
+        if kwh is not None:
+            hours[_DAY_PLAN_FIRST_HOUR + index] = kwh
+    return hours
+
+
 def effective_target(target: float, ledger: "BatteryLedger", now: datetime) -> float:
     """Issue #64 (Claus 2026-11-10): the night charge for a sale goes above
     battery_nightly_target -- that higher level is the target (the cap on
@@ -2288,7 +2301,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
         rather than stopping the run."""
         try:
             # Imported here: battery_plan imports this module.
-            from .battery_plan import day_charge_plans, plan_battery_day, recorded_hour
+            from .battery_plan import SocForecast, day_charge_plans, plan_battery_day, recorded_hour
 
             now = inputs.now
             today = now.date().isoformat()
@@ -2311,6 +2324,19 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
                 prices_tomorrow = hub_properties.electricity_prices_tomorrow(
                     self.hass, self._entry, self._tomorrow_prices_entity_id
                 )
+            forecast = None
+            if pv_release_inputs is not None:
+                # Issue #167: the SoC estimate.
+                solar = self._attributes_of(pv_properties.solar_data_entity_id)
+                forecast = SocForecast(
+                    pv_today=_day_hour_kwh(solar.get("pv_forecast_hourly_6_17_today")),
+                    pv_tomorrow=_day_hour_kwh(solar.get("pv_forecast_hourly_6_17_tomorrow")),
+                    day_need=pv_release_inputs.day_need,
+                    evening_need=pv_release_inputs.evening_need,
+                    night_need_per_hour=pv_release_inputs.night_need_per_hour,
+                    battery_size=pv_release_inputs.battery_size,
+                    battery_factor=pv_release_inputs.battery_factor,
+                )
             date, past = self._past_rules
             if date != today:
                 past = {}
@@ -2324,6 +2350,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
                 prices_today,
                 prices_tomorrow,
                 past,
+                forecast,
             )
             # Remember this hour's rule for the rest of the day.
             self._past_rules = (today, {**past, now.hour: recorded_hour(plan[now.hour])})
