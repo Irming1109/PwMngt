@@ -1359,6 +1359,8 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self._pending_hourly_recheck: Any = None
         self._pending_price_change: Any = None
         self._tomorrow_entity_id: str | None = None
+        # Issue #158: the last run planned without tomorrow's sale prices.
+        self._planned_without_sale_prices = False
         # Issue #105 -- see PwMngtBatteryChargeDecisionStoredData.
         self._manual: dict[str, Any] | None = None
         self._auto_plan: dict[str, Any] | None = None
@@ -1532,6 +1534,17 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 self.hass, [tomorrow_entity_id], self._handle_tomorrow_prices
             )
         )
+        # Issue #158: the sale prices come from another Strømligning sensor,
+        # which can turn "on" a few ms after the one above -- re-plan then.
+        sale_entity_id = auto_detect_tomorrow_prices_entity_id(
+            self.hass, hub_properties.TOMORROW_SPOT_EX_VAT_TRANSLATION_KEY
+        )
+        if sale_entity_id and sale_entity_id != tomorrow_entity_id:
+            self.async_on_remove(
+                event.async_track_state_change_event(
+                    self.hass, [sale_entity_id], self._handle_tomorrow_sale_prices
+                )
+            )
 
         # Price-difference threshold change (Node-RED: ha-select "PV batteri
         # ladning pris difference", gated 18:00-23:30). Issue #64: the sale
@@ -1951,6 +1964,20 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self._run()
 
     @callback
+    def _handle_tomorrow_sale_prices(self, state_event) -> None:
+        """Issue #158: tomorrow's sale prices just came out -- re-plan when
+        the standing plan for tomorrow was made without them. Today's own
+        plan ("yes_today") is left alone, as _handle_tomorrow_prices does."""
+        new_state = state_event.data.get("new_state")
+        if new_state is None or new_state.state != "on":
+            return
+        if not self._planned_without_sale_prices:
+            return
+        if self._attr_native_value in _SKIP_RECOMPUTE_STATUSES or self._attr_native_value == _STATUS_YES_TODAY:
+            return
+        self._run()
+
+    @callback
     def _handle_price_difference_change(self, _event_or_time=None) -> None:
         """Issue #93 (Claus 2026-11-16): a changed price difference re-plans
         right away, not only in Node-RED's 18:00-23:30 window -- the plan is
@@ -2057,6 +2084,8 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             # result from a 0 that only means "not ready".
             return
 
+        sale_prices_tomorrow = self._read_sale_prices_tomorrow()
+        self._planned_without_sale_prices = sale_prices_tomorrow is None
         inputs = BatteryChargeInputs(
             prices_tomorrow=prices,  # type: ignore[arg-type]
             battery_max_charge_raw=self._read_float_pv(
@@ -2092,7 +2121,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 pv_properties.battery_price_difference_entity_id, _PRICE_DIFFERENCE_FALLBACK
             ),
             previous_status=self._attr_native_value or "not_calculated",
-            sale_prices_tomorrow=self._read_sale_prices_tomorrow(),
+            sale_prices_tomorrow=sale_prices_tomorrow,
             sale_price_difference=self._read_float_pv(
                 pv_properties.battery_sell_price_difference_entity_id, 0.0
             ) or 0.0,

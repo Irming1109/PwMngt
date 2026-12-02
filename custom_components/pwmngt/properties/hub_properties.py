@@ -169,7 +169,7 @@ def electricity_prices_tomorrow(
 # raw spot price without VAT is the sale price, as before #72.
 _SALE_PRICE_TRANSLATION_KEYS = ("production_price_ex_vat",)
 _SPOT_EX_VAT_TRANSLATION_KEY = "spotprice_ex_vat"
-_TOMORROW_SPOT_EX_VAT_TRANSLATION_KEY = "tomorrow_spotprice_ex_vat"
+TOMORROW_SPOT_EX_VAT_TRANSLATION_KEY = "tomorrow_spotprice_ex_vat"
 
 
 def _stromligning_state(hass: HomeAssistant, translation_key: str) -> State | None:
@@ -261,7 +261,7 @@ def sale_prices_tomorrow(hass: HomeAssistant, today: str, tomorrow: str) -> dict
     deduction for the same hour (spot - sale price today) -- the tariffs
     don't change from day to day. Without a sale-price sensor the
     deduction is 0, i.e. the spot price as before #72."""
-    state = _stromligning_state(hass, _TOMORROW_SPOT_EX_VAT_TRANSLATION_KEY)
+    state = _stromligning_state(hass, TOMORROW_SPOT_EX_VAT_TRANSLATION_KEY)
     if state is None or state.state != "on" or state.attributes.get("forecast_data"):
         return {}
     spot_tomorrow = _hourly_prices(state, tomorrow)
