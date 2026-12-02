@@ -174,6 +174,7 @@ def plan_battery_day(
             sale_hours=None if is_today else plan.sale_hours,
             sale_floors=None if is_today else plan.sale_floors,
             sale_target=None if is_today or not plan.sale_hours else plan.charge_target,
+            night_charge_target=None if is_today or not plan.charge_hours else plan.charge_target,
             pv_release=None,
         )
         min_soc, ledger, _forced, _behind, rule = calculate_battery_data(hour_inputs, ledger)
