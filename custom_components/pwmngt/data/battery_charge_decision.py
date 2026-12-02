@@ -261,7 +261,17 @@ LOGGER = logging.getLogger(__name__)
 # sensor.pv_battery_charge.
 # ---------------------------------------------------------------------------
 
-_MANUAL_ATTRIBUTES = ("manual_target", "manual_night", "auto_charge_target", "auto_status")
+_MANUAL_ATTRIBUTES = (
+    "manual_target",
+    "manual_night",
+    "auto_charge_target",
+    "auto_status",
+    # Issue #160: the sale the automation's plan would have made -- the
+    # battery card warns that a manual target gives it up.
+    "auto_sale_hours",
+    "auto_sale_kwh",
+    "auto_sale_profit",
+)
 
 PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     # Average price (kr/kWh) of the cheapest hours picked for grid
@@ -980,6 +990,22 @@ def carry_to_today(status: str, attributes: dict[str, Any]) -> tuple[str, dict[s
             cleared.update({key: attributes.get(key) for key in _MANUAL_ATTRIBUTES})
         return _STATUS_NOT_CALCULATED, cleared
     return status, dict(attributes)
+
+
+def auto_sale(attributes: dict[str, Any]) -> dict[str, Any]:
+    """Issue #160: the automation's sale (auto_sale_* attributes) from its
+    plan's attributes -- a plan that is itself manual carries them on."""
+    if attributes.get("manual_target") is not None:
+        return {
+            "auto_sale_hours": attributes.get("auto_sale_hours") or [],
+            "auto_sale_kwh": attributes.get("auto_sale_kwh") or 0.0,
+            "auto_sale_profit": attributes.get("auto_sale_profit") or 0.0,
+        }
+    return {
+        "auto_sale_hours": attributes.get("sale_hours") or [],
+        "auto_sale_kwh": attributes.get("sale_kwh") or 0.0,
+        "auto_sale_profit": attributes.get("sale_profit") or 0.0,
+    }
 
 
 def auto_charge_target(status: str, attributes: dict[str, Any]) -> float:
@@ -1807,6 +1833,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 "manual_night": night,
                 "auto_charge_target": auto_charge_target(auto_status, auto_attributes),
                 "auto_status": auto_status,
+                **auto_sale(auto_attributes),
             }
         )
         for hour in range(24):
@@ -2161,6 +2188,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                     "manual_night": night,
                     "auto_charge_target": auto_charge_target(auto_status, auto_attributes),
                     "auto_status": auto_status,
+                    **auto_sale(auto_attributes),
                 }
             )
         self._attr_native_value = status

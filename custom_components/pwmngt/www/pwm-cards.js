@@ -1047,6 +1047,9 @@ const PWM_BATTERY_TEXTS = {
     fullCharge: (soc, price) => `The charge hours cost ${price} kr/kWh on average - so charged to ${soc}%, with room for tomorrow's sun up to 100%`,
     editorNone: "No grid charge",
     editorAuto: (label) => `Automatic: ${label}`,
+    // Issue #160: a manual target is planned without the automation's sale.
+    editorNoSale: (kwh, hours, profit) =>
+      `The automation's plan sells ${kwh} at ${hours} (approx. ${profit} kr) - with your own charge level nothing is sold`,
     quickNone: "No charge",
     quickAuto: (label) => `Automatic (${label})`,
     quickFull: (pct) => `Full (${pct}%)`,
@@ -1161,6 +1164,9 @@ const PWM_BATTERY_TEXTS = {
     fullCharge: (soc, price) => `Ladetimerne koster i snit ${price} kr/kWh - derfor ladet til ${soc} %, med plads til morgendagens sol op til 100 %`,
     editorNone: "Ingen netladning",
     editorAuto: (label) => `Automatik: ${label}`,
+    // Issue #160: en egen ladeprocent planlægges uden automatikkens salg.
+    editorNoSale: (kwh, hours, profit) =>
+      `Automatikkens plan sælger ${kwh} kl. ${hours} (ca. ${profit} kr) - med din egen ladeprocent sælges der ikke`,
     quickNone: "Ingen ladning",
     quickAuto: (label) => `Automatik (${label})`,
     quickFull: (pct) => `Fuld (${pct} %)`,
@@ -1952,6 +1958,20 @@ class PwMBatteryCard extends HTMLElement {
     return Number.isFinite(value) ? value : 0;
   }
 
+  /**
+   * Issue #160: the sale the automation's plan makes -- {hours, kwh,
+   * profit} -- or null when it sells nothing.
+   */
+  _autoSale(status) {
+    const a = status.attributes;
+    const manual = this._manualNight(status);
+    const hours = manual ? a.auto_sale_hours : a.sale_hours;
+    const kwh = Number(manual ? a.auto_sale_kwh : a.sale_kwh);
+    const profit = Number(manual ? a.auto_sale_profit : a.sale_profit);
+    if (!Array.isArray(hours) || !hours.length || !(kwh > 0) || !Number.isFinite(profit)) return null;
+    return { hours, kwh, profit };
+  }
+
   /** What the automation charges to tonight (%), 0 when it doesn't. */
   _autoTarget(status) {
     const manual = this._manualNight(status);
@@ -2086,7 +2106,15 @@ class PwMBatteryCard extends HTMLElement {
     }
     actions.appendChild(this._button(t.close, () => this._closeEditor()));
 
-    panel.append(row, autoNote, quick, actions);
+    panel.append(row, autoNote);
+    const sale = this._autoSale(status);
+    if (sale) {
+      const saleNote = document.createElement("div");
+      saleNote.className = "pwm-note";
+      saleNote.textContent = t.editorNoSale(t.kwh(sale.kwh), pwmHourRanges(sale.hours), Math.round(sale.profit));
+      panel.appendChild(saleNote);
+    }
+    panel.append(quick, actions);
     return panel;
   }
 
