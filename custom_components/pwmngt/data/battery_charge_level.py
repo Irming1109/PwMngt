@@ -124,6 +124,15 @@ passed, charging goes on in the following night hours, until 06:00 at
 the latest. Planned day hours count too (issue #35, see _night_plan()):
 they make skipping possible, and no extension happens while one is
 still to come.
+Issue #157 (Claus 2026-12-02): the extension can also come earlier. At
+an unplanned night hour, when the planned hours left can't reach the
+target even at "Charge 75" (with the same 10 % margin), the shortfall
+goes to the cheapest free night hours left -- the latest of them held in
+reserve while there are enough others -- and a picked hour charges on
+for the rest of the hour. Torsten 2026-12-02: the car held the planned
+hours 0, 1 and 3 back on the fuse; at 02:00 (SoC 30 %, target 100 %)
+only hour 3 was left, and the charge ended in the extension 04-05 while
+02 had room.
 
 New in PwMngt (issue #75, Claus 2026-11-13): today's charge hours.
 "Skal batteri lades" can move a planned charge hour to one of today's
@@ -292,6 +301,10 @@ _CHARGETIME_SAFETY_MARGIN = 1.10
 _DEFAULT_TARGET_END_MINUTES = 16 * 60 + 45
 _NIGHT_SKIP = "skip"
 _NIGHT_EXTEND = "extend"
+# Issue #157: the share of the max charge power ("Charge 75") the
+# foreseen extension counts the planned hours left at -- the most they can
+# give, so it only acts when the shortfall is certain.
+_FORESEE_CHARGE_SHARE = 0.75
 
 # DIFF (issue #17, Claus 2026-11-03): a manual charge -- see module
 # docstring. Checked this often while one runs (step up, stop checks); the
@@ -393,6 +406,12 @@ class BatteryChargeLevelInputs:
     # Issue #116: the charge level (%) running now, 0 when not charging --
     # a higher one needs _STEP_UP_MARGIN_AMPS on top.
     current_pct: int = 0
+    # Issue #157: today's hourly prices (hour -> kr/kWh) for picking the
+    # cheapest free night hour; empty = pick the earliest.
+    prices_today: dict[int, float] | None = None
+    # Issue #157: this unplanned hour was already picked by the foreseen
+    # extension -- it charges on for the rest of the hour.
+    extending_this_hour: bool = False
 
 
 def _amps_per_phase(power_w: float) -> float:
@@ -473,13 +492,64 @@ def _charge_hours_needed(
     return math.ceil(missing_kwh * 1000 * _CHARGETIME_SAFETY_MARGIN / power_w)
 
 
+def _planned_hours_left(inputs: BatteryChargeLevelInputs, later: list[int]) -> int:
+    """The planned hours after this one that count towards the target:
+    night hours, and day hours that end by the target end time (issue
+    #35 -- the evening needs the target)."""
+    end_minutes = (
+        inputs.target_end_minutes
+        if inputs.target_end_minutes is not None
+        else _DEFAULT_TARGET_END_MINUTES
+    )
+    return sum(1 for h in later if h < _NIGHT_END_HOUR or (h + 1) * 60 <= end_minutes)
+
+
+def _foreseen_extension(
+    inputs: BatteryChargeLevelInputs,
+    battery_soc: float,
+    later: list[int],
+    foresee_power_w: float,
+) -> bool:
+    """Issue #157: charge in this unplanned night hour now, because the
+    planned hours left can't reach the target even at "Charge 75"
+    (foresee_power_w) -- the fuse held the planned hours back (Torsten's
+    car on 2026-12-02: planned 0, 1, 3, the target only reached in the
+    extension 04-05, while 02 had room).
+
+    The shortfall goes to the cheapest free night hours left, this one
+    included; the latest of them is held in reserve (not picked while
+    there are enough others), so the fuse holding back one more hour
+    still leaves the safety net an hour before 06:00. Without prices the
+    earliest hours are picked."""
+    if inputs.extending_this_hour:
+        return True
+    hour = inputs.current_hour
+    needed = _charge_hours_needed(
+        battery_soc, inputs.battery_target, inputs.battery_size_kwh, foresee_power_w
+    )
+    shortfall = needed - _planned_hours_left(inputs, later)
+    if shortfall <= 0:
+        return False
+    free = [h for h in range(hour, _NIGHT_END_HOUR) if h not in inputs.cheap_hours]
+    if len(free) > shortfall:
+        free = free[:-1]  # the reserve hour
+    prices = inputs.prices_today or {}
+    cheapest_first = sorted(free, key=lambda h: (prices.get(h, math.inf), h))
+    return hour in cheapest_first[: int(min(shortfall, len(free)))]
+
+
 def _night_plan(
-    inputs: BatteryChargeLevelInputs, battery_soc: float, safe_power_w: float
+    inputs: BatteryChargeLevelInputs,
+    battery_soc: float,
+    safe_power_w: float,
+    foresee_power_w: float,
 ) -> str | None:
     """Issue #22 (see module docstring): _NIGHT_SKIP to leave this planned
     night hour out because the planned hours after it are enough,
     _NIGHT_EXTEND to keep charging in an unplanned night hour when no
-    planned hour is left today, or None for the plain Node-RED rule.
+    planned hour is left today -- or, issue #157, when the planned hours
+    left can't reach the target (_foreseen_extension()) -- or None for the
+    plain Node-RED rule.
 
     DIFF (issue #35, Claus 2026-11-05): "the planned hours after it" are
     the whole day's, not only the night's -- "Skal batteri lades" picks the
@@ -499,19 +569,11 @@ def _night_plan(
             # Once started, a charge runs on -- skipping now would only
             # add a stop and a start (two inverter commands).
             return None
-        end_minutes = (
-            inputs.target_end_minutes
-            if inputs.target_end_minutes is not None
-            else _DEFAULT_TARGET_END_MINUTES
-        )
-        hours_left_after = sum(
-            1 for h in later if h < _NIGHT_END_HOUR or (h + 1) * 60 <= end_minutes
-        )
         needed = _charge_hours_needed(
             battery_soc, inputs.battery_target, inputs.battery_size_kwh, safe_power_w
         )
-        return _NIGHT_SKIP if hours_left_after >= needed else None
-    if not later:
+        return _NIGHT_SKIP if _planned_hours_left(inputs, later) >= needed else None
+    if not later or _foreseen_extension(inputs, battery_soc, later, foresee_power_w):
         return _NIGHT_EXTEND
     return None
 
@@ -565,6 +627,7 @@ def calculate_battery_charge_level(
             battery_max_charge_full * _SAFE_CHARGE_SHARE,
             amps_allowed * 3 * 230,
         ),
+        foresee_power_w=battery_max_charge_full * _FORESEE_CHARGE_SHARE,
     )
     if night_plan == _NIGHT_SKIP:
         return _COMMAND_INTERNAL, night_plan
@@ -782,6 +845,9 @@ class PwMngtBatteryChargeLevelController:
         self._unplanned_since = None
         # Issue #75: (date, SoC) when today's first charge hour started.
         self._today_charge_start: tuple[str, float] | None = None
+        # Issue #157: (date, hour) of the unplanned night hour the night
+        # plan extended into -- it charges on for the rest of that hour.
+        self._extending_hour: tuple[str, int] | None = None
 
         if not self._soc_entity_id:
             LOGGER.warning(
@@ -1013,6 +1079,8 @@ class PwMngtBatteryChargeLevelController:
             # Not ready yet -- see _read_target()'s own docstring. Leave
             # battery_command as it is and wait for the next trigger.
             return
+        now = dt_util.now()
+        this_hour = (now.strftime("%Y-%m-%d"), now.hour)
         inputs = BatteryChargeLevelInputs(
             # Issue #75: one of today's charge hours counts as a planned
             # hour of a "yes_today" plan.
@@ -1026,16 +1094,31 @@ class PwMngtBatteryChargeLevelController:
             battery_target=battery_target,
             hour_is_cheap=today_hour or (not today_hours and self._read_hour_is_cheap()),
             battery_charge_power=self._read_grid_charge_power(),
-            current_hour=dt_util.now().hour,
+            current_hour=now.hour,
             cheap_hours=frozenset() if today_hours else self._read_cheap_hours(),
             battery_size_kwh=self._read_battery_size(),
             charging_now=currently_charging(self._read_battery_command()),
             target_end_minutes=self._read_target_end_minutes(),
             current_pct=charge_level_pct(self._read_battery_command()),
+            # The surcharge is the same every hour -- only the order counts.
+            prices_today=hub_properties.electricity_prices_today(
+                self.hass, self._entry, this_hour[0], surcharge=False
+            ),
+            extending_this_hour=self._extending_hour == this_hour,
         )
         result, night_plan = calculate_battery_charge_level(inputs)
         if result is None:
             return
+        if night_plan == _NIGHT_EXTEND and not inputs.hour_is_cheap:
+            if self._extending_hour != this_hour:
+                LOGGER.info(
+                    "PwMngt: night charge extended into unplanned hour %02d "
+                    "(SoC %s %%, target %s %%)",
+                    now.hour,
+                    inputs.battery_soc,
+                    battery_target,
+                )
+            self._extending_hour = this_hour
         self._mark_night_hour(inputs.current_hour, result, night_plan)
         if inputs.hour_is_cheap and not self._step_allowed(result):
             return
