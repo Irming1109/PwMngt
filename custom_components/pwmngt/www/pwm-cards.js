@@ -964,6 +964,7 @@ const PWM_BATTERY_TEXTS = {
     },
     skippedHours: "Red = skipped by the automation - the later hours are enough to reach the target",
     extendedHours: "Dashed = extra hour outside the plan, because the target couldn't be reached in the planned hours",
+    todayHours: "Orange = charges this evening (today)",
     unusedHours: "Grey = not used, the target was already reached",
     chargeNotResponding: "The battery doesn't respond to the charge command - check the inverter",
     chargeRetry: (n, max) => `The battery didn't charge - command sent again (attempt ${n} of ${max})`,
@@ -1086,6 +1087,7 @@ const PWM_BATTERY_TEXTS = {
     },
     skippedHours: "Rød = sprunget over af automatikken - de senere timer er nok til at nå target",
     extendedHours: "Stiplet = ekstra time uden for planen, fordi target ikke kunne nås i de planlagte timer",
+    todayHours: "Orange = lader i aften (i dag)",
     unusedHours: "Grå = ikke brugt, target var allerede nået",
     chargeNotResponding: "Batteriet reagerer ikke på ladekommandoen - tjek inverteren",
     chargeRetry: (n, max) => `Batteriet ladede ikke - kommandoen sendt igen (forsøg ${n} af ${max})`,
@@ -1311,6 +1313,10 @@ const PWM_BATTERY_CARD_STYLE = `
   }
   .pwm-hour.unused {
     background: var(--disabled-color, #9e9e9e);
+  }
+  /* Issue #168: today's charge hours, before tonight's plan. */
+  .pwm-hour.today {
+    background: var(--warning-color, #ffa600);
   }
   .pwm-hour.extended {
     outline: 2px dashed var(--text-primary-color, #fff);
@@ -2298,15 +2304,15 @@ class PwMBatteryCard extends HTMLElement {
    * The plan's hour tiles: green planned, red skipped by the night plan
    * (issue #22), dashed for an extra hour outside the plan (#22, #157), grey when the target
    * was already reached before the hour (unusedAfter = the hour it was).
-   * todayHours (issue #75) are today's charge hours before tonight's plan,
-   * shown first so the tiles read in time order.
+   * todayHours (issues #75/#168) are today's charge hours before tonight's
+   * plan, shown first and orange so the tiles read in time order.
    */
   _hourTiles(content, t, plannedHours, skipped, extended, unusedAfter, todayHours = []) {
     const hours = document.createElement("div");
     hours.className = "pwm-hours";
     for (const hour of todayHours) {
       const tile = document.createElement("div");
-      tile.className = "pwm-hour";
+      tile.className = "pwm-hour today";
       tile.textContent = `${hour}-${hour + 1}`;
       hours.appendChild(tile);
     }
@@ -2327,6 +2333,11 @@ class PwMBatteryCard extends HTMLElement {
     content.appendChild(hours);
     if (skipped.length) content.appendChild(this._note(t.skippedHours));
     if (extended.length) content.appendChild(this._note(t.extendedHours));
+    if (todayHours.length) {
+      const note = this._note(t.todayHours);
+      note.classList.add("pwm-note-warn");
+      content.appendChild(note);
+    }
     if (anyUnused) content.appendChild(this._note(t.unusedHours));
   }
 
