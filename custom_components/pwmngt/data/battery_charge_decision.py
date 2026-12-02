@@ -227,6 +227,18 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   The sale (#64) is planned as usual, within that target. A manual target
   (#105) still wins. Attributes full_charge (bool), full_charge_soc and
   full_charge_price (that average).
+- DIFF (issue #166, Claus 2026-12-02): the charge hours are counted from
+  the SoC expected at midnight -- the SoC now minus the house's average
+  consumption for the rest of today, no PV counted (expected_start_soc(),
+  attribute start_soc) -- plus _PLAN_RESERVE_HOURS, instead of from an
+  empty battery; from empty while it is unknown. So fewer, cheaper hours
+  are planned: the break-even price (#50), the sale's extra hours (#64)
+  and the full charge (#141) are priced at the hours really charged, and
+  the hours the battery doesn't need are left to the sale. An evening
+  that uses more than its average is caught by battery_charge_level,
+  which decides every hour from the SoC then (#22/#157/#166). Claus
+  2026-12-02: 10 hours planned from empty, SoC 59 % at 16:42 needed about
+  5. "no_charge_needed" stays Node-RED's (a target of 0).
 Node-RED inputs not carried over because PwMngt doesn't have an
 abstracted equivalent yet, or because they're honestly unused:
 (none -- every input this function's result actually depends on now has
@@ -354,6 +366,9 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     # Issue #163: the part of sale_kwh that is tomorrow's PV.
     "sale_pv_kwh",
     "sale_profit",
+    # Issue #166: the SoC (%) expected at midnight the charge hours were
+    # counted from (None = from empty).
+    "start_soc",
     # Issue #75: today's remaining hours (before 17:00) a planned charge
     # hour moved to, the date they belong to (YYYY-MM-DD), and the planned
     # hours they replaced (tomorrow's hours, for the battery card).
@@ -397,6 +412,9 @@ _BATTERY_MAX_CHARGE_FALLBACK = 3000.0  # W
 _CHARGE_POWER_UTILIZATION = 0.75
 _PRICE_DIFFERENCE_FALLBACK = 1.2
 _CHARGETIME_SAFETY_MARGIN = 1.10
+# Issue #166: the hours planned on top of what the expected SoC at
+# midnight needs -- an evening that uses more than its average.
+_PLAN_RESERVE_HOURS = 1
 _DAY_END_HOUR = 17  # Day window: hours 0-16, evening: 17-23.
 # Issue #107: the share of Solcast's normal 08-16 forecast the night charge
 # counts on (see the module docstring).
@@ -529,6 +547,7 @@ _CARRIED_TO_TODAY = frozenset(
         "sale_kwh",
         "sale_pv_kwh",
         "sale_profit",
+        "start_soc",
         *_MANUAL_ATTRIBUTES,
     }
 )
@@ -659,6 +678,10 @@ class BatteryChargeInputs:
     # Issue #141: the highest average charge price (kr/kWh, same price
     # basis as prices_tomorrow) for a full charge before a dark day, 0 = off.
     always_charge_price: float = 0.0
+    # Issue #166: the SoC (%) the battery is expected to have at midnight
+    # (expected_start_soc()), which the charge hours are counted from.
+    # None = from empty, as Node-RED.
+    start_soc: float | None = None
 
 
 def _average(values: list[float]) -> float:
@@ -1070,10 +1093,45 @@ def effective_max_charge(battery_max_charge_raw: float | None) -> float:
     return raw * _CHARGE_POWER_UTILIZATION
 
 
+def expected_start_soc(
+    soc: float | None,
+    now_hour: int,
+    now_minute: int,
+    day_hourly_consumption: list[float | None] | None,
+    evening_consumption: float | None,
+    late_evening_consumption: float | None,
+    battery_size: float,
+    battery_factor: float,
+    battery_min_soc: float,
+) -> float | None:
+    """Issue #166: the SoC (%) expected at midnight -- the SoC now minus
+    the house's average consumption for the rest of today (no PV counted,
+    so a charge starting earlier, tonight from 21, has at least this much),
+    at least battery_min_soc. None when something is unknown, so the hours
+    are counted from empty."""
+    if soc is None or battery_size <= 0 or evening_consumption is None or late_evening_consumption is None:
+        return None
+    per_hour: dict[int, float] = {hour: evening_consumption / len(_EVENING_HOURS) for hour in _EVENING_HOURS}
+    per_hour.update({hour: late_evening_consumption / len(_LATE_EVENING_HOURS) for hour in _LATE_EVENING_HOURS})
+    if now_hour < _DAY_END_HOUR:
+        if day_hourly_consumption is None or len(day_hourly_consumption) != len(_DAY_HOURS):
+            return None
+        if any(day_hourly_consumption[index] is None for index, hour in enumerate(_DAY_HOURS) if hour >= now_hour):
+            return None
+        per_hour.update(
+            {hour: float(day_hourly_consumption[index]) for index, hour in enumerate(_DAY_HOURS)}  # type: ignore[arg-type]
+        )
+    left = 1 - now_minute / 60
+    used = sum(kwh * (left if hour == now_hour else 1) for hour, kwh in per_hour.items() if hour >= now_hour)
+    return max(battery_min_soc, soc - used * battery_factor / battery_size * 100)
+
+
 def charge_hours_needed(target_pct: float, battery_size: float, battery_max_charge: float) -> int:
-    """The whole hours a grid charge to target_pct is planned with --
-    counted from empty, as Node-RED does (the charge stops at the target,
-    and #22 extends it into unplanned hours when it falls short)."""
+    """The whole hours a grid charge of target_pct points takes -- from
+    empty, as Node-RED does, unless the caller passes the points missing
+    (issue #166, hours_needed() in calculate_battery_charge_decision()).
+    The charge stops at the target, and #22 extends it into unplanned
+    hours when it falls short."""
     charge_kwh = (battery_size * target_pct) / 100
     return math.ceil((charge_kwh * 1000) / battery_max_charge * _CHARGETIME_SAFETY_MARGIN)
 
@@ -1191,7 +1249,17 @@ def calculate_battery_charge_decision(
         else None
     )
     def hours_needed(target_pct: float) -> int:
-        return charge_hours_needed(target_pct, inputs.battery_size, battery_max_charge)
+        """Issue #166: counted from the expected SoC at midnight, plus
+        _PLAN_RESERVE_HOURS -- from empty (Node-RED) while it is unknown.
+        So the cheapest hours are planned, and the ones the battery doesn't
+        need are left to the sale (#64), priced at the hours really
+        charged."""
+        if inputs.start_soc is None:
+            return charge_hours_needed(target_pct, inputs.battery_size, battery_max_charge)
+        missing = target_pct - inputs.start_soc
+        if missing <= 0:
+            return 0
+        return charge_hours_needed(missing, inputs.battery_size, battery_max_charge) + _PLAN_RESERVE_HOURS
 
     prices_sorted_day = sorted(price_tomorrow_day, key=lambda item: item[1])
     prices_sorted_evening = sorted(price_tomorrow_evening, key=lambda item: item[1], reverse=True)
@@ -1217,7 +1285,9 @@ def calculate_battery_charge_decision(
     )
     full_hours = hours_needed(full_charge_target)
 
-    if full_hours <= 0 and not manual and not (
+    # Issue #166: "no charge needed" stays Node-RED's (a target of 0) -- a
+    # battery already above the target still plans its sale and the card.
+    if charge_hours_needed(full_charge_target, inputs.battery_size, battery_max_charge) <= 0 and not manual and not (
         full_price is not None and full_soc is not None and full_soc > inputs.battery_min_soc
     ):
         attributes: dict[str, Any] = {
@@ -1462,6 +1532,7 @@ def calculate_battery_charge_decision(
         "sale_kwh": round(sale_kwh, 2),
         "sale_pv_kwh": round(sale_pv_kwh, 2),
         "sale_profit": round(sale_profit, 2),
+        "start_soc": None if inputs.start_soc is None else round(inputs.start_soc),
     }
     for hour in range(24):
         attributes[f"hour_{hour}"] = hour in cheapest_hour_set
@@ -2356,6 +2427,24 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             prices_today_remaining=self._read_prices_today_remaining(),
             today=dt_util.now().strftime("%Y-%m-%d"),
             battery_factor=pv_properties.battery_factor(self.hass, self._entry),
+        )
+        now = dt_util.now()
+        soc_entity_id = pv_properties.battery_soc_entity_id(self.hass, self._entry)
+        inputs = replace(
+            inputs,
+            start_soc=expected_start_soc(
+                read_float_state(self.hass.states.get(soc_entity_id)) if soc_entity_id else None,
+                now.hour,
+                now.minute,
+                inputs.day_hourly_consumption,
+                inputs.evening_consumption_adjusted
+                if inputs.evening_consumption_adjusted is not None
+                else inputs.evening_consumption,
+                inputs.late_evening_consumption,
+                inputs.battery_size,
+                inputs.battery_factor,
+                inputs.battery_min_soc,
+            ),
         )
 
         status, attributes = calculate_battery_charge_decision(inputs)
