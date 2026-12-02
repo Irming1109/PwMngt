@@ -439,6 +439,9 @@ _LOW_PV_TOLERANCE_KWH = 1.0
 _LOW_PV_CHARGE_CEILING = 100
 # Issue #105 (Claus 2026-11-20): a manual night target may always be 100 %.
 _MANUAL_CHARGE_CEILING = 100
+# Issue #161 (Claus 2026-12-02): the charge for a sale (#64) may go above
+# the night's ceiling, up to this -- only the sale's own profit decides it.
+_SALE_CHARGE_CEILING = 100
 # DIFF (Claus 2026-11-26): a planned target at most this many points below
 # the ceiling is rounded up to it -- the last 1-2 % costs next to nothing,
 # and 99 % instead of 100 % only looks like a mistake.
@@ -1173,7 +1176,8 @@ def calculate_battery_charge_decision(
         )
         extra = charge_pool[base_hours:]
         kwh_per_charge_hour = battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / inputs.battery_factor
-        room_kwh = max(ceiling - house_target, 0.0) / 100 * inputs.battery_size / inputs.battery_factor
+        sale_ceiling = max(ceiling, _SALE_CHARGE_CEILING)
+        room_kwh = max(sale_ceiling - house_target, 0.0) / 100 * inputs.battery_size / inputs.battery_factor
         max_power_kw = (
             inputs.battery_max_charge_raw
             if inputs.battery_max_charge_raw is not None
@@ -1203,7 +1207,7 @@ def calculate_battery_charge_decision(
         for _attempt in range(3):
             sale_hours, sale_kwh, sale_profit, sold = best_sale(candidates)
             sale_pct = math.ceil(sale_kwh * inputs.battery_factor / inputs.battery_size * 100) if sale_kwh > 0 else 0
-            charge_target = min(ceiling, house_target + sale_pct)
+            charge_target = min(sale_ceiling, house_target + sale_pct)
             charge_hours = [hour for hour, _price in prices_sorted_day[: max(hours_needed(charge_target), 1)]]
             last_charge_hour = max(charge_hours)
             if not sale_hours or min(sale_hours) > last_charge_hour:
