@@ -142,9 +142,10 @@ Deliberate differences from Node-RED:
   kostal_lock()), and battery_command is set to discharge_now_100 while
   the SoC is above it -- back to "internal" when the floor or the end of
   the hour is reached. Only a sale command this module set is taken
-  back. Issue #169 (Claus 2026-12-02): once the floor is reached (or the
-  SoC is under it) the rest of the sale hour, min_soc is the battery's
-  minimum SoC, so the battery covers the house in that dear hour instead
+  back. Issue #169 (Claus 2026-12-02): once the sale has reached the
+  floor, min_soc is the battery's minimum SoC the rest of the sale hour
+  (not when the sale never started -- the SoC already at or under the
+  floor is held as before), so the battery covers the house in that dear hour instead
   of the house buying from the grid -- what it takes is bought in a
   cheaper hour later. And the sale slows to discharge_now_50 when the
   floor is less than _SALE_SLOW_AHEAD_MINUTES away at the battery's power
@@ -1689,9 +1690,10 @@ def calculate_battery_data(
         selling = soc > floor and sale_done_hour != hour
         if previous.selling and not selling:
             sale_done_hour = hour
-        # Issue #169: once the floor is reached, the battery covers the
-        # house for the rest of this dear hour -- see module docstring.
-        min_soc = max(empty_soc, min(floor, soc)) if selling else empty_soc
+        # Issue #169: once the sale has reached the floor, the battery
+        # covers the house for the rest of this dear hour -- see module
+        # docstring.
+        min_soc = empty_soc if sale_done_hour == hour else max(empty_soc, min(floor, soc))
         sale_lock = floor if selling else None
 
     # An active charge_now_* command counts as forced grid charging too,
