@@ -2416,6 +2416,11 @@ class PwMBatteryCard extends HTMLElement {
     const now = new Date().getHours();
     const all = hours.map(Number);
     if (!all.some((hour) => hour >= now) || !Number.isFinite(reserve)) return null;
+    // Issue #155: nothing above the floor to use -- hidden until PV lifts
+    // the SoC above it again.
+    const socState = this._state("soc");
+    const soc = socState ? Number(socState.state) : NaN;
+    if (Number.isFinite(soc) && Math.round(soc) <= Math.round(reserve)) return null;
     return { hours: all, reserve: Math.round(reserve), source: data.attributes.day_plan_source };
   }
 
