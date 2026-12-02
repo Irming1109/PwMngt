@@ -1240,10 +1240,9 @@ class PwMngtBatteryChargeLevelController:
                     battery_target,
                 )
             self._extending_hour = this_hour
-        # Tonight's hours (#159) are not tomorrow's planned hours the
-        # battery card marks.
-        if not today_hour:
-            self._mark_night_hour(inputs.current_hour, result, night_plan)
+        # Issue #168: today's hours (#159) are marked in their own list --
+        # tomorrow's plan can have the same hour.
+        self._mark_night_hour(inputs.current_hour, result, night_plan, tonight=today_hour)
         reached = (
             inputs.battery_soc is not None and inputs.battery_soc >= battery_target
         )
@@ -1320,7 +1319,9 @@ class PwMngtBatteryChargeLevelController:
             return None
         return ahead
 
-    def _mark_night_hour(self, hour: int | None, result: str, night_plan: str | None) -> None:
+    def _mark_night_hour(
+        self, hour: int | None, result: str, night_plan: str | None, tonight: bool = False
+    ) -> None:
         """Issue #24: tells battery_charge_status which planned night hour
         the night plan (#22) skipped, and which unplanned one it charged
         in, for the battery card. A skipped hour that starts charging later
@@ -1334,7 +1335,7 @@ class PwMngtBatteryChargeLevelController:
         else:
             return
         async_dispatcher_send(
-            self.hass, signal_charge_hour_marked(self._entry.entry_id), mark, hour
+            self.hass, signal_charge_hour_marked(self._entry.entry_id), mark, hour, tonight
         )
 
     def _run_manual_charge(self, requested: str) -> None:

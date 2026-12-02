@@ -1793,7 +1793,8 @@ class PwMBatteryCard extends HTMLElement {
         status.attributes.skipped_hours || [],
         status.attributes.extended_hours || [],
         null,
-        this._todayChargeHours(status)
+        this._todayChargeHours(status),
+        status.attributes.today_skipped_hours || []
       );
     }
 
@@ -2305,14 +2306,15 @@ class PwMBatteryCard extends HTMLElement {
    * (issue #22), dashed for an extra hour outside the plan (#22, #157), grey when the target
    * was already reached before the hour (unusedAfter = the hour it was).
    * todayHours (issues #75/#168) are today's charge hours before tonight's
-   * plan, shown first and orange so the tiles read in time order.
+   * plan, shown first and orange so the tiles read in time order -- red
+   * when skipped (todaySkipped, issue #168).
    */
-  _hourTiles(content, t, plannedHours, skipped, extended, unusedAfter, todayHours = []) {
+  _hourTiles(content, t, plannedHours, skipped, extended, unusedAfter, todayHours = [], todaySkipped = []) {
     const hours = document.createElement("div");
     hours.className = "pwm-hours";
     for (const hour of todayHours) {
       const tile = document.createElement("div");
-      tile.className = "pwm-hour today";
+      tile.className = `pwm-hour ${todaySkipped.includes(hour) ? "skipped" : "today"}`;
       tile.textContent = `${hour}-${hour + 1}`;
       hours.appendChild(tile);
     }
@@ -2331,7 +2333,9 @@ class PwMBatteryCard extends HTMLElement {
     }
     if (!hours.childElementCount) return;
     content.appendChild(hours);
-    if (skipped.length) content.appendChild(this._note(t.skippedHours));
+    if (skipped.length || todaySkipped.some((hour) => todayHours.includes(hour))) {
+      content.appendChild(this._note(t.skippedHours));
+    }
     if (extended.length) content.appendChild(this._note(t.extendedHours));
     if (todayHours.length) {
       const note = this._note(t.todayHours);

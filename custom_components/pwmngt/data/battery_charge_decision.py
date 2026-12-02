@@ -379,6 +379,10 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     # the first of them starts) -- what the moved hours would have charged
     # tonight, never more than the plan's charge itself.
     "today_charge_pct",
+    # Issue #168: today's charge hours from 21 (#159) that the night plan
+    # skipped (#166: the cheaper hours ahead were enough) -- for the
+    # battery card. Kept through a re-plan the same evening.
+    "today_skipped_hours",
     # Issue #105: the user's own charge target (%) for one night, that
     # night (YYYY-MM-DD, the date it ends), and what the automation would
     # have chosen (charge target %, 0 = no grid charge, and its status).
@@ -581,7 +585,8 @@ HOUR_MARK_CHARGED = "charged"
 def signal_charge_hour_marked(entry_id: str) -> str:
     """Dispatcher signal data/battery_charge_level.py sends after a run in
     which the night plan skipped the current hour, or a charge ran in it.
-    Payload: (HOUR_MARK_*, hour 0-23)."""
+    Payload: (HOUR_MARK_*, hour 0-23, tonight -- True for one of today's
+    charge hours, issue #168)."""
     return f"{DOMAIN}_{entry_id}_charge_hour_marked"
 
 
@@ -2126,11 +2131,14 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self.async_write_ha_state()
 
     @callback
-    def _handle_hour_marked(self, mark: str, hour: int) -> None:
+    def _handle_hour_marked(self, mark: str, hour: int, tonight: bool = False) -> None:
         """Issue #24: keep skipped_hours/extended_hours for the battery
         card while tonight's plan runs. A charge in a skipped hour (the SoC
         fell further, so the plan started it after all) takes it off the
         skipped list again."""
+        if tonight:
+            self._mark_tonight_hour(mark, hour)
+            return
         if self._attr_native_value != "yes_today":
             return
         attributes = dict(self._attr_extra_state_attributes)
@@ -2146,6 +2154,23 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             return
         attributes["skipped_hours"] = sorted(skipped)
         attributes["extended_hours"] = sorted(extended)
+        self._attr_extra_state_attributes = attributes
+        self.async_write_ha_state()
+
+    def _mark_tonight_hour(self, mark: str, hour: int) -> None:
+        """Issue #168: the same for today's charge hours (#75/#159), in
+        their own list -- tomorrow's plan can have the same hour."""
+        if self._attr_native_value != _STATUS_YES_TOMORROW:
+            return
+        attributes = dict(self._attr_extra_state_attributes)
+        skipped = list(attributes.get("today_skipped_hours") or [])
+        if mark == HOUR_MARK_SKIPPED and hour not in skipped:
+            skipped.append(hour)
+        elif mark == HOUR_MARK_CHARGED and hour in skipped:
+            skipped.remove(hour)
+        else:
+            return
+        attributes["today_skipped_hours"] = sorted(skipped)
         self._attr_extra_state_attributes = attributes
         self.async_write_ha_state()
 
@@ -2465,6 +2490,14 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                     **auto_sale(auto_attributes),
                 }
             )
+        previous = self._attr_extra_state_attributes
+        if previous.get("today_charge_date") == attributes.get("today_charge_date") is not None:
+            # Issue #168: a re-plan the same evening keeps the hours already
+            # skipped.
+            hours = attributes.get("today_charge_hours") or []
+            attributes["today_skipped_hours"] = [
+                hour for hour in previous.get("today_skipped_hours") or [] if hour in hours
+            ] or None
         self._attr_native_value = status
         self._attr_extra_state_attributes = attributes
         self.async_write_ha_state()
