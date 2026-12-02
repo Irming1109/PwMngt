@@ -963,7 +963,7 @@ const PWM_BATTERY_TEXTS = {
       not_calculated_recheck: "Not calculated yet - calculated at the next full hour",
     },
     skippedHours: "Red = skipped by the automation - the later hours are enough to reach the target",
-    extendedHours: "Dashed = charged after the plan, the target wasn't reached in the planned hours",
+    extendedHours: "Dashed = extra hour outside the plan, because the target couldn't be reached in the planned hours",
     unusedHours: "Grey = not used, the target was already reached",
     chargeNotResponding: "The battery doesn't respond to the charge command - check the inverter",
     chargeRetry: (n, max) => `The battery didn't charge - command sent again (attempt ${n} of ${max})`,
@@ -1077,7 +1077,7 @@ const PWM_BATTERY_TEXTS = {
       not_calculated_recheck: "Ikke beregnet endnu - beregnes ved næste hele time",
     },
     skippedHours: "Rød = sprunget over af automatikken - de senere timer er nok til at nå target",
-    extendedHours: "Stiplet = ladet efter planen, target blev ikke nået i de planlagte timer",
+    extendedHours: "Stiplet = ekstra time uden for planen, fordi target ikke kunne nås i de planlagte timer",
     unusedHours: "Grå = ikke brugt, target var allerede nået",
     chargeNotResponding: "Batteriet reagerer ikke på ladekommandoen - tjek inverteren",
     chargeRetry: (n, max) => `Batteriet ladede ikke - kommandoen sendt igen (forsøg ${n} af ${max})`,
@@ -2206,7 +2206,7 @@ class PwMBatteryCard extends HTMLElement {
 
   /**
    * The plan's hour tiles: green planned, red skipped by the night plan
-   * (issue #22), dashed when charged after the plan, grey when the target
+   * (issue #22), dashed for an extra hour outside the plan (#22, #157), grey when the target
    * was already reached before the hour (unusedAfter = the hour it was).
    */
   _hourTiles(content, t, plannedHours, skipped, extended, unusedAfter) {
