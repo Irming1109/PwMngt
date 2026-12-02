@@ -122,7 +122,7 @@ Deliberate differences from Node-RED (agreed with Claus, issue #12):
 
 New logic with no Node-RED counterpart (Claus, issue #14):
 - The wait at the limit is 3 minutes, but 6 with 3 or more big PV shifts
-  in the last hour (solar_data's pv_big_shifts_last_60min) -- on a
+  in the last hour (the PV big shifts last 60 min sensor) -- on a
   cloudy day a discharge is likely a passing cloud, and every hold costs
   two EEPROM writes.
 - A wait starts when the battery discharges while SoC is AT the limit.
@@ -196,7 +196,6 @@ from ..helpers.entity_registry_helper import find_entity_by_name
 from ..helpers.state_helper import read_float_state
 from ..properties import charger_properties, pv_properties
 from ..select import signal_set_battery_command
-from .solar_data import KEY_PV_BIG_SHIFTS_LAST_60MIN
 
 LOGGER = logging.getLogger(__name__)
 
@@ -471,7 +470,7 @@ class BatteryHoldInputs:
     grid_energy: bool = False
     # Issue #73: the lowest limit kept in winter (winter_min_limit()).
     winter_limit: float = _DEFAULT_WINTER_LIMIT
-    pv_big_shifts: int = 0  # solar_data's pv_big_shifts_last_60min.
+    pv_big_shifts: int = 0  # The PV big shifts last 60 min sensor.
     # Issue #33: a car is charging, and with how much (W; None = unknown,
     # the charger has no power sensor).
     car_charging: bool = False
@@ -1061,14 +1060,10 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             return False
 
     def _read_pv_big_shifts(self) -> int:
-        """solar_data's pv_big_shifts_last_60min -- 0 (the normal wait)
-        while it isn't there."""
-        entity_id = pv_properties.solar_data_entity_id(self.hass, self._entry)
-        state = self.hass.states.get(entity_id) if entity_id else None
-        try:
-            return int(state.attributes.get(KEY_PV_BIG_SHIFTS_LAST_60MIN) or 0) if state else 0
-        except (TypeError, ValueError):
-            return 0
+        """The PV big shifts last 60 min sensor -- 0 (the normal wait)
+        while it isn't there or is unknown."""
+        shifts = self._read(pv_properties.pv_big_shifts_entity_id(self.hass, self._entry))
+        return int(shifts) if shifts is not None else 0
 
     def _read(self, entity_id: str | None) -> float | None:
         return read_float_state(self.hass.states.get(entity_id)) if entity_id else None

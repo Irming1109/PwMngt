@@ -5,7 +5,7 @@ minutes, with a reset after a sustained near-zero-production stretch
 ("night").
 
     Node-RED sensor              PwMngt
-    sensor.udsving_60min         solar_data: pv_big_shifts_last_60min
+    sensor.udsving_60min         sensor pv_big_shifts_last_60min (PwM PV)
 
 A "shift" is a fall of at least 1800 W confirmed over (at least) two
 consecutive samples below the previous plateau, followed later by a rise

@@ -11,13 +11,14 @@ export dated 30-09-2026 -- Claus's version is the reference.
     sensor.solproduktion_8_16           solar_data: pv_forecast_8_16_today
     sensor.solproduktion_imorgen_8_16   solar_data: pv_forecast_8_16_tomorrow
     (internal)                          solar_data: pv_forecast_17_21_today
-    sensor.udsving_60min                solar_data: pv_big_shifts_last_60min
+    sensor.udsving_60min                sensor pv_big_shifts_last_60min
 
-pv_big_shifts_last_60min: a separate Node-RED flow ("Antal store skift i
-PV produktion den seneste time") ported into this same solar_data
-sensor rather than a sensor of its own -- see data/pv_shift_data.py for
-the actual shift-detection logic and PwMngtSolarDataCoordinator's
-_sample_pv_shift() below for its 10-second sampling.
+PV big shifts last 60 min: a separate Node-RED flow ("Antal store skift i
+PV produktion den seneste time"), sampled by this coordinator -- see
+data/pv_shift_data.py for the actual shift-detection logic and
+PwMngtSolarDataCoordinator's _sample_pv_shift() below for its 10-second
+sampling. Its own sensor (issue #156, Claus 2026-12-02), so it can be put
+on a dashboard and shown as a history graph -- an attribute can't.
 
 Battery nightly target: the battery charge (in %) needed to cover the
 evening/night, i.e.
@@ -130,8 +131,6 @@ KEY_PV_FORECAST_HOURLY_6_17_TOMORROW = "pv_forecast_hourly_6_17_tomorrow"
 PV_FORECAST_DAY_HOURS = range(6, 17)
 
 # Old key="udsving_60min" (sensor.udsving_60min) -- see data/pv_shift_data.py.
-# Lives as a solar_data attribute instead of its own sensor, same reasoning
-# as PwM_SOLAR_DATA_ATTRIBUTES below.
 KEY_PV_BIG_SHIFTS_LAST_60MIN = "pv_big_shifts_last_60min"
 
 # ---------------------------------------------------------------------------
@@ -183,6 +182,23 @@ PwM_BATTERY_NIGHTLY_TARGET_SENSORS: list[SensorEntityDescription] = [
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement="%",
         entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+]
+
+PwM_PV_BIG_SHIFTS_SENSORS: list[SensorEntityDescription] = [
+    # Old key="udsving_60min" (sensor.udsving_60min), from Node-RED. Until
+    # issue #156 a solar_data attribute. No state_class on purpose (Claus
+    # 2026-12-02): no long-term statistics, only Recorder's normal history
+    # -- the count is only interesting for the last days. The unit is what
+    # makes Home Assistant draw it as a line graph; without a unit or
+    # state_class it shows as a text timeline. The unit comes from
+    # strings.json (entity.sensor.<key>.unit_of_measurement); Home
+    # Assistant always takes it from English, like the entity names.
+    SensorEntityDescription(
+        key=KEY_PV_BIG_SHIFTS_LAST_60MIN,
+        name="PV big shifts last 60 min",
+        icon="mdi:weather-partly-cloudy",
+        suggested_display_precision=0,
     ),
 ]
 
@@ -372,7 +388,7 @@ class PwMngtSolarDataCoordinator(DataUpdateCoordinator[dict[str, float | None]])
         inputs = self._read_inputs()
         if inputs is None:
             return self.data or {}
-        return calculate_solar_data(inputs)
+        return self._with_pv_big_shifts(calculate_solar_data(inputs))
 
     @callback
     def async_start(self) -> None:
@@ -458,7 +474,17 @@ class PwMngtSolarDataCoordinator(DataUpdateCoordinator[dict[str, float | None]])
         inputs = self._read_inputs()
         if inputs is None:
             return
-        self.async_set_updated_data(calculate_solar_data(inputs))
+        self.async_set_updated_data(self._with_pv_big_shifts(calculate_solar_data(inputs)))
+
+    def _with_pv_big_shifts(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The forecast result plus the latest PV big shifts count, which
+        _sample_pv_shift() keeps in the same data -- otherwise every
+        forecast run would turn that sensor "unknown" until the next
+        10-second sample."""
+        return {
+            **data,
+            KEY_PV_BIG_SHIFTS_LAST_60MIN: (self.data or {}).get(KEY_PV_BIG_SHIFTS_LAST_60MIN),
+        }
 
     def _read_inputs(self) -> SolarInputs | None:
         """None when the forecast (with its hourly detail) isn't available
@@ -584,8 +610,8 @@ class PwMngtPvShiftStoredData(ExtraStoredData):
 class PwMngtSolarDataSensor(RestoreEntity, _PwMngtSolarEntity):
     """The PV device's solar_data sensor: PwM_SOLAR_DATA_ATTRIBUTES as
     attributes (None until the first run), DATA_SENSOR_STATE as state.
-    Also stores the coordinator's PV shift detection state, so
-    pv_big_shifts_last_60min survives a restart."""
+    Also stores the coordinator's PV shift detection state, so the
+    PV big shifts last 60 min count survives a restart."""
 
     @property
     def extra_restore_state_data(self) -> PwMngtPvShiftStoredData:
@@ -613,13 +639,20 @@ class PwMngtSolarDataSensor(RestoreEntity, _PwMngtSolarEntity):
     def extra_state_attributes(self) -> dict[str, float | None]:
         data = self.coordinator.data or {}
         attributes = {key: data.get(key) for key in PwM_SOLAR_DATA_ATTRIBUTES}
-        attributes[KEY_PV_BIG_SHIFTS_LAST_60MIN] = data.get(
-            KEY_PV_BIG_SHIFTS_LAST_60MIN
-        )
         attributes[KEY_PV_FORECAST_HOURLY_6_17_TOMORROW] = data.get(
             KEY_PV_FORECAST_HOURLY_6_17_TOMORROW
         )
         return attributes
+
+
+class PwMngtPvBigShiftsSensor(_PwMngtSolarEntity):
+    """The PV device's PV big shifts last 60 min sensor: the number of
+    completed big PV shifts within the last hour (data/pv_shift_data.py).
+    Unknown until the first 10-second sample."""
+
+    @property
+    def native_value(self) -> int | None:
+        return (self.coordinator.data or {}).get(KEY_PV_BIG_SHIFTS_LAST_60MIN)
 
 
 class PwMngtBatteryNightlyTargetSensor(_PwMngtSolarEntity):

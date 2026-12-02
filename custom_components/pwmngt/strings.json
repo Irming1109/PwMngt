@@ -553,6 +553,10 @@
       },
       "pv_production_today": {
         "name": "PV production today"
+      },
+      "pv_big_shifts_last_60min": {
+        "name": "PV big shifts last 60 min",
+        "unit_of_measurement": "shifts"
       }
     },
     "switch": {

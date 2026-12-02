@@ -87,6 +87,12 @@ def pv_total_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
     return _pv_entity_id(hass, entry, "sensor", "pv_total")
 
 
+def pv_big_shifts_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Entity id of data/solar_data.py's PV big shifts last 60 min sensor
+    (data/pv_shift_data.py -- Old: sensor.udsving_60min)."""
+    return _pv_entity_id(hass, entry, "sensor", "pv_big_shifts_last_60min")
+
+
 def is_forced_charging(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Whether battery_data's "forced_charge" attribute (see
     data/battery_data.py) currently reads "on" -- i.e. the battery's

@@ -54,8 +54,10 @@ from .data.consumption_data import (
 )
 from .data.solar_data import (
     PwM_BATTERY_NIGHTLY_TARGET_SENSORS,
+    PwM_PV_BIG_SHIFTS_SENSORS,
     PwM_SOLAR_DATA_SENSORS,
     PwMngtBatteryNightlyTargetSensor,
+    PwMngtPvBigShiftsSensor,
     PwMngtSolarDataCoordinator,
     PwMngtSolarDataSensor,
     async_remove_legacy_solar_entities,
@@ -229,6 +231,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for description in PwM_BATTERY_NIGHTLY_TARGET_SENSORS:
         entity = PwMngtBatteryNightlyTargetSensor(solar, description, entry)
         LOGGER.info("Added PV battery nightly target sensor with entity_id '%s'", entity.entity_id)
+        sensors.append(entity)
+    for description in PwM_PV_BIG_SHIFTS_SENSORS:
+        entity = PwMngtPvBigShiftsSensor(solar, description, entry)
+        LOGGER.info("Added PV big shifts sensor with entity_id '%s'", entity.entity_id)
         sensors.append(entity)
     solar.async_start()
     entry.async_on_unload(solar.async_stop)
