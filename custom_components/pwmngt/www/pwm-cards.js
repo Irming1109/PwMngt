@@ -1002,9 +1002,6 @@ const PWM_BATTERY_TEXTS = {
     pvKept: (kwh) =>
       `Solar power above the evening reserve (about ${kwh}) is kept for later - today's remaining hours aren't dearer`,
     pvNight: (hours) => `${hours} tonight`,
-    movedToToday: (today, from, when) => `Charges at ${today} today instead of ${from} ${when}`,
-    tonight: "tonight",
-    tomorrow: "tomorrow",
     and: " and ",
     sellingNow: "The battery is selling to the grid now",
     pvFills: (target) => `Tomorrow's PV is expected to fill it up to the target of ${target}%`,
@@ -1127,9 +1124,6 @@ const PWM_BATTERY_TEXTS = {
     pvKept: (kwh) =>
       `Solstrøm over aftenreserven (ca. ${kwh}) gemmes til senere - dagens resterende timer er ikke dyrere`,
     pvNight: (hours) => `${hours} i nat`,
-    movedToToday: (today, from, when) => `Lader kl. ${today} i dag i stedet for kl. ${from} ${when}`,
-    tonight: "i nat",
-    tomorrow: "i morgen",
     and: " og ",
     sellingNow: "Batteriet sælger til nettet nu",
     pvFills: (target) => `Solen i morgen forventes at fylde op til target ${target} %`,
@@ -1792,11 +1786,9 @@ class PwMBatteryCard extends HTMLElement {
         plannedHours,
         status.attributes.skipped_hours || [],
         status.attributes.extended_hours || [],
-        null
+        null,
+        this._todayChargeHours(status)
       );
-      // Issue #75: planned hours moved to today's cheaper hours before 17.
-      const movedNote = this._movedToToday(t, status);
-      if (movedNote) nightGroup.appendChild(this._note(movedNote));
     }
 
     // How tonight's plan ended, until a new decision is made (issue #24).
@@ -2306,10 +2298,18 @@ class PwMBatteryCard extends HTMLElement {
    * The plan's hour tiles: green planned, red skipped by the night plan
    * (issue #22), dashed for an extra hour outside the plan (#22, #157), grey when the target
    * was already reached before the hour (unusedAfter = the hour it was).
+   * todayHours (issue #75) are today's charge hours before tonight's plan,
+   * shown first so the tiles read in time order.
    */
-  _hourTiles(content, t, plannedHours, skipped, extended, unusedAfter) {
+  _hourTiles(content, t, plannedHours, skipped, extended, unusedAfter, todayHours = []) {
     const hours = document.createElement("div");
     hours.className = "pwm-hours";
+    for (const hour of todayHours) {
+      const tile = document.createElement("div");
+      tile.className = "pwm-hour";
+      tile.textContent = `${hour}-${hour + 1}`;
+      hours.appendChild(tile);
+    }
     let anyUnused = false;
     for (let hour = 0; hour < 24; hour++) {
       const isPlanned = plannedHours.includes(hour);
@@ -2437,20 +2437,18 @@ class PwMBatteryCard extends HTMLElement {
   }
 
   /**
-   * Issue #75: "Charges at 14 today instead of 2 tonight" while one of
-   * today's charge hours is still ahead (or running), else null.
+   * Issue #75: planned hours moved to today's cheaper hours, sorted --
+   * all of them while one is still ahead (or running), else [].
    */
-  _movedToToday(t, status) {
+  _todayChargeHours(status) {
     const a = status.attributes;
-    const today = Array.isArray(a.today_charge_hours) ? a.today_charge_hours : [];
-    const from = Array.isArray(a.moved_from_hours) ? a.moved_from_hours : [];
+    const today = (Array.isArray(a.today_charge_hours) ? a.today_charge_hours : []).map(Number);
     const now = new Date();
     const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
       now.getDate()).padStart(2, "0")}`;
-    if (status.state !== "yes_tomorrow" || a.today_charge_date !== date || !from.length) return null;
-    if (!today.some((hour) => hour >= now.getHours())) return null;
-    const when = from.every((hour) => hour < 6) ? t.tonight : t.tomorrow;
-    return t.movedToToday(pwmHourRanges(today), pwmHourRanges(from), when);
+    if (status.state !== "yes_tomorrow" || a.today_charge_date !== date) return [];
+    if (!today.some((hour) => hour >= now.getHours())) return [];
+    return today.sort((x, y) => x - y);
   }
 
   /** Issue #64: the night charge's sale hours, kWh and expected profit. */
