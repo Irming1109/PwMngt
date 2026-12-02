@@ -38,6 +38,26 @@ it is PV - margin alone: the battery idles. Same deadband and cooldown
 as the hold, so a sudden PV drop can let the battery export a little for
 up to the cooldown before the power follows.
 
+Zero export while tenants are prioritized (issue #171, new in PwMngt --
+Claus's Node-RED has no counterpart): while battery_command is
+"block_charging", the wizard's "Prioritize tenants" boolean is "on" and
+the optional "Main meter power" field (the property's main board, #152) is
+picked, the block aims for 0 W export at the main meter instead of
+max(house, PV - margin): the inverter puts out what the house and the
+tenants behind the main meter use, and the rest of the PV charges the
+battery rather than being exported at a low sale price. It is a feedback
+loop on the main meter (positive = buying, via power_sign()): once the
+last power write has settled (_BLOCK_SETTLE_SECONDS), the target is the
+power last written plus the main meter's power -- an export lowers it, a
+purchase raises it -- between 0 and the normal block target, which it
+also never exceeds between corrections (a PV drop then never makes the
+battery cover the tenants). Only the power moves, so no EEPROM writes are
+added, and the deadbands still limit the power writes. The loss margin's
+learning (issue #30) pauses meanwhile -- the battery charges on purpose.
+At _FULL_SOC and above, or while the main meter can't be read, the block
+works as before. The sell decision's own block (the boolean "off") is
+unchanged: it exports on purpose, while the price is high.
+
 Car charging (issue #33, new in PwMngt -- the battery must never cover a
 car charge, any time of day, Claus 2026-11-04): while a charger charges a
 car (charger_properties.car_charging()), SoC is above the limit and the
@@ -188,6 +208,7 @@ from ..const import (
     DEFAULT_BATTERY_MIN_SOC,
     ENTITY_KEY_BATTERY_POWER,
     ENTITY_KEY_BATTERY_SOC,
+    ENTITY_KEY_MAIN_METER_POWER,
     GROWATT_MODBUS_HOUSE_CONSUMPTION,
     GROWATT_MODBUS_PLATFORM,
 )
@@ -305,6 +326,8 @@ STATUS_HOLDING_AT_LIMIT = "holding_at_limit"
 STATUS_NORMAL_OPERATION = "normal_operation"
 STATUS_BLOCKING_CHARGE = "blocking_charge"
 STATUS_BLOCKING_CHARGE_AT_LIMIT = "blocking_charge_at_limit"
+# Issue #171: the block aims for 0 W export at the main meter.
+STATUS_BLOCKING_CHARGE_ZERO_EXPORT = "blocking_charge_zero_export"
 # Issue #48: the hold statuses at 0 W, where the grid covers the
 # inverter's standby (_standby_import()).
 _STANDBY_STATUSES = frozenset({STATUS_HARD_HOLD_LOW_PV, STATUS_CATCHING_UP})
@@ -389,7 +412,14 @@ def stop_command(
     or below battery_data's minimum SoC -- otherwise "internal". Straight
     to the hold is one EEPROM write in the translator (mode discharge)
     instead of two (release, then discharge three minutes later, while
-    the battery covered the house below the limit)."""
+    the battery covered the house below the limit).
+
+    Issue #171: "block_charging" while the "Prioritize tenants" boolean is
+    on, on every inverter -- the block it set is back at once, and on a
+    Growatt that is one EEPROM write (discharge) instead of two (release,
+    then discharge again)."""
+    if pv_properties.sell_override_on(hass, entry):
+        return COMMAND_BLOCK_CHARGING
     if (
         soc is None
         or limit is None
@@ -480,6 +510,10 @@ class BatteryHoldInputs:
     behind_charge_curve: bool = False
     # Issue #54: one Growatt-% in W -- the deadbands and the standby steps.
     step_w: float = _DEFAULT_STEP_W
+    # Issue #171: the "Prioritize tenants" boolean is on, and the main
+    # meter's power (W, positive = buying; None = no field or unreadable).
+    sell_override: bool = False
+    main_meter_power: float | None = None
 
 
 @dataclass
@@ -544,6 +578,23 @@ def _start_power(st: BatteryHoldState, target: float, inputs: BatteryHoldInputs)
     st.power_w = target
     st.last_write = inputs.now
     return target
+
+
+def _zero_export_target(
+    st: BatteryHoldState, inputs: BatteryHoldInputs, cap: float, starting: bool
+) -> float:
+    """Issue #171: the power (W) that brings the main meter to 0 W --
+    the power last written plus the main meter's power (an export lowers
+    it), once that write has settled; in between the power last written.
+    Never above cap (the normal block target) nor below 0 (a negative
+    power would charge the battery from the grid)."""
+    if starting or st.power_w is None:
+        # The block's first write: the normal target, corrected once settled.
+        return cap
+    target = st.power_w
+    if inputs.now - st.last_write >= _BLOCK_SETTLE_SECONDS:
+        target += inputs.main_meter_power
+    return min(max(target, 0.0), cap)
 
 
 def _car_target(st: BatteryHoldState, inputs: BatteryHoldInputs, starting: bool) -> tuple[float, str]:
@@ -646,7 +697,15 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         # Battery power only says something about the loss while the
         # target is PV alone -- with a house above PV the battery is meant
         # to discharge.
-        feedback = (soc <= limit or house_power <= pv_power) and not starting
+        # Issue #171: tenants prioritized -- aim for 0 W at the main meter.
+        zero_export = (
+            inputs.sell_override
+            and inputs.main_meter_power is not None
+            and soc < _FULL_SOC
+        )
+        feedback = (
+            (soc <= limit or house_power <= pv_power) and not starting and not zero_export
+        )
         pv_out = max(0.0, pv_power - _block_margin(st, inputs, feedback))
         if soc <= limit:
             # At or below the minimum SoC: PV out only, the battery idles.
@@ -655,6 +714,9 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
             # PV covers the house, the surplus is exported; a house above
             # PV is covered by the battery as usual.
             target, status = max(house_power, pv_out), STATUS_BLOCKING_CHARGE
+        if zero_export:
+            target = _zero_export_target(st, inputs, target, starting)
+            status = STATUS_BLOCKING_CHARGE_ZERO_EXPORT
         publish = _start_power if starting else _publish_power
         return BatteryHoldResult(st, None, status, True, publish(st, target, inputs))
     if st.blocking:
@@ -911,6 +973,7 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
         entity_map = entry.options.get(CONF_ENTITY_MAP, {})
         self._soc_entity_id = entity_map.get(ENTITY_KEY_BATTERY_SOC) or None
         self._battery_power_entity_id = entity_map.get(ENTITY_KEY_BATTERY_POWER) or None
+        self._main_meter_entity_id = entity_map.get(ENTITY_KEY_MAIN_METER_POWER) or None
         self._house_entity_id = find_entity_by_name(
             hass, GROWATT_MODBUS_PLATFORM, GROWATT_MODBUS_HOUSE_CONSUMPTION
         )
@@ -1028,8 +1091,17 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             winter_limit=read_winter_min_limit(self.hass, self._entry),
             pv_big_shifts=self._read_pv_big_shifts(),
             step_w=self._read_step_w(),
+            sell_override=pv_properties.sell_override_on(self.hass, self._entry),
+            main_meter_power=self._read_main_meter_power(),
             **self._read_car_charging(),
         )
+
+    def _read_main_meter_power(self) -> float | None:
+        """Issue #171: Main meter power (W, positive = buying), or None."""
+        value = self._read(self._main_meter_entity_id)
+        if value is None:
+            return None
+        return value * pv_properties.power_sign(self._entry, ENTITY_KEY_MAIN_METER_POWER)
 
     def _read_step_w(self) -> float:
         """Issue #54: 1 % of the inverter's max AC output in W -- Node-RED's

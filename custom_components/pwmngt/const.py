@@ -232,6 +232,13 @@ ENTITY_KEY_GROWATT_REMOTE_POWER = "growatt_remote_power"
 # case (e.g. Claus's own tenant-priority automation on Lundekrog, kept
 # entirely in his own Node-RED) -- this is a generic hook, not a
 # Lundekrog-specific feature.
+# Issue #171: shown as "Prioritize tenants" -- what it is used for: the PV
+# surplus goes to tenants behind the main meter rather than the battery.
+# While it is on, a charge or sale ends in "block_charging"
+# (data/battery_hold.py's stop_command(), select.py's manual charge), and
+# on a Growatt with Main meter power picked, the block aims for 0 W export
+# at the main meter (data/battery_hold.py). The key stays the same, so
+# existing options keep working.
 ENTITY_KEY_SELL_FORCE_OVERRIDE = "sell_force_override"
 
 # battery_nightly_target and solar_data's PV-forecast attributes are not

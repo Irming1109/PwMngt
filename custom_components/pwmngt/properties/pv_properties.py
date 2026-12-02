@@ -7,9 +7,11 @@ from homeassistant.helpers import entity_registry as er
 from ..const import (
     BATTERY_FACTOR_MAX,
     BATTERY_FACTOR_MIN,
+    CONF_ENTITY_MAP,
     DEFAULT_BATTERY_FACTOR,
     DEFAULT_BATTERY_MIN_SOC,
     DOMAIN,
+    ENTITY_KEY_SELL_FORCE_OVERRIDE,
     GRID_CONNECTION_ON_GRID,
     GRID_CONNECTION_STATUS_KEYS,
     GROWATT_MODBUS_PLATFORM,
@@ -91,6 +93,15 @@ def pv_big_shifts_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | No
     """Entity id of data/solar_data.py's PV big shifts last 60 min sensor
     (data/pv_shift_data.py -- Old: sensor.udsving_60min)."""
     return _pv_entity_id(hass, entry, "sensor", "pv_big_shifts_last_60min")
+
+
+def sell_override_on(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Whether the wizard's "Prioritize tenants" field (ENTITY_KEY_SELL_
+    FORCE_OVERRIDE, the user's own boolean) reads "on". False when the
+    field is empty or the entity has no state."""
+    entity_id = entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_SELL_FORCE_OVERRIDE)
+    state = hass.states.get(entity_id) if entity_id else None
+    return state is not None and state.state == "on"
 
 
 def is_forced_charging(hass: HomeAssistant, entry: ConfigEntry) -> bool:

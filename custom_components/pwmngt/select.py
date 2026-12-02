@@ -26,6 +26,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from .base import PwMngtSelectEntityDescription, use_description_key_as_translation_key
 from .const import DOMAIN
 from .devices import CHARGERS, charger_device_info, hub_device_info, pv_device_info
+from .properties import pv_properties
 
 LOGGER = logging.getLogger(__name__)
 
@@ -611,6 +612,7 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
             self._attr_device_info = charger_device_info(entry, charger)
         self._attr_current_option = description.default_option
         self._entry_id = entry.entry_id
+        self._entry = entry
         self._is_battery_command = description.key == "battery_command"
         # Issue #17: level of a running manual charge (battery_command only).
         self._manual_charge: str | None = None
@@ -720,7 +722,12 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
         if option is None:
             self._manual_charge = None
             self._manual_charge_target = None
-            option = "internal"
+            # Issue #171: back to the block while tenants are prioritized.
+            option = (
+                _COMMAND_BLOCK_CHARGING
+                if pv_properties.sell_override_on(self.hass, self._entry)
+                else _COMMAND_INTERNAL
+            )
         elif option not in self.entity_description.options:
             LOGGER.warning("%s: ignoring unknown option '%s'", self.entity_id, option)
             return
