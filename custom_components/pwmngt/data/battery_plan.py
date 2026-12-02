@@ -79,7 +79,7 @@ class DayChargePlan:
     sale_floors: list[float] = field(default_factory=list)
     # Issue #123: that day's day plan (charge_day_plan()) -- only used for
     # tomorrow (today's is in battery_data's ledger); None = no plan.
-    day_plan: tuple[list[int], float] | None = None
+    day_plan: tuple[list[int], float, dict[int, float]] | None = None
 
 
 def day_charge_plans(
@@ -175,6 +175,7 @@ def plan_battery_day(
             # (the ledger's are today's and drop at midnight).
             day_plan_hours=None if is_today or plan.day_plan is None else plan.day_plan[0],
             day_plan_reserve=None if is_today or plan.day_plan is None else plan.day_plan[1],
+            day_plan_floors=None if is_today or plan.day_plan is None else plan.day_plan[2],
             day_plan_from_charge=not is_today and plan.day_plan is not None,
             sale_hours=None if is_today else plan.sale_hours,
             sale_floors=None if is_today else plan.sale_floors,

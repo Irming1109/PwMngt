@@ -984,15 +984,18 @@ const PWM_BATTERY_TEXTS = {
     chargeCovers: (pct, hours) => `Charges to ${pct}% from the grid - enough for ${hours}`,
     chargeWithPvCovers: (pct, kwh, hours) =>
       `Charges to ${pct}% from the grid - together with tomorrow's PV (${kwh} surplus expected) it lasts until ${hours}`,
-    dayHours: (kwh, hours, reserve, floor) =>
+    dayHours: (kwh, hours, reserve, floor, after) =>
       floor < reserve
-        ? `Of which about ${kwh} for the daytime hours ${hours} - down to ${floor}%, the sun refills ${reserve}% for the evening`
+        ? `Of which about ${kwh} for the daytime hours ${hours} - down to ${floor}% before the sun refills ${reserve}% for the evening` +
+          (after ? `, at ${after} down to ${reserve}%` : "")
         : `Of which about ${kwh} for the daytime hours ${hours} - the battery keeps ${reserve}% for the evening`,
     dayPlanToday: (hours, reserve) =>
       `Today the battery covers the house at ${hours} - down to ${reserve}%, the rest is kept for the evening`,
     dayPlanFromToday: "Worked out from today's prices and what the battery's grid power cost",
-    saleTonight: (kwh, hours, profit) =>
-      `Plus about ${kwh} for selling at ${hours} - expected profit about ${profit} kr`,
+    saleTonight: (kwh, hours, profit, pvKwh) =>
+      `Plus about ${kwh} for selling at ${hours}` +
+      (pvKwh ? ` (${pvKwh} of it tomorrow's PV)` : "") +
+      ` - expected profit about ${profit} kr`,
     saleToday: (hours) => `Today the battery sells at ${hours}`,
     pvRelease: (hours, floor) => `Today the battery uses solar power at ${hours} - down to ${floor}%`,
     pvReleaseNote: (kwh, instead) => `About ${kwh} that would otherwise be used at ${instead}`,
@@ -1106,15 +1109,18 @@ const PWM_BATTERY_TEXTS = {
     chargeCovers: (pct, hours) => `Lades til ${pct} % fra nettet - nok til kl. ${hours}`,
     chargeWithPvCovers: (pct, kwh, hours) =>
       `Lades til ${pct} % fra nettet - sammen med solen i morgen (forventet ${kwh} overskud) rækker det til kl. ${hours}`,
-    dayHours: (kwh, hours, reserve, floor) =>
+    dayHours: (kwh, hours, reserve, floor, after) =>
       floor < reserve
-        ? `Heraf ca. ${kwh} til dagtimerne kl. ${hours} - ned til ${floor} %, solen fylder op til ${reserve} % til aftenen`
+        ? `Heraf ca. ${kwh} til dagtimerne kl. ${hours} - ned til ${floor} %, før solen fylder op til ${reserve} % til aftenen` +
+          (after ? `, kl. ${after} ned til ${reserve} %` : "")
         : `Heraf ca. ${kwh} til dagtimerne kl. ${hours} - batteriet gemmer ${reserve} % til aftenen`,
     dayPlanToday: (hours, reserve) =>
       `I dag dækker batteriet huset kl. ${hours} - ned til ${reserve} %, resten gemmes til aftenen`,
     dayPlanFromToday: "Beregnet ud fra dagens priser og hvad netstrømmen i batteriet kostede",
-    saleTonight: (kwh, hours, profit) =>
-      `Plus ca. ${kwh} til salg kl. ${hours} - forventet gevinst ca. ${profit} kr`,
+    saleTonight: (kwh, hours, profit, pvKwh) =>
+      `Plus ca. ${kwh} til salg kl. ${hours}` +
+      (pvKwh ? ` (heraf ${pvKwh} fra solen i morgen)` : "") +
+      ` - forventet gevinst ca. ${profit} kr`,
     saleToday: (hours) => `I dag sælger batteriet kl. ${hours}`,
     pvRelease: (hours, floor) => `I dag bruger batteriet solstrøm kl. ${hours} - ned til ${floor} %`,
     pvReleaseNote: (kwh, instead) => `Ca. ${kwh}, der ellers skulle bruges kl. ${instead}`,
@@ -1615,6 +1621,7 @@ class PwMBatteryCard extends HTMLElement {
         ? JSON.stringify([
             data.attributes.day_plan_hours,
             data.attributes.day_plan_reserve,
+            data.attributes.day_plan_floors,
             data.attributes.day_plan_source,
             data.attributes.sale_hours,
             data.attributes.selling,
@@ -2356,8 +2363,20 @@ class PwMBatteryCard extends HTMLElement {
         const reserve = number(status.attributes.evening_reserve_soc);
         const floor = number(status.attributes.day_floor_soc) ?? reserve;
         if (dayHours.length && dayKwh !== null && reserve !== null) {
+          // Issue #163: the hours after the sun keep the whole reserve.
+          const floors = Array.isArray(status.attributes.day_floors) ? status.attributes.day_floors : [];
+          const after =
+            floor < reserve && floors.length === dayHours.length
+              ? dayHours.filter((_hour, index) => Number(floors[index]) >= reserve)
+              : [];
           lines.push(
-            t.dayHours(t.kwh(dayKwh), pwmHourRanges(dayHours), Math.round(reserve), Math.round(floor))
+            t.dayHours(
+              t.kwh(dayKwh),
+              pwmHourRanges(dayHours),
+              Math.round(reserve),
+              Math.round(floor),
+              after.length ? pwmHourRanges(after) : null
+            )
           );
         }
         // Only when the grid charge plus the PV surplus actually reaches the
@@ -2440,7 +2459,16 @@ class PwMBatteryCard extends HTMLElement {
     const kwh = Number(status.attributes.sale_kwh);
     const profit = Number(status.attributes.sale_profit);
     if (!hours.length || !Number.isFinite(kwh) || !Number.isFinite(profit)) return;
-    lines.push(t.saleTonight(t.kwh(kwh), pwmHourRanges(hours), Math.round(profit)));
+    // Issue #163: the part of it that is tomorrow's PV.
+    const pvKwh = Number(status.attributes.sale_pv_kwh);
+    lines.push(
+      t.saleTonight(
+        t.kwh(kwh),
+        pwmHourRanges(hours),
+        Math.round(profit),
+        Number.isFinite(pvKwh) && pvKwh >= 0.05 ? t.kwh(pvKwh) : null
+      )
+    );
   }
 
   /**
@@ -2503,10 +2531,14 @@ class PwMBatteryCard extends HTMLElement {
     const data = this._state("data");
     if (!data) return null;
     const hours = Array.isArray(data.attributes.day_plan_hours) ? data.attributes.day_plan_hours : [];
-    const reserve = Number(data.attributes.day_plan_reserve);
     const now = new Date().getHours();
     const all = hours.map(Number);
-    if (!all.some((hour) => hour >= now) || !Number.isFinite(reserve)) return null;
+    // Issue #163: the floor of the next hour of the plan -- higher once the
+    // PV has nothing more to refill before the evening.
+    const next = all.filter((hour) => hour >= now).sort((a, b) => a - b)[0];
+    const floors = data.attributes.day_plan_floors || {};
+    const reserve = Number(floors[next] ?? data.attributes.day_plan_reserve);
+    if (next === undefined || !Number.isFinite(reserve)) return null;
     // Issue #155: nothing above the floor to use -- hidden until PV lifts
     // the SoC above it again.
     const socState = this._state("soc");

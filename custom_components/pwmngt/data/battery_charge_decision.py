@@ -99,6 +99,11 @@ off the charge for tomorrow's PV surplus -- the PV refills it before the
 evening. With the full reserve as the floor, a charge cut by the surplus
 left the battery nothing to cover the daytime hours with (Kasper
 2026-11-12: charged to 33 %, floor 32 %, 1 of 8 % covered in 07-08).
+Issue #163 (Claus 2026-12-02): that floor is per hour (day_floors) -- the
+part of the PV refill still to come after the hour, so the hours after the
+sun keep the whole evening reserve -- and the PV only refills what fits
+above the final target. A sale never charges the room tomorrow's PV
+surplus fills from the grid.
 Issue #104 (Claus 2026-11-19): the battery only holds _DAY_CHARGE_CEILING
 less the evening reserve for the daytime hours. When they need more, only
 the dearest of them that fit are planned (whole hours first; the room left
@@ -165,8 +170,14 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   (the purchase price of the extra charge hours, incl. everything, plus
   _SALE_CHARGE_LOSS) is at least that threshold. The best hours first, each
   at most the battery's max power for an hour minus what the house takes
-  of it, and only after the last charge hour. Tomorrow's PV is not
-  counted on -- it comes on top. sale_hours/sale_floors (the SoC each sale
+  of it, and only after the last charge hour. Issue #163 (Claus
+  2026-12-02): the room tomorrow's cautious PV surplus fills is never
+  charged for the sale, and the PV beyond the house's own plan (after
+  the evening hours the charge does not cover) is sold too
+  (pv_for_sale()), its cost being the sale price of the hours it comes in
+  -- in the dearest hours, but an hour only sells PV that is in the
+  battery by then; the PV is only sold along with a sale charged from the
+  grid (a PV-only sale is issue #65). sale_hours/sale_floors (the SoC each sale
   hour stops at -- what the house still needs after it) are carried into
   "yes_today" for data/battery_data.py, which runs the sale.
 - NEW (issue #75, Claus 2026-11-13): the plan is made as soon as
@@ -331,12 +342,17 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     # Issue #70: the floor (%) in those daytime hours -- the evening
     # reserve less what tomorrow's PV surplus is expected to refill.
     "day_floor_soc",
+    # Issue #163: the floor (%) of each of those hours (same order) -- the
+    # whole evening reserve once the PV has nothing more to refill.
+    "day_floors",
     # Issue #64: tomorrow's hours the battery sells in, the SoC (%) each of
     # them stops at (same order), the energy (kWh) expected sold and the
     # expected profit (kr). Carried into "yes_today" (data/battery_data.py).
     "sale_hours",
     "sale_floors",
     "sale_kwh",
+    # Issue #163: the part of sale_kwh that is tomorrow's PV.
+    "sale_pv_kwh",
     "sale_profit",
     # Issue #75: today's remaining hours (before 17:00) a planned charge
     # hour moved to, the date they belong to (YYYY-MM-DD), and the planned
@@ -507,9 +523,11 @@ _CARRIED_TO_TODAY = frozenset(
         "day_kwh",
         "evening_reserve_soc",
         "day_floor_soc",
+        "day_floors",
         "sale_hours",
         "sale_floors",
         "sale_kwh",
+        "sale_pv_kwh",
         "sale_profit",
         *_MANUAL_ATTRIBUTES,
     }
@@ -828,6 +846,91 @@ def day_hour_needs(
     return needs
 
 
+def day_floors(
+    day_hours: list[int],
+    evening_reserve: float,
+    refill_pct: float,
+    consumption: list[float | None] | None,
+    pv: list[float | None] | None,
+    battery_min_soc: float,
+) -> list[int]:
+    """Issue #163: the floor (%) of each daytime hour (same order) -- the
+    evening reserve less the part of refill_pct (what tomorrow's PV surplus
+    fills before the evening) still to come after that hour, shared out by
+    the normal hourly forecast's surplus. After the last hour with a PV
+    surplus nothing refills the battery, so the floor is the whole evening
+    reserve (Rene 2026-12-02: down to 10 % in 15-17 as well). Without the
+    hourly forecast, every hour gets the lowest floor (as before #163)."""
+    lowest = max(battery_min_soc, evening_reserve - refill_pct)
+    surplus: dict[int, float] = {}
+    if consumption and pv and len(consumption) == len(_DAY_HOURS) and len(pv) == len(_DAY_HOURS):
+        for index, hour in enumerate(_DAY_HOURS):
+            used = consumption[index]
+            sun = pv[index]
+            if used is not None and sun is not None:
+                surplus[hour] = max(sun - used, 0.0)
+    total = sum(surplus.values())
+    if total <= 0 or refill_pct <= 0:
+        return [math.ceil(lowest) for _hour in day_hours]
+    floors = []
+    for hour in day_hours:
+        later = sum(energy for h, energy in surplus.items() if h > hour)
+        floors.append(math.ceil(max(lowest, evening_reserve - refill_pct * later / total)))
+    return floors
+
+
+@dataclass
+class PvForSale:
+    """Issue #163: tomorrow's PV surplus beyond the house's own plan, which
+    the sale may sell -- kWh it delivers in all, what it would have earned
+    sent straight to the grid (kr/kWh, the sale prices of the hours it
+    comes in, weighted by the surplus) and the kWh in the battery before
+    each hour (hour -> kWh; 17-23 have it all)."""
+
+    kwh: float
+    cost: float
+    ready: dict[int, float]
+
+
+def pv_for_sale(
+    expected_surplus: float | None,
+    house_pct: float,
+    consumption: list[float | None] | None,
+    pv: list[float | None] | None,
+    sale_prices: list[float],
+    battery_size: float,
+    battery_factor: float,
+) -> PvForSale | None:
+    """Issue #163 (Claus 2026-12-02): the part of tomorrow's cautious PV
+    surplus (kWh into the battery) above house_pct -- the points the
+    house's own plan counts on it for, refilled first -- shared out over
+    the hours by the normal hourly forecast's surplus, scaled to the
+    cautious total, so a sale hour only sells PV that is in the battery by
+    then. None without a surplus to sell or the hourly forecast."""
+    if expected_surplus is None or expected_surplus <= 0 or battery_size <= 0:
+        return None
+    if not consumption or not pv or len(consumption) != len(_DAY_HOURS) or len(pv) != len(_DAY_HOURS):
+        return None
+    surplus: dict[int, float] = {}
+    for index, hour in enumerate(_DAY_HOURS):
+        used, sun = consumption[index], pv[index]
+        if used is not None and sun is not None and sun > used:
+            surplus[hour] = sun - used
+    total = sum(surplus.values())
+    house_kwh = max(house_pct, 0.0) / 100 * battery_size
+    extra = (expected_surplus - house_kwh) / battery_factor
+    if total <= 0 or extra <= 0.05:
+        return None
+    scale = expected_surplus / total
+    ready: dict[int, float] = {}
+    arrived = 0.0
+    for hour in range(24):
+        ready[hour] = min(max(arrived - house_kwh, 0.0) / battery_factor, extra)
+        arrived += surplus.get(hour, 0.0) * scale
+    cost = sum(sale_prices[hour] * energy for hour, energy in surplus.items()) / total
+    return PvForSale(kwh=extra, cost=cost, ready=ready)
+
+
 def plan_sale(
     sale_prices: list[float],
     charge_price: float,
@@ -836,28 +939,52 @@ def plan_sale(
     house_kwh: dict[int, float],
     room_kwh: float,
     candidates: list[int],
-) -> tuple[list[int], float, float, dict[int, float]]:
+    pv: PvForSale | None = None,
+) -> tuple[list[int], float, float, dict[int, float], float]:
     """Issue #64: (the sale hours, kWh sold in all, expected profit in kr,
-    kWh sold per hour). An hour counts when its sale price minus what a
-    sold kWh cost (charge_price plus the charge loss) is at least
-    threshold; the best first, each at most max_power_kw for an hour minus
-    the house's own use in it, until room_kwh is used."""
-    cost = charge_price / (1 - _SALE_CHARGE_LOSS)
-    margins = {hour: sale_prices[hour] - cost for hour in candidates}
-    left = room_kwh
+    kWh sold per hour, issue #163: kWh of it from the grid). An hour counts
+    when its sale price minus what a sold kWh cost (charge_price plus the
+    charge loss) is at least threshold; the best first, each at most
+    max_power_kw for an hour minus the house's own use in it, until
+    room_kwh is used. Issue #163: tomorrow's PV beyond the house's plan
+    (pv) is sold the same way, its cost being what it would have earned
+    sent straight to the grid -- in the dearest hours, but never more by an
+    hour than is in the battery before it (pv.ready)."""
+    loss = 1 - _SALE_CHARGE_LOSS
+    options = [(sale_prices[hour] - charge_price / loss, hour, "grid") for hour in candidates]
+    if pv is not None:
+        options += [(sale_prices[hour] - pv.cost / loss, hour, "pv") for hour in candidates]
+    grid_left = room_kwh
+    pv_left = pv.kwh if pv is not None else 0.0
     sold: dict[int, float] = {}
-    for hour in sorted(margins, key=lambda h: (-margins[h], h)):
-        if margins[hour] < threshold or left <= 0.05:
+    pv_sold: dict[int, float] = {}
+    profit = 0.0
+    for margin, hour, source in sorted(options, key=lambda o: (-o[0], o[1], o[2])):
+        if margin < threshold:
             break
-        energy = min(max(max_power_kw - house_kwh.get(hour, 0.0), 0.0), left)
-        if energy <= 0:
+        energy = max(max_power_kw - house_kwh.get(hour, 0.0) - sold.get(hour, 0.0), 0.0)
+        if source == "grid":
+            energy = min(energy, grid_left)
+        else:
+            # The PV sold by the end of each hour from this one on must have
+            # come in before it.
+            room = min(
+                pv.ready[later] - sum(e for h, e in pv_sold.items() if h <= later)
+                for later in range(hour, 24)
+            )
+            energy = min(energy, pv_left, max(room, 0.0))
+        if energy <= 0.05:
             continue
-        sold[hour] = energy
-        left -= energy
+        sold[hour] = sold.get(hour, 0.0) + energy
+        profit += energy * margin
+        if source == "grid":
+            grid_left -= energy
+        else:
+            pv_sold[hour] = pv_sold.get(hour, 0.0) + energy
+            pv_left -= energy
     hours = sorted(sold)
     total = sum(sold.values())
-    profit = sum(energy * margins[hour] for hour, energy in sold.items())
-    return hours, total, profit, sold
+    return hours, total, profit, sold, total - sum(pv_sold.values())
 
 
 def sale_floors(
@@ -1146,14 +1273,22 @@ def calculate_battery_charge_decision(
         worth_target, inputs.battery_size, expected_surplus, inputs.battery_min_soc
     )
     # Issue #70: the PV surplus refills what #43 took off the charge before
-    # the evening -- so the daytime hours may use it, down to the evening
-    # reserve less that part.
-    day_floor = max(inputs.battery_min_soc, evening_reserve - (worth_target - charge_target))
+    # the evening -- so the daytime hours may use it (day_floors() below).
+    pv_refill = worth_target - charge_target
+    # Issue #163: the room tomorrow's PV surplus fills is not charged from
+    # the grid for a sale -- that pushed the free PV out to the grid at the
+    # midday price (Rene 2026-12-02: 100 % for a sale with 9.8 kWh surplus).
+    pv_room = (
+        max(expected_surplus, 0.0) / inputs.battery_size * 100
+        if expected_surplus is not None and inputs.battery_size > 0
+        else 0.0
+    )
 
     # Issue #64: the room left above the house's own plan, filled for
     # selling -- see the module docstring.
     sale_hours: list[int] = []
     sale_kwh = 0.0
+    sale_pv_kwh = 0.0
     sale_profit = 0.0
     floors: list[int] = []
     if (
@@ -1177,7 +1312,9 @@ def calculate_battery_charge_decision(
         extra = charge_pool[base_hours:]
         kwh_per_charge_hour = battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / inputs.battery_factor
         sale_ceiling = max(ceiling, _SALE_CHARGE_CEILING)
-        room_kwh = max(sale_ceiling - house_target, 0.0) / 100 * inputs.battery_size / inputs.battery_factor
+        room_kwh = (
+            max(sale_ceiling - house_target - pv_room, 0.0) / 100 * inputs.battery_size / inputs.battery_factor
+        )
         max_power_kw = (
             inputs.battery_max_charge_raw
             if inputs.battery_max_charge_raw is not None
@@ -1185,11 +1322,29 @@ def calculate_battery_charge_decision(
         ) / 1000
         covered_later = sorted(set(day_hours) | set(covered_hours))
         candidates = list(_SALE_HOURS)
+        # Issue #163: the PV beyond the house's plan -- after the points it
+        # refills for the house and what the evening hours the charge does
+        # not cover will take from it.
+        uncovered = [hour for hour in evening_hourly if hour not in covered_hours]
+        uncovered_pct = (
+            sum(evening_hourly[hour] for hour in uncovered) * inputs.battery_factor / inputs.battery_size * 100
+        )
+        pv_sale = pv_for_sale(
+            expected_surplus,
+            pv_refill + uncovered_pct,
+            inputs.day_hourly_consumption,
+            inputs.pv_hourly_tomorrow,
+            inputs.sale_prices_tomorrow,
+            inputs.battery_size,
+            inputs.battery_factor,
+        )
 
-        def best_sale(hours_allowed: list[int]) -> tuple[list[int], float, float, dict[int, float]]:
+        def best_sale(
+            hours_allowed: list[int],
+        ) -> tuple[list[int], float, float, dict[int, float], float]:
             """The most profitable number of extra charge hours: each one
             more adds energy, but at its own (higher) price."""
-            best: tuple[list[int], float, float, dict[int, float]] = ([], 0.0, 0.0, {})
+            best: tuple[list[int], float, float, dict[int, float], float] = ([], 0.0, 0.0, {}, 0.0)
             for count in range(1, len(extra) + 1):
                 result = plan_sale(
                     inputs.sale_prices_tomorrow,
@@ -1199,14 +1354,21 @@ def calculate_battery_charge_decision(
                     house_kwh,
                     min(room_kwh, count * kwh_per_charge_hour),
                     hours_allowed,
+                    pv_sale,
                 )
                 if result[2] > best[2]:
                     best = result
             return best
 
         for _attempt in range(3):
-            sale_hours, sale_kwh, sale_profit, sold = best_sale(candidates)
-            sale_pct = math.ceil(sale_kwh * inputs.battery_factor / inputs.battery_size * 100) if sale_kwh > 0 else 0
+            sale_hours, sale_kwh, sale_profit, sold, grid_kwh = best_sale(candidates)
+            if grid_kwh <= 0.05:
+                # Issue #163: the PV is only sold along with a sale charged
+                # from the grid -- a PV-only sale is issue #65.
+                sale_hours, sale_kwh, sale_profit, sold, grid_kwh = [], 0.0, 0.0, {}, 0.0
+            sale_pv_kwh = sale_kwh - grid_kwh
+            # Only the grid's part is charged tonight.
+            sale_pct = math.ceil(grid_kwh * inputs.battery_factor / inputs.battery_size * 100) if grid_kwh > 0 else 0
             charge_target = min(sale_ceiling, house_target + sale_pct)
             charge_hours = [hour for hour, _price in prices_sorted_day[: max(hours_needed(charge_target), 1)]]
             last_charge_hour = max(charge_hours)
@@ -1214,8 +1376,11 @@ def calculate_battery_charge_decision(
                 break
             # The battery must be charged before it can sell.
             candidates = [hour for hour in candidates if hour > last_charge_hour]
-            sale_hours, sale_kwh, sale_profit, sold = [], 0.0, 0.0, {}
+            sale_hours, sale_kwh, sale_profit, sold, sale_pv_kwh = [], 0.0, 0.0, {}, 0.0
             charge_target = house_target
+        if sale_pv_kwh > 0:
+            # Issue #163: the evening hours the PV was kept for are held too.
+            covered_later = sorted(set(covered_later) | set(uncovered))
         floors = sale_floors(
             sale_hours,
             house_kwh,
@@ -1226,7 +1391,7 @@ def calculate_battery_charge_decision(
             inputs.battery_factor,
         )
 
-    # Rounded up after day_floor and the sale floors are set, so the extra
+    # Rounded up after the sale floors are set, so the extra
     # 1-2 % is only kept in the battery, never planned to be used.
     if ceiling - _ROUND_UP_TO_CEILING_POINTS <= charge_target < ceiling:
         charge_target = ceiling
@@ -1242,9 +1407,22 @@ def calculate_battery_charge_decision(
     # would sell what the user chose to keep (see the module docstring).
     if manual:
         charge_target = min(_MANUAL_CHARGE_CEILING, float(inputs.manual_target))
-        sale_hours, sale_kwh, sale_profit, floors = [], 0.0, 0.0, []
+        sale_hours, sale_kwh, sale_profit, floors, sale_pv_kwh = [], 0.0, 0.0, [], 0.0
 
-    cheapest_hours = prices_sorted_day[: max(hours_needed(charge_target), 1)]
+    # Issue #163: the PV only refills what fits above the final target (a
+    # full charge, a sale or the user's own target leave less room for it).
+    pv_refill = min(pv_refill, max(_FULL_CHARGE_TARGET - charge_target, 0.0))
+    hour_floors = day_floors(
+        day_hours,
+        evening_reserve,
+        pv_refill,
+        inputs.day_hourly_consumption,
+        inputs.pv_hourly_tomorrow,
+        inputs.battery_min_soc,
+    )
+    day_floor = min(hour_floors) if hour_floors else max(inputs.battery_min_soc, evening_reserve - pv_refill)
+
+    cheapest_hours =prices_sorted_day[: max(hours_needed(charge_target), 1)]
     most_expensive_hours = prices_sorted_evening[:_NUM_MOST_EXPENSIVE_HOURS]
 
     avg_cheapest_hours = round(_average([price for _hour, price in cheapest_hours]), 2)
@@ -1278,9 +1456,11 @@ def calculate_battery_charge_decision(
         "day_kwh": round(day_kwh, 2),
         "evening_reserve_soc": evening_reserve if day_hours else None,
         "day_floor_soc": day_floor if day_hours else None,
+        "day_floors": hour_floors if day_hours else [],
         "sale_hours": sale_hours,
         "sale_floors": floors,
         "sale_kwh": round(sale_kwh, 2),
+        "sale_pv_kwh": round(sale_pv_kwh, 2),
         "sale_profit": round(sale_profit, 2),
     }
     for hour in range(24):
@@ -1832,6 +2012,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 "sale_hours": [],
                 "sale_floors": [],
                 "sale_kwh": 0.0,
+                "sale_pv_kwh": 0.0,
                 "sale_profit": 0.0,
                 "manual_target": target,
                 "manual_night": night,

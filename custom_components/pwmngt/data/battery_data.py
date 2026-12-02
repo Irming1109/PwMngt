@@ -425,6 +425,9 @@ class BatteryInputs:
     # it is "yes_today". None = not known now.
     day_plan_hours: list[int] | None = None
     day_plan_reserve: float | None = None
+    # Issue #163: the floor of each of those hours (hour -> %), where it is
+    # above day_plan_reserve -- empty = day_plan_reserve in all of them.
+    day_plan_floors: dict[int, float] | None = None
     # Issue #61: False when the plan above was worked out from today
     # (fallback_day_plan()), which never replaces one from the night charge.
     day_plan_from_charge: bool = True
@@ -498,6 +501,7 @@ class BatteryLedger:
     day_plan_date: str | None = None
     day_plan_hours: list[int] = field(default_factory=list)
     day_plan_reserve: float | None = None
+    day_plan_floors: dict[int, float] = field(default_factory=dict)
     day_plan_from_charge: bool = False
     # Issue #67: the level the day plan lets the battery down to in this
     # hour, held exactly on a Kostal (kostal_lock()) -- the step of 10
@@ -559,6 +563,7 @@ class BatteryLedger:
             "day_plan_date": self.day_plan_date,
             "day_plan_hours": list(self.day_plan_hours),
             "day_plan_reserve": self.day_plan_reserve,
+            "day_plan_floors": {str(h): v for h, v in self.day_plan_floors.items()},
             "day_plan_from_charge": self.day_plan_from_charge,
             "sale_date": self.sale_date,
             "sale_hours": list(self.sale_hours),
@@ -601,6 +606,7 @@ class BatteryLedger:
             day_plan_date=restored.get("day_plan_date"),
             day_plan_hours=[int(h) for h in restored.get("day_plan_hours") or []],
             day_plan_reserve=restored.get("day_plan_reserve"),
+            day_plan_floors=_hour_floats(restored.get("day_plan_floors")),
             day_plan_from_charge=bool(restored.get("day_plan_from_charge")),
             sale_date=restored.get("sale_date"),
             sale_hours=[int(h) for h in restored.get("sale_hours") or []],
@@ -797,17 +803,21 @@ def _target_floor(
     return today, max(kept, new_floor)
 
 
-def charge_day_plan(attributes: dict[str, Any]) -> tuple[list[int], float] | None:
-    """Issue #59: (day hours, floor) of the night charge's day plan, from
-    Battery charge status's attributes -- for the day the status is for
-    (BatteryInputs.day_plan_hours/day_plan_reserve). None = no plan."""
+def charge_day_plan(
+    attributes: dict[str, Any],
+) -> tuple[list[int], float, dict[int, float]] | None:
+    """Issue #59: (day hours, floor, issue #163: the hours with a higher
+    floor) of the night charge's day plan, from Battery charge status's
+    attributes -- for the day the status is for
+    (BatteryInputs.day_plan_hours/day_plan_reserve/day_plan_floors).
+    None = no plan."""
     hours = attributes.get("day_hours")
     if hours == []:
         # Issue #96: the night charge decided "no daytime hours" -- that is
         # a plan too, and it wins over the one worked out from today (Rene
         # 2026-11-17: charged to 38 % for the evening, then a fallback plan
         # "8-9 down to 43 %").
-        return [], float(attributes.get("charge_target") or 0.0)
+        return [], float(attributes.get("charge_target") or 0.0), {}
     # Issue #70: the floor less the PV refill; a plan from before it has
     # only the evening reserve.
     reserve = attributes.get("day_floor_soc")
@@ -815,10 +825,30 @@ def charge_day_plan(attributes: dict[str, Any]) -> tuple[list[int], float] | Non
         reserve = attributes.get("evening_reserve_soc")
     if isinstance(hours, list) and reserve is not None:
         try:
-            return [int(hour) for hour in hours], float(reserve)
+            plan_hours = [int(hour) for hour in hours]
+            floors = attributes.get("day_floors")
+            higher: dict[int, float] = {}
+            if isinstance(floors, list) and len(floors) == len(plan_hours):
+                higher = {
+                    hour: float(floor)
+                    for hour, floor in zip(plan_hours, floors)
+                    if float(floor) > float(reserve)
+                }
+            return plan_hours, float(reserve), higher
         except (TypeError, ValueError):
             pass
     return None
+
+
+def _hour_floats(value: Any) -> dict[int, float]:
+    """Issue #163: {hour: %} from a stored {"hour": %} -- empty when
+    missing or broken (a ledger from before #163)."""
+    if not isinstance(value, dict):
+        return {}
+    try:
+        return {int(hour): float(pct) for hour, pct in value.items()}
+    except (TypeError, ValueError):
+        return {}
 
 
 def fallback_day_plan(
@@ -1513,9 +1543,11 @@ def calculate_battery_data(
     day_plan_date = previous.day_plan_date
     day_plan_hours = list(previous.day_plan_hours)
     day_plan_reserve = previous.day_plan_reserve
+    day_plan_floors = dict(previous.day_plan_floors)
     day_plan_from_charge = previous.day_plan_from_charge
     if day_plan_date != today:
         day_plan_date, day_plan_hours, day_plan_reserve, day_plan_from_charge = None, [], None, False
+        day_plan_floors = {}
     # Issue #61: a plan worked out from today never replaces the night
     # charge's own.
     if (
@@ -1529,6 +1561,7 @@ def calculate_battery_data(
             float(inputs.day_plan_reserve),
             inputs.day_plan_from_charge,
         )
+        day_plan_floors = dict(inputs.day_plan_floors or {})
     # True when the day plan or a sale lets the battery below the SoC on
     # purpose -- it ends the charge lock below (issue #67).
     released = False
@@ -1540,7 +1573,9 @@ def calculate_battery_data(
         and not charging
         and not charging_blocked
     ):
-        min_soc = max(empty_soc, min(day_plan_reserve, soc))
+        # Issue #163: the hour's own floor -- higher once the PV has
+        # nothing more to refill before the evening.
+        min_soc = max(empty_soc, min(day_plan_floors.get(hour, day_plan_reserve), soc))
         rule = MinSocRule(RULE_DAY_PLAN)
         target_floor_date, target_floor = None, None
         released = True
@@ -1707,6 +1742,7 @@ def calculate_battery_data(
         day_plan_date=day_plan_date,
         day_plan_hours=day_plan_hours,
         day_plan_reserve=day_plan_reserve,
+        day_plan_floors=day_plan_floors,
         day_plan_from_charge=day_plan_from_charge,
         sale_date=sale_date,
         sale_hours=sale_hours,
@@ -2170,6 +2206,8 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             # ("today").
             "day_plan_hours": list(ledger.day_plan_hours),
             "day_plan_reserve": ledger.day_plan_reserve,
+            # Issue #163: the hours with a higher floor (hour -> %).
+            "day_plan_floors": {str(h): v for h, v in ledger.day_plan_floors.items()},
             "day_plan_source": (
                 None
                 if ledger.day_plan_date is None
@@ -2375,8 +2413,13 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
         if state is not None and state.state == _CHARGE_STATUS_YES_TODAY:
             plan = charge_day_plan(state.attributes)
             if plan is not None:
-                hours, reserve = plan
-                return {"day_plan_hours": hours, "day_plan_reserve": reserve, "day_plan_from_charge": True}
+                hours, reserve, floors = plan
+                return {
+                    "day_plan_hours": hours,
+                    "day_plan_reserve": reserve,
+                    "day_plan_floors": floors,
+                    "day_plan_from_charge": True,
+                }
         return self._fallback_day_plan(soc)
 
     def _fallback_day_plan(self, soc: float | None) -> dict[str, Any]:
