@@ -1882,6 +1882,19 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
                 self.hass, watched, self._handle_state_changed
             )
         )
+        # Issue #165: re-run when the night plan is made again -- the day
+        # plan, the sale and the battery plan card's min_soc_plan follow it
+        # at once instead of at the next 15-min run. Its attributes count:
+        # a new plan often keeps the state ("yes_tomorrow").
+        charge_status_entity_id = pv_properties.battery_charge_status_entity_id(
+            self.hass, self._entry
+        )
+        if charge_status_entity_id:
+            self.async_on_remove(
+                event.async_track_state_change_event(
+                    self.hass, [charge_status_entity_id], self._handle_charge_status_changed
+                )
+            )
         # Issue #33: re-run when a car starts or stops charging -- the
         # chargers' power changes all the time, so only the crossing counts.
         self.async_on_remove(
@@ -1962,6 +1975,16 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
     @callback
     def _handle_state_changed(self, state_event) -> None:
         if self._state_value_changed(state_event):
+            self._handle_trigger(None)
+
+    @callback
+    def _handle_charge_status_changed(self, state_event) -> None:
+        """Issue #165: the state or the plan in its attributes changed."""
+        old_state = state_event.data.get("old_state")
+        new_state = state_event.data.get("new_state")
+        if old_state is None or new_state is None:
+            return
+        if old_state.state != new_state.state or old_state.attributes != new_state.attributes:
             self._handle_trigger(None)
 
     @callback
