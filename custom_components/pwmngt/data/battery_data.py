@@ -141,8 +141,15 @@ Deliberate differences from Node-RED:
   hour's floor (never above the SoC, held exactly on a Kostal --
   kostal_lock()), and battery_command is set to discharge_now_100 while
   the SoC is above it -- back to "internal" when the floor or the end of
-  the hour is reached. Only a discharge_now_100 this module set is taken
-  back. Not while a car charges, a grid charge runs or the battery mode is
+  the hour is reached. Only a sale command this module set is taken
+  back. Issue #169 (Claus 2026-12-02): once the floor is reached (or the
+  SoC is under it) the rest of the sale hour, min_soc is the battery's
+  minimum SoC, so the battery covers the house in that dear hour instead
+  of the house buying from the grid -- what it takes is bought in a
+  cheaper hour later. And the sale slows to discharge_now_50 when the
+  floor is less than _SALE_SLOW_AHEAD_MINUTES away at the battery's power
+  now while the hour has at least _SALE_SLOW_MARGIN_MINUTES more left
+  (sale_command()), so it reaches the floor nearer the hour's end. Not while a car charges, a grid charge runs or the battery mode is
   manual. The inverter translators (Node-RED) carry it out. The night
   charge for a sale goes above battery_nightly_target (charge_target);
   that level is the target until the last sale hour (effective_target()).
@@ -329,6 +336,11 @@ _ACTIVE_CHARGE_COMMANDS = frozenset(
 _CHARGE_STATUS_YES_TODAY = "yes_today"
 # Issue #64: the command the battery sells with, and the one it goes back to.
 COMMAND_SELL = "discharge_now_100"
+# Issue #169: the slower sale near the floor (sale_command()).
+COMMAND_SELL_SLOW = "discharge_now_50"
+_SALE_COMMANDS = frozenset({COMMAND_SELL, COMMAND_SELL_SLOW})
+_SALE_SLOW_AHEAD_MINUTES = 10
+_SALE_SLOW_MARGIN_MINUTES = 10
 # How often the sale meter reads the export while the battery sells.
 _SALE_METER_INTERVAL = timedelta(seconds=30)
 _COMMAND_INTERNAL = "internal"
@@ -1151,6 +1163,36 @@ def min_soc_ceiling(ledger: "BatteryLedger", now: datetime) -> float:
     return float(_MIN_SOC_CEILING) if high is None else max(float(_MIN_SOC_CEILING), high)
 
 
+def sale_command(
+    current: str,
+    was_selling: bool,
+    soc: float | None,
+    floor: float | None,
+    minutes_left: float,
+    battery_size: float,
+    battery_factor: float,
+    battery_power_w: float | None,
+) -> str:
+    """Issue #169 (Claus 2026-12-02): the command the battery sells with --
+    discharge_now_50 only when the sale risks reaching the floor too early:
+    at the battery's power now the floor is less than
+    _SALE_SLOW_AHEAD_MINUTES away and would be reached at least
+    _SALE_SLOW_MARGIN_MINUTES before the hour ends. It stays at 50 for the
+    rest of that sale. Otherwise discharge_now_100."""
+    if was_selling and current == COMMAND_SELL_SLOW:
+        return COMMAND_SELL_SLOW
+    if soc is None or floor is None or battery_size <= 0 or not battery_power_w or battery_power_w <= 0:
+        return COMMAND_SELL
+    kwh_left = max(soc - floor, 0.0) / 100 * battery_size / battery_factor
+    minutes_to_floor = kwh_left / (battery_power_w / 1000) * 60
+    if (
+        minutes_to_floor <= _SALE_SLOW_AHEAD_MINUTES
+        and minutes_left >= minutes_to_floor + _SALE_SLOW_MARGIN_MINUTES
+    ):
+        return COMMAND_SELL_SLOW
+    return COMMAND_SELL
+
+
 def sale_export_w(grid_power: float | None, battery_power: float | None) -> float:
     """Issue #64: the battery's power going out to the grid (W) -- the
     export (grid_power negative), but never more than the battery delivers,
@@ -1641,13 +1683,15 @@ def calculate_battery_data(
     sale_kwh = dict(previous.sale_kwh) if previous.sale_date == today else {}
     if hour in sale_hours and not manual_charger_active and not charging:
         floor = max(empty_soc, sale_floors[sale_hours.index(hour)])
-        min_soc = max(empty_soc, min(floor, soc))
         rule = MinSocRule(RULE_SALE)
         target_floor_date, target_floor = None, None
         released = True
         selling = soc > floor and sale_done_hour != hour
         if previous.selling and not selling:
             sale_done_hour = hour
+        # Issue #169: once the floor is reached, the battery covers the
+        # house for the rest of this dear hour -- see module docstring.
+        min_soc = max(empty_soc, min(floor, soc)) if selling else empty_soc
         sale_lock = floor if selling else None
 
     # An active charge_now_* command counts as forced grid charging too,
@@ -2362,14 +2406,27 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
     def _apply_sale_command(
         self, command: str, was_selling: bool, selling: bool, soc: float, min_soc: float
     ) -> None:
-        """Issue #64: discharge_now_100 while the battery sells, "internal"
+        """Issue #64: discharge_now_100 while the battery sells (issue #169:
+        or discharge_now_50 near the floor, sale_command()), "internal"
         again once it stops -- or straight to the Growatt hold when it would
-        take over anyway (battery_hold.stop_command()). Only a
-        discharge_now_100 set here is taken back, and a grid charge or a
-        manual command is never overruled."""
-        if selling and command != COMMAND_SELL and command not in _ACTIVE_CHARGE_COMMANDS:
-            option = COMMAND_SELL
-        elif not selling and was_selling and command == COMMAND_SELL:
+        take over anyway (battery_hold.stop_command()). Only a sale command
+        set here is taken back, and a grid charge or a manual command is
+        never overruled."""
+        if selling and command not in _ACTIVE_CHARGE_COMMANDS:
+            now = dt_util.now()
+            option = sale_command(
+                command,
+                was_selling,
+                soc,
+                self._ledger.sale_lock,
+                60 - now.minute - now.second / 60,
+                self._read_float_pv(pv_properties.battery_size_entity_id, 0.0),
+                pv_properties.battery_factor(self.hass, self._entry),
+                self._read_power(ENTITY_KEY_BATTERY_POWER),
+            )
+            if option == command:
+                return
+        elif not selling and was_selling and command in _SALE_COMMANDS:
             # Imported here: battery_hold imports solar_data (see above).
             from .battery_hold import stop_command
 
