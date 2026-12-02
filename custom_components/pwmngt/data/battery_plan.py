@@ -44,6 +44,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
+from .battery_charge_decision import TONIGHT_START_HOUR
 from .battery_data import (
     BatteryInputs,
     BatteryLedger,
@@ -109,8 +110,12 @@ def day_charge_plans(
         if moved:
             today_plan.charge_hours = sorted(set(today_plan.charge_hours) | set(moved))
             if today_plan.charge_target is None:
-                pct = _float(attributes.get("today_charge_pct")) or 0.0
-                today_plan.charge_target = min(100.0, soc + pct)
+                # Issue #159: tonight's hours go to the night's target.
+                if target is not None and any(h >= TONIGHT_START_HOUR for h in moved):
+                    today_plan.charge_target = target
+                else:
+                    pct = _float(attributes.get("today_charge_pct")) or 0.0
+                    today_plan.charge_target = min(100.0, soc + pct)
     return today_plan, tomorrow_plan
 
 

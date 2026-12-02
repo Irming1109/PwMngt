@@ -446,6 +446,11 @@ _SALE_CHARGE_LOSS = 0.10
 # before _DAY_END_HOUR only when that hour is at least this much cheaper
 # (kr/kWh) -- the same minimum gain as battery_data's #71 plan.
 _MOVE_MIN_GAIN = 0.10
+# Issue #159: today's hours from this one on may take planned charge hours
+# too (and add charge hours for a sale) -- the evening reserve covers
+# 17-21 (#50), after that the battery is free. They charge towards the
+# night's charge_target, as the night does.
+TONIGHT_START_HOUR = 21
 
 # Triggers.
 _EVENING_WINDOW_START = (18, 0)
@@ -1133,8 +1138,14 @@ def calculate_battery_charge_decision(
         house_kwh.update(evening_hourly)
         base_hours = max(hours_needed(house_target), 0)
         # The extra charge hours after the house's own, cheapest first --
-        # each charges what hours_needed() counts on per hour.
-        extra = [price for _hour, price in prices_sorted_day[base_hours:]]
+        # each charges what hours_needed() counts on per hour. Issue #159:
+        # today's remaining hours count too -- move_to_today() below moves
+        # the planned hours to them when they are cheaper.
+        charge_pool = sorted(
+            [price for _hour, price in prices_sorted_day]
+            + list((inputs.prices_today_remaining or {}).values())
+        )
+        extra = charge_pool[base_hours:]
         kwh_per_charge_hour = battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / inputs.battery_factor
         room_kwh = max(ceiling - house_target, 0.0) / 100 * inputs.battery_size / inputs.battery_factor
         max_power_kw = (
@@ -1278,10 +1289,12 @@ def calculate_battery_charge_decision(
     attributes["today_charge_pct"] = None
     if status == "yes_tomorrow" and today_hours and inputs.battery_size > 0:
         # The SoC one planned hour charges -- hours_needed() backwards.
+        # Issue #159: tonight's hours charge towards charge_target instead.
+        day_moved = [hour for hour, _price in today_hours if hour < _DAY_END_HOUR]
         pct_per_hour = battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / inputs.battery_size * 100
         attributes["today_charge_pct"] = math.ceil(
-            min(len(today_hours) * pct_per_hour, max(charge_target - inputs.battery_min_soc, 0.0))
-        )
+            min(len(day_moved) * pct_per_hour, max(charge_target - inputs.battery_min_soc, 0.0))
+        ) if day_moved else None
         kept_set = {hour for hour, _price in kept_hours}
         attributes["today_charge_hours"] = sorted(hour for hour, _price in today_hours)
         attributes["today_charge_date"] = inputs.today
@@ -2197,10 +2210,11 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             return None
 
     def _read_prices_today_remaining(self) -> dict[int, float]:
-        """Issue #75: today's whole hours still ahead before 17:00 (hour ->
-        kr/kWh, rounded like tomorrow's) -- the configured price entity's
-        "prices", without PwMngt's surcharge: the same basis as
-        Strømligning's "tomorrow" prices."""
+        """Issue #75: today's whole hours still ahead before 17:00 -- issue
+        #159: and from TONIGHT_START_HOUR (hour -> kr/kWh, rounded like
+        tomorrow's) -- the configured price entity's "prices", without
+        PwMngt's surcharge: the same basis as Strømligning's "tomorrow"
+        prices."""
         now = dt_util.now()
         prices = hub_properties.electricity_prices_today(
             self.hass, self._entry, now.strftime("%Y-%m-%d"), surcharge=False
@@ -2208,7 +2222,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         return {
             hour: round(price, 2)
             for hour, price in prices.items()
-            if now.hour < hour < _DAY_END_HOUR
+            if hour > now.hour and (hour < _DAY_END_HOUR or hour >= TONIGHT_START_HOUR)
         }
 
     def _read_sale_prices_tomorrow(self) -> list[float] | None:

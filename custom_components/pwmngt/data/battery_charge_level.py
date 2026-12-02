@@ -223,6 +223,7 @@ from .battery_charge_decision import (
     HOUR_MARK_CHARGED,
     HOUR_MARK_EXTENDED,
     HOUR_MARK_SKIPPED,
+    TONIGHT_START_HOUR,
     signal_battery_charge_target_reached,
     signal_charge_hour_marked,
     signal_charge_watchdog,
@@ -1513,10 +1514,24 @@ class PwMngtBatteryChargeLevelController:
     def _today_charge_target(self) -> float | None:
         """Issue #75: the SoC today's charge goes to -- the SoC when its
         first hour started plus today_charge_pct, at most 95 %. The start
-        is remembered for the day (a restart takes the SoC then)."""
+        is remembered for the day (a restart takes the SoC then). Issue
+        #159: tonight's hours (from TONIGHT_START_HOUR) are the start of
+        the night's charge and go to its charge_target."""
         entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
         soc = self._read_soc()
+        if dt_util.now().hour >= TONIGHT_START_HOUR:
+            try:
+                target = float(state.attributes.get("charge_target")) if state is not None else None
+            except (TypeError, ValueError):
+                target = None
+            today = dt_util.now().strftime("%Y-%m-%d")
+            if target is not None and soc is not None and (
+                self._today_charge_start is None or self._today_charge_start[0] != today
+            ):
+                # So _stop_today_charge() stops it after the last hour.
+                self._today_charge_start = (today, soc)
+            return target
         try:
             pct = float(state.attributes.get("today_charge_pct")) if state is not None else None
         except (TypeError, ValueError):
