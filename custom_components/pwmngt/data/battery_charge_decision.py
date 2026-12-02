@@ -502,6 +502,10 @@ _MOVE_MIN_GAIN = 0.10
 # 17-21 (#50), after that the battery is free. They charge towards the
 # night's charge_target, as the night does.
 TONIGHT_START_HOUR = 21
+# Issue #170: a re-plan this early in an hour still counts the hour as one
+# of today's -- the fixed 23:00 re-plan ("Kl 23") dropped the 23 o'clock
+# charge hour the moment it began.
+_CURRENT_HOUR_GRACE_MINUTES = 10
 
 # Triggers.
 _EVENING_WINDOW_START = (18, 0)
@@ -2549,15 +2553,17 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         #159: and from TONIGHT_START_HOUR (hour -> kr/kWh, rounded like
         tomorrow's) -- the configured price entity's "prices", without
         PwMngt's surcharge: the same basis as Strømligning's "tomorrow"
-        prices."""
+        prices. Issue #170: the current hour too, in its first
+        _CURRENT_HOUR_GRACE_MINUTES."""
         now = dt_util.now()
         prices = hub_properties.electricity_prices_today(
             self.hass, self._entry, now.strftime("%Y-%m-%d"), surcharge=False
         )
+        first = now.hour if now.minute < _CURRENT_HOUR_GRACE_MINUTES else now.hour + 1
         return {
             hour: round(price, 2)
             for hour, price in prices.items()
-            if hour > now.hour and (hour < _DAY_END_HOUR or hour >= TONIGHT_START_HOUR)
+            if hour >= first and (hour < _DAY_END_HOUR or hour >= TONIGHT_START_HOUR)
         }
 
     def _read_sale_prices_tomorrow(self) -> list[float] | None:
