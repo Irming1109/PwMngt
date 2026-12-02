@@ -1050,6 +1050,11 @@ const PWM_BATTERY_TEXTS = {
     // Issue #160: a manual target is planned without the automation's sale.
     editorNoSale: (kwh, hours, profit) =>
       `The automation's plan sells ${kwh} at ${hours} (approx. ${profit} kr) - with your own charge level nothing is sold`,
+    noSaleTitle: "The sale is dropped",
+    noSaleText: (kwh, hours, profit, chosen) =>
+      `The automation's plan sells ${kwh} at ${hours} for approx. ${profit} kr. With your own charge level (${chosen}) nothing is sold. Use it anyway?`,
+    noSaleConfirm: (chosen) => `Yes, use ${chosen}`,
+    noSaleBack: "Back",
     quickNone: "No charge",
     quickAuto: (label) => `Automatic (${label})`,
     quickFull: (pct) => `Full (${pct}%)`,
@@ -1167,6 +1172,11 @@ const PWM_BATTERY_TEXTS = {
     // Issue #160: en egen ladeprocent planlægges uden automatikkens salg.
     editorNoSale: (kwh, hours, profit) =>
       `Automatikkens plan sælger ${kwh} kl. ${hours} (ca. ${profit} kr) - med din egen ladeprocent sælges der ikke`,
+    noSaleTitle: "Salget forsvinder",
+    noSaleText: (kwh, hours, profit, chosen) =>
+      `Automatikkens plan sælger ${kwh} kl. ${hours} for ca. ${profit} kr. Med din egen ladeprocent (${chosen}) sælges der ikke. Vil du bruge den alligevel?`,
+    noSaleConfirm: (chosen) => `Ja, brug ${chosen}`,
+    noSaleBack: "Tilbage",
     quickNone: "Ingen ladning",
     quickAuto: (label) => `Automatik (${label})`,
     quickFull: (pct) => `Fuld (${pct} %)`,
@@ -1276,6 +1286,11 @@ const PWM_BATTERY_CARD_STYLE = `
     color: var(--secondary-text-color);
     margin: -2px 0 8px;
     text-align: center;
+  }
+  /* Issue #160: what a manual target gives up must be seen. */
+  .pwm-note.pwm-note-warn {
+    color: var(--warning-color, #ffa600);
+    font-weight: 600;
   }
   .pwm-hours {
     display: grid;
@@ -2096,9 +2111,11 @@ class PwMBatteryCard extends HTMLElement {
 
     const actions = document.createElement("div");
     actions.className = "pwm-buttons pwm-editor-actions";
-    const use = this._button(t.useTonight, () =>
-      this._callNightService("set_night_charge_target", { target: value <= minSoc ? 0 : value })
-    );
+    const sale = this._autoSale(status);
+    const save = () => this._callNightService("set_night_charge_target", { target: value <= minSoc ? 0 : value });
+    // Issue #160: the note alone was overlooked -- a manual target that
+    // gives up the automation's sale must be confirmed.
+    const use = this._button(t.useTonight, () => (sale ? this._confirmNoSale(t, sale, label(value), save) : save()));
     use.className = "primary";
     actions.appendChild(use);
     if (manual) {
@@ -2107,10 +2124,9 @@ class PwMBatteryCard extends HTMLElement {
     actions.appendChild(this._button(t.close, () => this._closeEditor()));
 
     panel.append(row, autoNote);
-    const sale = this._autoSale(status);
     if (sale) {
       const saleNote = document.createElement("div");
-      saleNote.className = "pwm-note";
+      saleNote.className = "pwm-note pwm-note-warn";
       saleNote.textContent = t.editorNoSale(t.kwh(sale.kwh), pwmHourRanges(sale.hours), Math.round(sale.profit));
       panel.appendChild(saleNote);
     }
@@ -2202,6 +2218,53 @@ class PwMBatteryCard extends HTMLElement {
 
     panel.append(power, soc, actions);
     return panel;
+  }
+
+  /**
+   * Issue #160: a modal dialog (on document.body, so a re-render of the
+   * card can't remove it) -- "save" runs only on the confirming button.
+   */
+  _confirmNoSale(t, sale, chosen, save) {
+    const dialog = document.createElement("dialog");
+    dialog.style.cssText =
+      "max-width:min(420px,90vw);padding:20px;border:none;border-radius:12px;" +
+      "background:var(--card-background-color,#fff);color:var(--primary-text-color,#000);" +
+      "font-family:var(--paper-font-body1_-_font-family,inherit);box-shadow:0 8px 32px rgba(0,0,0,.4)";
+    const title = document.createElement("div");
+    title.style.cssText = "font-size:18px;font-weight:600;margin-bottom:10px;color:var(--warning-color,#ffa600)";
+    title.textContent = t.noSaleTitle;
+    const text = document.createElement("div");
+    text.style.cssText = "font-size:15px;line-height:1.4;margin-bottom:18px";
+    text.textContent = t.noSaleText(t.kwh(sale.kwh), pwmHourRanges(sale.hours), Math.round(sale.profit), chosen);
+    const buttons = document.createElement("div");
+    buttons.style.cssText = "display:grid;grid-template-columns:1fr 1fr;gap:8px";
+    const button = (labelText, primary, onClick) => {
+      const b = document.createElement("button");
+      b.textContent = labelText;
+      b.style.cssText =
+        "font:inherit;font-size:14px;padding:12px 8px;border-radius:8px;cursor:pointer;" +
+        (primary
+          ? "border:none;background:var(--warning-color,#ffa600);color:var(--text-primary-color,#fff)"
+          : "border:1px solid var(--divider-color,#ccc);background:var(--secondary-background-color,#eee);" +
+            "color:var(--primary-text-color,#000)");
+      b.addEventListener("click", onClick);
+      return b;
+    };
+    const close = () => {
+      dialog.close();
+      dialog.remove();
+    };
+    buttons.append(
+      button(t.noSaleBack, false, close),
+      button(t.noSaleConfirm(chosen), true, () => {
+        close();
+        save();
+      })
+    );
+    dialog.addEventListener("cancel", () => dialog.remove());
+    dialog.append(title, text, buttons);
+    document.body.appendChild(dialog);
+    dialog.showModal();
   }
 
   _callNightService(service, data) {
