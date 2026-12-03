@@ -13,11 +13,20 @@ the earlier "Lad nu - Growatt" and "Oversætter til Growatt":
   "Battery hold power" (data/battery_hold.py); afterwards each change of
   that power is only a number.set_value on the remote power number (no
   EEPROM write). Switching between the two only changes the power.
+- charge_now_X -> charge_now_Y and discharge_now_X -> discharge_now_Y
+  (issue #173, new in PwMngt -- Node-RED sends set_battery_mode again):
+  only the power changes, on the same remote power number (positive =
+  charge, negative = discharge -- set_battery_mode writes the same
+  register: charge 73 % shows +73, discharge 28 % shows -28 on Claus's
+  Growatt). The fuse check steps between levels when the house load
+  changes, and each step cost an EEPROM write (3.12.2026: 75 -> 50 -> 75
+  within 10 minutes while the battery didn't even charge).
 - Leaving any of these for anything else: "release" -- at once.
 - Anything else (internal, ...) after nothing of the above: nothing.
 
 Every mode change (set_battery_mode) is written to EEPROM and logged in the
-logbook; power changes aren't logged, as in Node-RED.
+logbook; power changes aren't logged, as in Node-RED -- except a change of
+charge/discharge level, which comes from a new battery_command.
 
 growatt_modbus rejects a write to register 30407 (remote power enable) or
 30409 (power) within 30 s of the last one ("Failed to enable remote power
@@ -38,8 +47,8 @@ that long after the last mode write) -> the command is sent again, at
 most MAX_RESENDS times per command since each costs an EEPROM write
 (counted per command, also when the inverter follows in between); then a
 warning and a Repair, cleared when the state is right again.
-Under hold, the remote power number itself is also compared with the
-power PwMngt wrote, and put right when it differs (no EEPROM write; at
+Under every remote command (issue #173: also charge/discharge), the remote
+power number itself is also compared with the power PwMngt wrote, and put right when it differs (no EEPROM write; at
 most MAX_POWER_CORRECTIONS in a row, so a number that rounds or clamps
 the value isn't written every 31 s) -- and not until 31 s after the
 number's own last change, since a write by hand starts the lockout too.
@@ -147,6 +156,14 @@ def vpp_mismatch(remote_expected: bool, vpp_state: str | None) -> bool:
     return vpp_state in VPP_REMOTE_STATES
 
 
+def same_level_kind(command: str | None, previous: str | None) -> bool:
+    """Issue #173: both charge_now_X or both discharge_now_X -- a change
+    between them is only a new power."""
+    if charge_percent(command) is not None and charge_percent(previous) is not None:
+        return True
+    return discharge_percent(command) is not None and discharge_percent(previous) is not None
+
+
 def hold_percent(hold_power_w: float, step_w: float) -> int:
     """The remote power number's value for "Battery hold power" (Node-RED
     holdPct(): negative = the inverter delivers)."""
@@ -171,8 +188,9 @@ class GrowattWriter(InverterWriter):
         self._device_id = self._inverter_device_id()
         # register -> time.monotonic() of its last write.
         self._written: dict[int, float] = {}
-        # The power last written under hold/block (None: not under hold).
-        self._last_hold_percent: int | None = None
+        # The remote power number's value last written under a remote
+        # command (positive = charge; None: released).
+        self._last_power_percent: int | None = None
         # A start (charge/discharge/hold) waiting for the lockout: (command,
         # previous).
         self._pending: tuple[str, str | None] | None = None
@@ -264,19 +282,31 @@ class GrowattWriter(InverterWriter):
         self._mismatch_since = None
         self._power_corrections = 0
 
+        if startup and is_remote(previous) and self._last_power_percent is None:
+            # After a restart the inverter still runs the previous command:
+            # take the power it has, so a new power is compared with it.
+            self._remote_expected = True
+            self._last_power_percent = self._running_power_percent()
+
         if startup and command == previous:
             # The inverter already runs it (Node-RED's state survived a
-            # restart the same way) -- only the hold power may need writing.
+            # restart the same way) -- only the power may need writing.
             self._remote_expected = True if is_remote(command) else None
-            await self._async_follow_hold_power(command)
+            await self._async_follow_power(command)
             return None
 
-        if is_held(command) and is_held(previous):
-            # Hold <-> block charging: the same remote control, only the
-            # power changes -- no new mode, no EEPROM write.
-            self._pending = None
-            await self._async_follow_hold_power(command)
-            return f"{previous} -> {command}: power only"
+        # Only when the previous command really runs: a start still waiting
+        # for the lockout must be sent as a start.
+        if self._pending is None and self._last_power_percent is not None and (
+            (is_held(command) and is_held(previous)) or same_level_kind(command, previous)
+        ):
+            # Hold <-> block charging, or another charge/discharge level
+            # (issue #173): the same remote control, only the power changes
+            # -- no new mode, no EEPROM write.
+            await self._async_follow_power(command)
+            target = self._target_power_percent(command)
+            power = f" {target} %" if target is not None and not is_held(command) else ""
+            return f"{previous} -> {command}: power{power} only"
 
         if is_remote(command):
             self._pending = (command, previous)
@@ -286,7 +316,7 @@ class GrowattWriter(InverterWriter):
             # Release is exempt from the lockout -- sent at once, and it
             # cancels a start still waiting.
             self._pending = None
-            self._last_hold_percent = None
+            self._last_power_percent = None
             self.cancel_scheduled_sync()
             await self._async_release()
             return f"{previous or '-'} -> {command}: release [EEPROM]"
@@ -297,7 +327,7 @@ class GrowattWriter(InverterWriter):
             if self._pending[0] == command:
                 return await self._async_start_if_allowed()
             self._pending = None
-        await self._async_follow_hold_power(command)
+        await self._async_follow_power(command)
         return await self._async_check_vpp(command)
 
     @callback
@@ -309,6 +339,7 @@ class GrowattWriter(InverterWriter):
         await self._async_set_mode("release")
         self._stamp(REGISTER_ENABLE)
         self._remote_expected = False
+        self._last_power_percent = None
 
     # -- Issue #135: checking VPP Control State ------------------------------
 
@@ -412,36 +443,63 @@ class GrowattWriter(InverterWriter):
         discharge = discharge_percent(command)
         if charge is not None or discharge is not None:
             percent = charge if charge is not None else discharge
-            watts = self._max_charge_w() * percent / 100
+            watts = self._level_watts(percent)
             power_percent = growatt_percent(watts, step_w)
             mode = "charge" if charge is not None else "discharge"
-            self._last_hold_percent = None
             await self._async_set_mode(mode, power_percent)
             self._stamp(REGISTER_ENABLE, REGISTER_POWER)
+            self._last_power_percent = power_percent if charge is not None else -power_percent
             self._remote_expected = True
             return f"{source}: {mode} {round(watts)} W (Growatt {power_percent} %) [EEPROM]"
 
         # hold_min_soc / block_charging: start with PwMngt's current power.
         start_percent = hold_start_percent(self._hold_power_w(), step_w)
-        self._last_hold_percent = -start_percent
+        self._last_power_percent = -start_percent
         await self._async_set_mode("discharge", start_percent)
         self._stamp(REGISTER_ENABLE, REGISTER_POWER)
         self._remote_expected = True
         return f"{source}: discharge {start_percent} % (hold) [EEPROM]"
 
-    async def _async_follow_hold_power(self, command: str) -> None:
-        """Under hold/block charging: write a changed "Battery hold power" to
-        the remote power number (no EEPROM write, not logged) -- and, issue
-        #135, put the number right when it no longer shows what was
-        written."""
-        if not is_held(command):
+    def _running_power_percent(self) -> int:
+        """The remote power number's value now -- 0 when it can't be read,
+        so the power is written at the next follow-up."""
+        actual = self._read(self._power_entity_id)
+        return js_round(actual) if actual is not None else 0
+
+    def _level_watts(self, percent: int) -> float:
+        """charge_now_X / discharge_now_X: X % of the battery's max charge
+        power (W)."""
+        return self._max_charge_w() * percent / 100
+
+    def _target_power_percent(self, command: str) -> int | None:
+        """The remote power number's value for `command` (positive =
+        charge), None when there is none or it can't be told yet."""
+        if is_held(command):
+            hold_power_w = self._hold_power_w()
+            if hold_power_w is None:
+                return None  # "unknown" right after a start
+            return hold_percent(hold_power_w, self._step_w())
+        charge = charge_percent(command)
+        if charge is not None:
+            return growatt_percent(self._level_watts(charge), self._step_w())
+        discharge = discharge_percent(command)
+        if discharge is not None:
+            return -growatt_percent(self._level_watts(discharge), self._step_w())
+        return None
+
+    async def _async_follow_power(self, command: str) -> None:
+        """Under a remote command: write a changed power to the remote power
+        number (no EEPROM write, not logged) -- "Battery hold power" under
+        hold/block charging, the level under charge/discharge (issue #173)
+        -- and, issue #135, put the number right when it no longer shows
+        what was written."""
+        if self._last_power_percent is None:
+            return  # Not running a remote command (released, or not started).
+        percent = self._target_power_percent(command)
+        if percent is None:
             return
-        hold_power_w = self._hold_power_w()
-        if hold_power_w is None:
-            return  # "unknown" right after a start
-        percent = hold_percent(hold_power_w, self._step_w())
         correcting = False
-        if percent == self._last_hold_percent:
+        if percent == self._last_power_percent:
             actual = self._read(self._power_entity_id)
             if actual is None or js_round(actual) == percent:
                 self._power_corrections = 0
@@ -467,7 +525,7 @@ class GrowattWriter(InverterWriter):
             blocking=True,
         )
         self._stamp(REGISTER_POWER)
-        self._last_hold_percent = percent
+        self._last_power_percent = percent
         if correcting:
             self._power_corrections += 1
             LOGGER.info(
@@ -478,4 +536,4 @@ class GrowattWriter(InverterWriter):
             )
         else:
             self._power_corrections = 0
-            LOGGER.debug("Growatt: hold power %.0f W -> %s %%", hold_power_w, percent)
+            LOGGER.debug("Growatt: %s -> remote power %s %%", command, percent)
