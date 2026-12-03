@@ -195,6 +195,12 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   evening: it becomes ordinary grid cells in data/battery_data.py (used
   17-21, price-protected 21-06), and what is left counts in the night's
   SoC, so the night charges less up to the target.
+  Issue #166 (Claus 2026-12-03): while it charges, the grid covers the
+  house too -- moving the hour moves the house's consumption in it to
+  today's price, and the battery covers the planned hour's house instead
+  (move_gain()). An hour only moves when the whole of it gains at least
+  _MOVE_MIN_GAIN per kWh charged; 23:00 at 3.31 kr bought ~5 kWh for the
+  house that the battery would have covered at ~2.94 kr.
 - DIFF (issue #105, Claus 2026-11-20 -- no Node-RED counterpart): the
   user can pick the night's charge target on the battery card (actions
   pwmngt.set_night_charge_target / reset_night_charge_target). It holds
@@ -242,6 +248,15 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   which decides every hour from the SoC then (#22/#157/#166). Claus
   2026-12-02: 10 hours planned from empty, SoC 59 % at 16:42 needed about
   5. "no_charge_needed" stays Node-RED's (a target of 0).
+  Claus 2026-12-03: a plan at 23:00 counted from 26 % (SoC 33 % minus the
+  hour 23-24) put that very hour in as an 8th charge hour, though the
+  battery doesn't cover the house while it charges -- and the plan at
+  13:16 counted on 57 % at midnight, not on today's own sale 16-19, which
+  left 33 %. So today's planned sale takes the SoC down to each sale
+  hour's floor, and today's own charge hours are left out of the
+  consumption: plan_with_today_charge() plans again with the charge hours
+  the plan chose, until the hours it counted on are the ones it charges
+  in (else the first plan, which counted on none).
 - NEW (issue #174, Claus 2026-12-03 -- no Node-RED counterpart): the PV
   that fills the battery is worth at least its sale price in the hour it
   comes in, not nothing. Tomorrow's cautious PV surplus is shared out over
@@ -269,6 +284,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any
@@ -538,6 +554,9 @@ _MOVE_MIN_GAIN = 0.10
 # 17-21 (#50), after that the battery is free. They charge towards the
 # night's charge_target, as the night does.
 TONIGHT_START_HOUR = 21
+# Issue #166: how many times plan_with_today_charge() plans before it
+# settles for the first plan.
+_TODAY_CHARGE_PASSES = 3
 # Issue #170: a re-plan this early in an hour still counts the hour as one
 # of today's -- the fixed 23:00 re-plan ("Kl 23") dropped the 23 o'clock
 # charge hour the moment it began.
@@ -1148,21 +1167,97 @@ def sale_floors(
     return floors
 
 
+@dataclass(frozen=True)
+class ChargeHourCost:
+    """Issue #166: what moving a planned charge hour to today costs besides
+    the charge -- the grid kWh one charge hour buys for the battery, the
+    house's kWh in each planned hour (tomorrow) and in each of today's
+    hours, all bought from the grid while it charges, and the price
+    (kr/kWh) of the battery's energy the house uses instead."""
+
+    charge_kwh: float
+    house_planned: dict[int, float]
+    house_today: dict[int, float]
+    battery_price: float
+
+
+def move_gain(
+    planned: tuple[int, float], today: tuple[int, float], cost: ChargeHourCost | None
+) -> float:
+    """Issue #75/#166: kr saved per kWh charged by charging in today's hour
+    instead of the planned one -- the price difference, plus the house's
+    consumption in each hour: bought from the grid in the hour that
+    charges, covered by the battery in the one that doesn't."""
+    (planned_hour, planned_price), (today_hour, today_price) = planned, today
+    if cost is None or cost.charge_kwh <= 0:
+        return planned_price - today_price
+    house_planned = cost.house_planned.get(planned_hour, 0.0)
+    house_today = cost.house_today.get(today_hour, 0.0)
+    gain = (
+        cost.charge_kwh * (planned_price - today_price)
+        + house_planned * (planned_price - cost.battery_price)
+        - house_today * (today_price - cost.battery_price)
+    )
+    return gain / cost.charge_kwh
+
+
+def charge_hour_cost(
+    inputs: BatteryChargeInputs, battery_max_charge: float, charge_price: float
+) -> ChargeHourCost:
+    """Issue #166: ChargeHourCost from the averages -- tomorrow 00-06 an
+    even share of the night beyond 17-24, 06-17 day_hour_needs() (PV
+    taken off); today the day hours' average, and 21-24 an even share of
+    the late evening. The battery's energy costs the charge price plus the
+    charge loss."""
+    house_planned: dict[int, float] = {}
+    evening = (
+        inputs.evening_consumption_adjusted
+        if inputs.evening_consumption_adjusted is not None
+        else inputs.evening_consumption
+    )
+    if inputs.night_consumption is not None and evening is not None and inputs.late_evening_consumption is not None:
+        rest = max(inputs.night_consumption - evening - inputs.late_evening_consumption, 0.0)
+        house_planned.update({hour: rest / _NIGHT_END_HOUR for hour in range(_NIGHT_END_HOUR)})
+    house_planned.update(day_hour_needs(inputs.day_hourly_consumption, inputs.pv_hourly_tomorrow))
+    house_today: dict[int, float] = day_hour_needs(inputs.day_hourly_consumption, None)
+    if inputs.late_evening_consumption is not None:
+        house_today.update(
+            {hour: inputs.late_evening_consumption / len(_LATE_EVENING_HOURS) for hour in _LATE_EVENING_HOURS}
+        )
+    return ChargeHourCost(
+        charge_kwh=battery_max_charge / 1000,
+        house_planned=house_planned,
+        house_today=house_today,
+        battery_price=charge_price * inputs.battery_factor,
+    )
+
+
 def move_to_today(
-    charge_hours: list[tuple[int, float]], prices_today: dict[int, float]
+    charge_hours: list[tuple[int, float]],
+    prices_today: dict[int, float],
+    cost: ChargeHourCost | None = None,
 ) -> tuple[list[tuple[int, float]], list[tuple[int, float]], list[int]]:
     """Issue #75: (the planned hours kept, today's hours they moved to,
     the planned hours replaced). The dearest planned hour first goes to the
-    cheapest of today's remaining hours, while that one is at least
-    _MOVE_MIN_GAIN cheaper; one planned hour per today hour."""
-    kept = sorted(charge_hours, key=lambda item: item[1], reverse=True)
-    today = sorted(prices_today.items(), key=lambda item: item[1])
+    one of today's remaining hours it gains most by (move_gain()), when
+    that is at least _MOVE_MIN_GAIN; one planned hour per today hour."""
+    kept: list[tuple[int, float]] = []
+    today = dict(prices_today)
     moved_to: list[tuple[int, float]] = []
     moved_from: list[int] = []
-    while kept and today and today[0][1] <= kept[0][1] - _MOVE_MIN_GAIN:
-        moved_from.append(kept.pop(0)[0])
-        moved_to.append(today.pop(0))
-    return kept, moved_to, moved_from
+    for planned in sorted(charge_hours, key=lambda item: item[1], reverse=True):
+        best = max(
+            today.items(),
+            key=lambda item: (move_gain(planned, item, cost), -item[1]),
+            default=None,
+        )
+        if best is not None and move_gain(planned, best, cost) >= _MOVE_MIN_GAIN - 1e-9:
+            moved_from.append(planned[0])
+            moved_to.append(best)
+            del today[best[0]]
+        else:
+            kept.append(planned)
+    return kept, sorted(moved_to, key=lambda item: item[1]), moved_from
 
 
 def night_charge_ceiling(pv_forecast_8_16: float | None, day_consumption: float | None) -> int:
@@ -1214,12 +1309,17 @@ def expected_start_soc(
     battery_size: float,
     battery_factor: float,
     battery_min_soc: float,
+    charge_hours: Collection[int] = (),
+    sale_floors: dict[int, float] | None = None,
 ) -> float | None:
     """Issue #166: the SoC (%) expected at midnight -- the SoC now minus
-    the house's average consumption for the rest of today (no PV counted,
-    so a charge starting earlier, tonight from 21, has at least this much),
+    the house's average consumption for the rest of today (no PV counted),
     at least battery_min_soc. None when something is unknown, so the hours
-    are counted from empty."""
+    are counted from empty. Today's own charge_hours use nothing from the
+    battery -- the grid covers the house while it charges, and the charge
+    itself is counted by the hours planned -- and in each of today's sale
+    hours (hour -> the floor the sale stops at) the battery goes down to
+    the floor (Claus 2026-12-03)."""
     if soc is None or battery_size <= 0 or evening_consumption is None or late_evening_consumption is None:
         return None
     per_hour: dict[int, float] = {hour: evening_consumption / len(_EVENING_HOURS) for hour in _EVENING_HOURS}
@@ -1233,8 +1333,16 @@ def expected_start_soc(
             {hour: float(day_hourly_consumption[index]) for index, hour in enumerate(_DAY_HOURS)}  # type: ignore[arg-type]
         )
     left = 1 - now_minute / 60
-    used = sum(kwh * (left if hour == now_hour else 1) for hour, kwh in per_hour.items() if hour >= now_hour)
-    return max(battery_min_soc, soc - used * battery_factor / battery_size * 100)
+    floors = sale_floors or {}
+    expected = soc
+    for hour in sorted(set(per_hour) | set(floors)):
+        if hour < now_hour or hour in charge_hours:
+            continue
+        kwh = per_hour.get(hour, 0.0) * (left if hour == now_hour else 1)
+        expected -= kwh * battery_factor / battery_size * 100
+        if hour in floors:
+            expected = min(expected, floors[hour])
+    return max(battery_min_soc, expected)
 
 
 def charge_hours_needed(target_pct: float, battery_size: float, battery_max_charge: float) -> int:
@@ -1664,7 +1772,9 @@ def calculate_battery_charge_decision(
     # Issue #75: only a plan that will charge moves hours -- the status is
     # decided below, so this is applied once it is known.
     kept_hours, today_hours, moved_from = move_to_today(
-        cheapest_hours, inputs.prices_today_remaining or {}
+        cheapest_hours,
+        inputs.prices_today_remaining or {},
+        charge_hour_cost(inputs, battery_max_charge, avg_cheapest_hours),
     )
 
     cheapest_hour_set = {hour for hour, _price in cheapest_hours}
@@ -1757,6 +1867,32 @@ def calculate_battery_charge_decision(
         )
 
     return status, attributes
+
+
+def plan_with_today_charge(
+    inputs: BatteryChargeInputs,
+    start_soc_for: Callable[[frozenset[int]], float | None],
+) -> tuple[str, dict[str, Any]]:
+    """Issue #166 (Claus 2026-12-03): calculate_battery_charge_decision()
+    with start_soc counted without today's own charge hours -- which only
+    the plan itself chooses. Planned again with the hours the last plan
+    chose (start_soc_for(hours) -> the SoC expected at midnight) until it
+    charges in exactly the hours it counted on; a plan that leaves one of
+    them out counted on a charge that won't come, so the first plan --
+    which counted on none -- is used then."""
+    counted: frozenset[int] = frozenset()
+    first: tuple[str, dict[str, Any]] | None = None
+    for _attempt in range(_TODAY_CHARGE_PASSES):
+        result = calculate_battery_charge_decision(replace(inputs, start_soc=start_soc_for(counted)))
+        if first is None:
+            first = result
+        chosen = frozenset(result[1].get("today_charge_hours") or [])
+        if chosen == counted:
+            return result
+        if not counted <= chosen:
+            break
+        counted = chosen
+    return first  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -2617,10 +2753,12 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         )
         now = dt_util.now()
         soc_entity_id = pv_properties.battery_soc_entity_id(self.hass, self._entry)
-        inputs = replace(
-            inputs,
-            start_soc=expected_start_soc(
-                read_float_state(self.hass.states.get(soc_entity_id)) if soc_entity_id else None,
+        soc = read_float_state(self.hass.states.get(soc_entity_id)) if soc_entity_id else None
+        sale_floors = self._read_today_sale_floors()
+
+        def start_soc_for(charge_hours: frozenset[int]) -> float | None:
+            return expected_start_soc(
+                soc,
                 now.hour,
                 now.minute,
                 inputs.day_hourly_consumption,
@@ -2631,17 +2769,18 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 inputs.battery_size,
                 inputs.battery_factor,
                 inputs.battery_min_soc,
-            ),
-        )
+                charge_hours,
+                sale_floors,
+            )
 
-        status, attributes = calculate_battery_charge_decision(inputs)
+        status, attributes = plan_with_today_charge(inputs, start_soc_for)
         if manual is not None:
             # Issue #105: the automation's own plan stays as the snapshot
             # "reset" goes back to, and as what the card says it would do.
             self._auto_plan = {"night": night, "status": status, "attributes": attributes}
             auto_status, auto_attributes = status, attributes
-            status, attributes = calculate_battery_charge_decision(
-                replace(inputs, manual_target=float(manual["target"]))
+            status, attributes = plan_with_today_charge(
+                replace(inputs, manual_target=float(manual["target"])), start_soc_for
             )
             attributes.update(
                 {
@@ -2723,6 +2862,23 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             for hour, price in prices.items()
             if hour >= first and (hour < _DAY_END_HOUR or hour >= TONIGHT_START_HOUR)
         }
+
+    def _read_today_sale_floors(self) -> dict[int, float]:
+        """Issue #166: today's sale hours -> the SoC each stops at, from
+        Battery data (data/battery_data.py remembers them for the day and
+        empties them at midnight). Empty when unknown."""
+        entity_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if state is None:
+            return {}
+        hours = state.attributes.get("sale_hours")
+        floors = state.attributes.get("sale_floors")
+        if not isinstance(hours, list) or not isinstance(floors, list) or len(hours) != len(floors):
+            return {}
+        try:
+            return {int(hour): float(floor) for hour, floor in zip(hours, floors)}
+        except (TypeError, ValueError):
+            return {}
 
     def _read_sale_prices_tomorrow(self) -> list[float] | None:
         """Issue #64/#72: tomorrow's sale prices (kr/kWh, hour 0-23) from
