@@ -20,6 +20,10 @@ adjust_savings:
             - own_production_export_today
             - own_production_export_month
             - own_production_export_year
+            - battery_charging_export
+            - battery_charging_export_today
+            - battery_charging_export_month
+            - battery_charging_export_year
     amount:
       required: true
       selector:

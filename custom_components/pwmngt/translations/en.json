@@ -506,6 +506,30 @@
           }
         }
       },
+      "battery_charging_export_today": {
+        "name": "Battery charging export today",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
+      },
+      "battery_charging_export_month": {
+        "name": "Battery charging export this month",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
+      },
+      "battery_charging_export_year": {
+        "name": "Battery charging export this year",
+        "state_attributes": {
+          "last_period": {
+            "name": "Last period"
+          }
+        }
+      },
       "battery_charge_status": {
         "state": {
           "not_calculated": "Not calculated",
@@ -671,7 +695,11 @@
         "own_production_export": "Own production export (sum)",
         "own_production_export_today": "Own production export today",
         "own_production_export_month": "Own production export this month",
-        "own_production_export_year": "Own production export this year"
+        "own_production_export_year": "Own production export this year",
+        "battery_charging_export": "Battery charging export (sum)",
+        "battery_charging_export_today": "Battery charging export today",
+        "battery_charging_export_month": "Battery charging export this month",
+        "battery_charging_export_year": "Battery charging export this year"
       }
     }
   },

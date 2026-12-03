@@ -262,8 +262,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         LOGGER.info("Added savings-data sensor with entity_id '%s'", entity.entity_id)
         sensors.append(entity)
 
-    for value_index, description in enumerate(PwM_SAVINGS_HEADLINE_SENSORS):
-        entity = PwMngtSavingsHeadlineSensor(description, entry, value_index)
+    for description in PwM_SAVINGS_HEADLINE_SENSORS:
+        entity = PwMngtSavingsHeadlineSensor(description, entry)
         LOGGER.info("Added savings headline sensor with entity_id '%s'", entity.entity_id)
         sensors.append(entity)
 

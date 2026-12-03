@@ -483,6 +483,27 @@
           }
         }
       },
+      "battery_charging_export_today": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "battery_charging_export_month": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
+      "battery_charging_export_year": {
+        "state_attributes": {
+          "last_period": {
+            "name": "Sidste periode"
+          }
+        }
+      },
       "inverter_own_consumption_today": {
         "state_attributes": {
           "last_period": {
@@ -644,7 +665,11 @@
         "own_production_export": "Egenproduktion solgt (sum)",
         "own_production_export_today": "Egenproduktion solgt i dag",
         "own_production_export_month": "Egenproduktion solgt denne måned",
-        "own_production_export_year": "Egenproduktion solgt i år"
+        "own_production_export_year": "Egenproduktion solgt i år",
+        "battery_charging_export": "Batteriladning solgt (sum)",
+        "battery_charging_export_today": "Batteriladning solgt i dag",
+        "battery_charging_export_month": "Batteriladning solgt denne måned",
+        "battery_charging_export_year": "Batteriladning solgt i år"
       }
     }
   },
