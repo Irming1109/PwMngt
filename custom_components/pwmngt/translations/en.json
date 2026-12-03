@@ -324,7 +324,7 @@
     },
     "charge_not_responding": {
       "title": "The battery doesn't respond to the charge command",
-      "description": "PwMngt asked the battery to charge, but it showed no charge power -- also after the command was sent again 3 times (2 minutes on \"internal\" in between).\n\nCheck the inverter (its own event log and battery status) and whatever passes the battery command on to it (relays, Node-RED). This warning clears itself the next time a charge works."
+      "description": "PwMngt asked the battery to charge, but it showed no charge power -- also after the command was sent again 3 times (2 minutes on \"internal\" in between).\n\nCheck the inverter (its own event log and battery status) and whatever passes the battery command on to it (relays, Node-RED). If it stopped at {soc} %, the inverter's own charge limit may be set there (Growatt: \"AC charge stop SoC\"). This warning clears itself the next time a charge works."
     },
     "field_missing": {
       "title": "PwMngt: the sensor for \"{field}\" is missing",

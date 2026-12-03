@@ -187,6 +187,12 @@ itself. On Torsten's Kostal the battery tapered to ~970 W at 99 %, the
 watchdog paused at 05:15, the target was reached at 05:17 while the
 command was "internal" (nothing to stop), and the resend then left
 "charge_now_75" standing all day.
+Issue #172 (Claus 2026-12-03): once the watchdog has resent, only a charge
+that brings SoC past the SoC where it stalled counts as working again.
+With Growatt's own "AC charge stop SoC" at 90 %, the pause let the battery
+cover the house down to 89 %, the resend charged it back to 90 % in a
+minute, and that short charge reset the attempts -- release and charge
+(two EEPROM writes) every 11-20 minutes all night.
 
 New in PwMngt (issue #146): a safety net. An automatic charge_now_*
 command (no manual charge) with no plan behind it -- battery_charge_status
@@ -909,6 +915,9 @@ class PwMngtBatteryChargeLevelController:
         self._watch_resend: str | None = None
         self._watch_manual = False
         self._watch_failed = False
+        # Issue #172: SoC when the watchdog first resent (None: no resend
+        # in this charge yet).
+        self._watch_stall_soc: float | None = None
         # Issue #146: since when a charge command has had no plan behind it.
         self._unplanned_since = None
         # Issue #75: (date, SoC) when today's first charge hour started.
@@ -1450,8 +1459,7 @@ class PwMngtBatteryChargeLevelController:
                 # Issue #146: the charge ended during the pause -- it stays
                 # at "internal", and the next charge starts the count over.
                 LOGGER.info("PwMngt: charge watchdog -- not sending %s again: %s", option, reason)
-                self._watch_since = None
-                self._watch_retries = 0
+                self._reset_watchdog()
                 self._publish_watchdog()
                 return
             LOGGER.info("PwMngt: charge watchdog -- sending %s again", option)
@@ -1465,8 +1473,7 @@ class PwMngtBatteryChargeLevelController:
             # Not charging on purpose (fuse pause, target reached, internal):
             # the next charge starts the count over.
             if self._watch_since is not None or self._watch_retries:
-                self._watch_since = None
-                self._watch_retries = 0
+                self._reset_watchdog()
                 self._publish_watchdog()
             return
         if self._watch_since is None:
@@ -1480,8 +1487,13 @@ class PwMngtBatteryChargeLevelController:
         commanded = self._commanded_charge_power(command.state)
         if -power >= max(_WATCHDOG_MIN_W, commanded * _WATCHDOG_MIN_SHARE):
             self._watch_since = now
+            if not self._charged_past_stall():
+                # Issue #172: only winning back what the pause lost -- the
+                # inverter stops at its own limit, the attempts stand.
+                return
             if self._watch_failed or self._watch_retries:
                 self._watch_retries = 0
+                self._watch_stall_soc = None
                 self._watch_failed = False
                 ir.async_delete_issue(self.hass, DOMAIN, _WATCHDOG_ISSUE_ID)
                 self._publish_watchdog()
@@ -1490,6 +1502,8 @@ class PwMngtBatteryChargeLevelController:
             return
 
         if self._watch_retries < _WATCHDOG_MAX_RETRIES:
+            if self._watch_stall_soc is None:
+                self._watch_stall_soc = self._read_soc()
             self._watch_retries += 1
             self._watch_resend = command.state
             self._watch_manual = self._read_manual_charge() is not None
@@ -1518,8 +1532,25 @@ class PwMngtBatteryChargeLevelController:
                 is_fixable=False,
                 severity=ir.IssueSeverity.WARNING,
                 translation_key=_WATCHDOG_ISSUE_ID,
+                translation_placeholders={
+                    "soc": f"{self._watch_stall_soc:g}" if self._watch_stall_soc is not None else "?"
+                },
             )
             self._publish_watchdog()
+
+    def _reset_watchdog(self) -> None:
+        """The next charge starts the count over."""
+        self._watch_since = None
+        self._watch_retries = 0
+        self._watch_stall_soc = None
+
+    def _charged_past_stall(self) -> bool:
+        """Issue #172: True when no resend has happened yet, or SoC has
+        risen past the SoC where the charge stalled (unreadable: False)."""
+        if self._watch_stall_soc is None:
+            return True
+        soc = self._read_soc()
+        return soc is not None and soc > self._watch_stall_soc
 
     def _charge_target_reached(self, margin: float = 0.0) -> bool:
         """The battery stops charging by itself here -- not a fault.
