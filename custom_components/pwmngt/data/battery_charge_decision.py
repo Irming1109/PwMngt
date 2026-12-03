@@ -103,7 +103,7 @@ Issue #163 (Claus 2026-12-02): that floor is per hour (day_floors) -- the
 part of the PV refill still to come after the hour, so the hours after the
 sun keep the whole evening reserve -- and the PV only refills what fits
 above the final target. A sale never charges the room tomorrow's PV
-surplus fills from the grid.
+surplus fills from the grid (issue #174: the PV the battery keeps).
 Issue #104 (Claus 2026-11-19): the battery only holds _DAY_CHARGE_CEILING
 less the evening reserve for the daytime hours. When they need more, only
 the dearest of them that fit are planned (whole hours first; the room left
@@ -239,6 +239,23 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   which decides every hour from the SoC then (#22/#157/#166). Claus
   2026-12-02: 10 hours planned from empty, SoC 59 % at 16:42 needed about
   5. "no_charge_needed" stays Node-RED's (a target of 0).
+- NEW (issue #174, Claus 2026-12-03 -- no Node-RED counterpart): the PV
+  that fills the battery is worth at least its sale price in the hour it
+  comes in, not nothing. Tomorrow's cautious PV surplus is shared out over
+  the hours by the normal hourly forecast (direct_sale_pv()); the part in
+  hours whose sale price is at least the charge price (the cheapest hours
+  a charge to _SALE_CHARGE_CEILING needs) plus the sale threshold is sold
+  straight to the grid -- only while selling is on (threshold above 0):
+  with it off, the user wants no grid energy bought to sell, so the plan
+  is as before #174. The battery keeps room only for the rest -- in #43's charge
+  target, #141's full charge, #163's sale room and PV for sale and the
+  daytime floors -- and the room the direct PV would have filled is
+  charged from the grid up to _SALE_CHARGE_CEILING (pv_direct_fill), so the
+  battery is full when that PV comes. On an ordinary day with cheap midday
+  prices nothing changes. Rene 2026-12-03: charged to 52 % at 2.45 kr, the
+  PV went into the battery instead of selling at 4.6-6.7 kr -- about 25 kr
+  lost. The order of the hours is not counted on: dear PV before the cheap
+  hours still goes into a battery with room.
 Node-RED inputs not carried over because PwMngt doesn't have an
 abstracted equivalent yet, or because they're honestly unused:
 (none -- every input this function's result actually depends on now has
@@ -327,6 +344,15 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     # "yes_today" at midnight.
     "charge_target",
     "expected_pv_surplus",
+    # Issue #174: tomorrow's cautious PV surplus sold straight to the grid
+    # instead of filling the battery (kWh), the hours it comes in, the sale
+    # price an hour must reach for it (kr/kWh), and the points (%) the
+    # charge target was raised by to fill its room from the grid.
+    # expected_pv_surplus is then only the part the battery keeps room for.
+    "pv_direct_kwh",
+    "pv_direct_hours",
+    "pv_direct_price",
+    "pv_direct_fill",
     # DIFF (Claus 2026-11-20): the highest SoC (%) the automation plans
     # tonight's charge to -- 100 before a dark day, else 95.
     "charge_ceiling",
@@ -537,6 +563,10 @@ _CARRIED_TO_TODAY = frozenset(
     {
         "charge_target",
         "expected_pv_surplus",
+        "pv_direct_kwh",
+        "pv_direct_hours",
+        "pv_direct_price",
+        "pv_direct_fill",
         "charge_ceiling",
         "full_charge",
         "full_charge_soc",
@@ -963,6 +993,68 @@ def pv_for_sale(
     return PvForSale(kwh=extra, cost=cost, ready=ready)
 
 
+@dataclass
+class DirectPv:
+    """Issue #174: tomorrow's cautious PV surplus split by what it is worth
+    -- kWh the battery keeps room for (reserved), kWh sold straight to the
+    grid instead (direct, in direct_hours), the sale price an hour's PV
+    must reach to be sold directly (price), and the normal hourly forecast
+    with the direct hours' surplus taken out (pv_kept), for the functions
+    that share the kept surplus out over the hours."""
+
+    reserved: float | None
+    direct: float
+    direct_hours: list[int]
+    price: float | None
+    pv_kept: list[float | None] | None
+
+
+def direct_sale_pv(
+    expected_surplus: float | None,
+    consumption: list[float | None] | None,
+    pv: list[float | None] | None,
+    sale_prices: list[float] | None,
+    price: float | None,
+) -> DirectPv:
+    """Issue #174 (Claus 2026-12-03): the PV that fills the battery is worth
+    at least what it sells for in the hour it comes in. In an hour whose
+    sale price is at least price (the night's charge price plus a margin),
+    it pays to charge that room from the grid tonight and sell the PV
+    instead (Rene 2026-12-03: charged at 2.45 kr, PV sold at 4.6-6.7 kr,
+    about 25 kr lost charging only to 52 %). The cautious surplus is shared
+    out over the hours by the normal hourly forecast's surplus, as
+    pv_for_sale() does. Everything is kept (as before #174) while
+    something is unknown -- the order of the hours is not counted on."""
+    kept_all = DirectPv(expected_surplus, 0.0, [], price, pv)
+    if (
+        expected_surplus is None
+        or expected_surplus <= 0
+        or price is None
+        or not sale_prices
+        or len(sale_prices) != 24
+        or not consumption
+        or not pv
+        or len(consumption) != len(_DAY_HOURS)
+        or len(pv) != len(_DAY_HOURS)
+    ):
+        return kept_all
+    surplus: dict[int, float] = {}
+    for index, hour in enumerate(_DAY_HOURS):
+        used, sun = consumption[index], pv[index]
+        if used is not None and sun is not None and sun > used:
+            surplus[hour] = sun - used
+    total = sum(surplus.values())
+    direct_hours = sorted(hour for hour in surplus if sale_prices[hour] >= price)
+    if total <= 0 or not direct_hours:
+        return kept_all
+    direct = expected_surplus * sum(surplus[hour] for hour in direct_hours) / total
+    pv_kept: list[float | None] = [
+        min(sun, used) if hour in direct_hours and sun is not None and used is not None else sun
+        for hour, used, sun in zip(_DAY_HOURS, consumption, pv)
+    ]
+    return DirectPv(expected_surplus - direct, direct, direct_hours, price, pv_kept)
+
+
 def plan_sale(
     sale_prices: list[float],
     charge_price: float,
@@ -1273,9 +1365,31 @@ def calculate_battery_charge_decision(
     prices_sorted_day = sorted(price_tomorrow_day, key=lambda item: item[1])
     prices_sorted_evening = sorted(price_tomorrow_evening, key=lambda item: item[1], reverse=True)
 
+    # Issue #174: the PV surplus in hours that sell dearer than tonight's
+    # charge (the hours a charge to _SALE_CHARGE_CEILING takes) plus the
+    # sale threshold is sold straight to the grid -- the battery keeps room
+    # only for the rest (kept_surplus), and the room the direct PV would have
+    # filled is charged from the grid below. Only while selling is on
+    # (Claus 2026-12-03): with it off, no grid energy is bought to sell PV.
+    direct_price = None
+    if inputs.billing_method != _BILLING_METHOD_FIXED_PRICE and inputs.sale_price_difference > 0:
+        direct_margin = inputs.sale_price_difference
+        direct_charge_hours = max(hours_needed(_SALE_CHARGE_CEILING), 1)
+        direct_price = round(
+            _average([price for _hour, price in prices_sorted_day[:direct_charge_hours]]) + direct_margin, 2
+        )
+    direct_pv = direct_sale_pv(
+        expected_surplus,
+        inputs.day_hourly_consumption,
+        inputs.pv_hourly_tomorrow,
+        inputs.sale_prices_tomorrow,
+        direct_price,
+    )
+    kept_surplus = direct_pv.reserved
+
     # Issue #141: charge full -- with room for tomorrow's PV surplus -- when
     # it is cheap enough; applied below when it is above the plan's target.
-    full_soc = full_charge_soc(expected_surplus, inputs.battery_size, inputs.battery_min_soc)
+    full_soc = full_charge_soc(kept_surplus, inputs.battery_size, inputs.battery_min_soc)
     full_price = (
         full_charge_price(
             inputs.always_charge_price,
@@ -1290,7 +1404,7 @@ def calculate_battery_charge_decision(
     # the charge price issue #50's break-even is based on (see module
     # docstring).
     full_charge_target = partial_charge_target(
-        inputs.battery_target, inputs.battery_size, expected_surplus, inputs.battery_min_soc
+        inputs.battery_target, inputs.battery_size, kept_surplus, inputs.battery_min_soc
     )
     full_hours = hours_needed(full_charge_target)
 
@@ -1349,17 +1463,19 @@ def calculate_battery_charge_decision(
     day_pct = math.ceil(day_kwh * inputs.battery_factor / inputs.battery_size * 100) if day_kwh > 0 else 0
     worth_target = min(max(ceiling, evening_reserve), evening_reserve + day_pct)
     charge_target = partial_charge_target(
-        worth_target, inputs.battery_size, expected_surplus, inputs.battery_min_soc
+        worth_target, inputs.battery_size, kept_surplus, inputs.battery_min_soc
     )
     # Issue #70: the PV surplus refills what #43 took off the charge before
     # the evening -- so the daytime hours may use it (day_floors() below).
     pv_refill = worth_target - charge_target
     # Issue #163: the room tomorrow's PV surplus fills is not charged from
-    # the grid for a sale -- that pushed the free PV out to the grid at the
+    # the grid for a sale -- that pushed the PV out to the grid at a cheap
     # midday price (Rene 2026-12-02: 100 % for a sale with 9.8 kWh surplus).
+    # Issue #174: only the room the kept PV fills -- the direct PV sells for
+    # more than the charge costs.
     pv_room = (
-        max(expected_surplus, 0.0) / inputs.battery_size * 100
-        if expected_surplus is not None and inputs.battery_size > 0
+        max(kept_surplus, 0.0) / inputs.battery_size * 100
+        if kept_surplus is not None and inputs.battery_size > 0
         else 0.0
     )
 
@@ -1409,10 +1525,10 @@ def calculate_battery_charge_decision(
             sum(evening_hourly[hour] for hour in uncovered) * inputs.battery_factor / inputs.battery_size * 100
         )
         pv_sale = pv_for_sale(
-            expected_surplus,
+            kept_surplus,
             pv_refill + uncovered_pct,
             inputs.day_hourly_consumption,
-            inputs.pv_hourly_tomorrow,
+            direct_pv.pv_kept,
             inputs.sale_prices_tomorrow,
             inputs.battery_size,
             inputs.battery_factor,
@@ -1470,6 +1586,23 @@ def calculate_battery_charge_decision(
             inputs.battery_factor,
         )
 
+    # Issue #174: the room the direct PV would otherwise fill -- above the
+    # plan and the room the kept PV fills -- is charged from the grid, so the
+    # battery is full when the dear hours' PV comes and it goes to the grid.
+    # Not for the user's own target (#105), which is applied below.
+    direct_fill = 0.0
+    if direct_pv.direct > 0.05 and inputs.battery_size > 0 and not manual:
+        kept_pct = max(kept_surplus or 0.0, 0.0) / inputs.battery_size * 100
+        direct_fill = float(
+            math.ceil(
+                min(
+                    direct_pv.direct / inputs.battery_size * 100,
+                    max(_SALE_CHARGE_CEILING - charge_target - kept_pct, 0.0),
+                )
+            )
+        )
+        charge_target = min(float(_SALE_CHARGE_CEILING), charge_target + direct_fill)
+
     # Rounded up after the sale floors are set, so the extra
     # 1-2 % is only kept in the battery, never planned to be used.
     if ceiling - _ROUND_UP_TO_CEILING_POINTS <= charge_target < ceiling:
@@ -1496,7 +1629,7 @@ def calculate_battery_charge_decision(
         evening_reserve,
         pv_refill,
         inputs.day_hourly_consumption,
-        inputs.pv_hourly_tomorrow,
+        direct_pv.pv_kept,
         inputs.battery_min_soc,
     )
     day_floor = min(hour_floors) if hour_floors else max(inputs.battery_min_soc, evening_reserve - pv_refill)
@@ -1526,7 +1659,11 @@ def calculate_battery_charge_decision(
         "full_charge": full_charge,
         "full_charge_soc": full_soc if full_charge else None,
         "full_charge_price": full_price if full_charge else None,
-        "expected_pv_surplus": None if expected_surplus is None else round(expected_surplus, 2),
+        "expected_pv_surplus": None if kept_surplus is None else round(kept_surplus, 2),
+        "pv_direct_kwh": round(direct_pv.direct, 2),
+        "pv_direct_hours": direct_pv.direct_hours,
+        "pv_direct_price": direct_pv.price,
+        "pv_direct_fill": direct_fill,
         "break_even_price": break_even,
         "worth_hours": worth_hours,
         "covered_hours": covered_hours,
@@ -1560,11 +1697,14 @@ def calculate_battery_charge_decision(
     elif full_charge:
         # Issue #141: the user's price wins over "not worth it".
         status = "yes_tomorrow"
-    elif not worth_hours and not day_hours and not sale_hours:
+    elif not worth_hours and not day_hours and not sale_hours and direct_fill <= 0:
         # Issue #50: no evening hour pays for the charge -- issue #59: and
         # no daytime hour either -- issue #64: and no sale.
         status = "no_price"
-    elif not sale_hours and expected_surplus is not None and expected_surplus >= min(
+    elif direct_fill > 0:
+        # Issue #174: the room the direct PV would have filled is charged.
+        status = "yes_tomorrow"
+    elif not sale_hours and kept_surplus is not None and kept_surplus >= min(
         battery_kwh, (covered_kwh + day_kwh) * inputs.battery_factor
     ):
         # Issue #43: the cautious surplus (Node-RED: the normal forecast)

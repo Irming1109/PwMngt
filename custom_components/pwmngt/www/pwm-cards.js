@@ -998,6 +998,8 @@ const PWM_BATTERY_TEXTS = {
       (pvKwh ? ` (${pvKwh} of it tomorrow's PV)` : "") +
       ` - expected profit about ${profit} kr`,
     saleToday: (hours) => `Today the battery sells at ${hours}`,
+    pvDirect: (kwh, hours, price) =>
+      `Tomorrow's PV at ${hours} (about ${kwh}) is sold straight to the grid - it sells for at least ${price} kr, more than the night charge costs`,
     pvRelease: (hours, floor) => `Today the battery uses solar power at ${hours} - down to ${floor}%`,
     pvReleaseNote: (kwh, instead) => `About ${kwh} that would otherwise be used at ${instead}`,
     pvKept: (kwh) =>
@@ -1121,6 +1123,8 @@ const PWM_BATTERY_TEXTS = {
       (pvKwh ? ` (heraf ${pvKwh} fra solen i morgen)` : "") +
       ` - forventet gevinst ca. ${profit} kr`,
     saleToday: (hours) => `I dag sælger batteriet kl. ${hours}`,
+    pvDirect: (kwh, hours, price) =>
+      `Solen i morgen kl. ${hours} (ca. ${kwh}) sælges direkte til nettet - den sælges for mindst ${price} kr, mere end nattens ladning koster`,
     pvRelease: (hours, floor) => `I dag bruger batteriet solstrøm kl. ${hours} - ned til ${floor} %`,
     pvReleaseNote: (kwh, instead) => `Ca. ${kwh}, der ellers skulle bruges kl. ${instead}`,
     pvKept: (kwh) =>
@@ -2411,6 +2415,7 @@ class PwMBatteryCard extends HTMLElement {
           }
         }
         this._pushSaleLine(t, status, lines);
+        this._pushPvDirectLine(t, status, lines);
         return lines;
       }
       if (target !== null && chargeTarget < target && kwh !== null) {
@@ -2418,10 +2423,12 @@ class PwMBatteryCard extends HTMLElement {
       } else {
         // Below 0.05 kWh the surplus reads "0.0 kWh" -- say "none" instead.
         if (kwh === null) lines.push(t.chargeTo(pct));
-        else if (surplus < 0.05) lines.push(t.fullChargeNoSurplus(pct));
+        else if (surplus < 0.05 && this._pvDirectKwh(status) === null) lines.push(t.fullChargeNoSurplus(pct));
+        else if (surplus < 0.05) lines.push(t.chargeTo(pct));
         else lines.push(t.fullCharge(pct, kwh));
       }
       this._pushSaleLine(t, status, lines);
+      this._pushPvDirectLine(t, status, lines);
       return lines;
     }
     if (status.state === "no_surplus" && kwh !== null) {
@@ -2482,6 +2489,24 @@ class PwMBatteryCard extends HTMLElement {
         Number.isFinite(pvKwh) && pvKwh >= 0.05 ? t.kwh(pvKwh) : null
       )
     );
+  }
+
+  /** Issue #174: tomorrow's PV sold straight to the grid (kWh), or null. */
+  _pvDirectKwh(status) {
+    const kwh = Number(status.attributes.pv_direct_kwh);
+    return Number.isFinite(kwh) && kwh >= 0.05 ? kwh : null;
+  }
+
+  /**
+   * Issue #174: tomorrow's PV in hours that sell dearer than the night
+   * charge is sold straight to the grid -- the charge fills its room.
+   */
+  _pushPvDirectLine(t, status, lines) {
+    const kwh = this._pvDirectKwh(status);
+    const hours = Array.isArray(status.attributes.pv_direct_hours) ? status.attributes.pv_direct_hours : [];
+    const price = Number(status.attributes.pv_direct_price);
+    if (kwh === null || !hours.length || !Number.isFinite(price)) return;
+    lines.push(t.pvDirect(t.kwh(kwh), pwmHourRanges(hours), price.toFixed(2).replace(".", t.decimal)));
   }
 
   /**
