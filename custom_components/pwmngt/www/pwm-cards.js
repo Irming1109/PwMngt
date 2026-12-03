@@ -3736,6 +3736,9 @@ const PWM_FLOW_TEXTS = {
     directionArrow: "Arrow (← 17 W)",
     directionCard: "As the card",
     secondaryValue: "Like the power value",
+    houseNone: "Not included",
+    houseAdd: "Add to the house's value",
+    houseSubtract: "Subtract from the house's value",
     labels: {
       title: "Title",
       background: "Background (#000, theme, transparent)",
@@ -3750,7 +3753,8 @@ const PWM_FLOW_TEXTS = {
       invert: "Invert sign",
       hide_name: "Hide name",
       secondary: "Extra lines (entities)",
-      subtract: "Subtract from the house's value",
+      house_value: "The house's value",
+      hide: "Only in the house's value (no circle)",
       placement: "Placement",
       hide_below: "Hide below (W)",
       role: "Role in the left column",
@@ -3797,6 +3801,9 @@ const PWM_FLOW_TEXTS = {
     directionArrow: "Pil (← 17 W)",
     directionCard: "Som kortet",
     secondaryValue: "Som watt-tallet",
+    houseNone: "Ikke med",
+    houseAdd: "Læg til husets visning",
+    houseSubtract: "Træk fra husets visning",
     labels: {
       title: "Titel",
       background: "Baggrund (#000, theme, transparent)",
@@ -3811,7 +3818,8 @@ const PWM_FLOW_TEXTS = {
       invert: "Vend fortegn",
       hide_name: "Skjul navn",
       secondary: "Ekstra linjer (entiteter)",
-      subtract: "Træk fra husets visning",
+      house_value: "Husets visning",
+      hide: "Kun i husets tal (ingen cirkel)",
       placement: "Placering",
       hide_below: "Skjul under (W)",
       role: "Rolle i venstre kolonne",
@@ -4021,9 +4029,13 @@ class PwMPowerFlowCard extends HTMLElement {
       .map((charger) => find(charger, "power"))
       .filter(Boolean)
       .map((entity) => ({ entity, icon: "mdi:ev-station", subtract: true }));
+    // Issue #176: House power leaves out the inverter's own use, so it is
+    // added to the middle without a circle of its own.
+    const ownUse = find("pv", "inverter_own_consumption");
+    const extra = ownUse ? [{ entity: ownUse, icon: "mdi:solar-power", add: true, hide: true }] : [];
     const house = find("pv", "house_power");
     if (house || side.length) {
-      return { show_date: true, center: { entity: house || "" }, devices: [...side, ...chargers] };
+      return { show_date: true, center: { entity: house || "" }, devices: [...side, ...chargers, ...extra] };
     }
     // PwMngt's PV device is not set up: suggest any power sensors instead.
     const power = Object.keys(hass.states).filter(
@@ -4491,8 +4503,10 @@ class PwMPowerFlowCard extends HTMLElement {
     const min = Number(c.min_power) || 0;
 
     // Hide devices below their hide_below limit -- rebuild when that changes.
+    // Issue #176: a device with "hide" only counts in the house's value.
     const powers = c.devices.map((d) => this._devicePower(d));
     const visible = c.devices.map((d, i) => {
+      if (d.hide) return false;
       const limit = Number(d.hide_below);
       if (!(limit > 0)) return true;
       return powers[i] !== null && Math.abs(powers[i]) >= limit;
@@ -4546,11 +4560,17 @@ class PwMPowerFlowCard extends HTMLElement {
     title.style.display = c.title ? "" : "none";
     this.shadowRoot.querySelector(".header").style.display = c.title || dateText ? "" : "none";
 
-    // The middle shows the house's power minus the devices marked "subtract" (display only).
+    // The middle shows the house's power minus the devices marked "subtract"
+    // and plus those marked "add" (#176, e.g. the inverter's own use, which
+    // House power leaves out) -- display only.
     let centerWatts = pwmFlowToWatt(h.states[c.center.entity]);
     if (centerWatts !== null) {
-      const subtracted = c.devices.reduce((sum, d, i) => sum + (d.subtract && powers[i] !== null ? powers[i] : 0), 0);
-      if (subtracted) centerWatts = Math.max(0, centerWatts - subtracted);
+      const adjustment = c.devices.reduce((sum, d, i) => {
+        if (powers[i] === null) return sum;
+        if (d.add) return sum + powers[i];
+        return d.subtract ? sum - powers[i] : sum;
+      }, 0);
+      if (adjustment) centerWatts = Math.max(0, centerWatts + adjustment);
     }
     this._fill(this._center, { ...c.center, hide_name: c.center.hide_name ?? !c.center.name }, centerWatts, language, "mdi:home");
 
@@ -4729,7 +4749,13 @@ function pwmFlowDeviceSchema(t) {
       ] } } },
       { name: "invert", selector: { boolean: {} } },
       { name: "hide_name", selector: { boolean: {} } },
-      { name: "subtract", selector: { boolean: {} } },
+      // Issue #176: one choice, saved as `add: true` or `subtract: true`, so both can't be on.
+      { name: "house_value", selector: { select: { mode: "dropdown", options: [
+        { value: "none", label: t.houseNone },
+        { value: "add", label: t.houseAdd },
+        { value: "subtract", label: t.houseSubtract },
+      ] } } },
+      { name: "hide", selector: { boolean: {} } },
       { name: "grid_counted", selector: { boolean: {} } },
       { name: "direction_display", selector: { select: { mode: "dropdown", options: [
         { value: "card", label: t.directionCard },
@@ -4893,10 +4919,14 @@ class PwMPowerFlowCardEditor extends HTMLElement {
           role: d.role || "auto",
           grid_counted: d.grid_counted !== false,
           direction_display: d.direction_display || "card",
+          house_value: d.add ? "add" : d.subtract ? "subtract" : "none",
           secondary: pwmFlowSecondaryList(d.secondary).map((s) => s.entity) },
         t.labels,
         (v) => {
           const next = pwmFlowClean({ ...v, secondary: pwmFlowMergeSecondary(v.secondary, d.secondary) });
+          next.add = next.house_value === "add";
+          next.subtract = next.house_value === "subtract";
+          delete next.house_value;
           const placementChanged = (v.placement || "ring") !== (d.placement || "ring");
           if (placementChanged) delete next.flow; // use the new placement's default direction
           // Leave defaults out of the YAML.
@@ -4905,7 +4935,7 @@ class PwMPowerFlowCardEditor extends HTMLElement {
           if (next.placement !== "grid" || next.grid_counted !== false) delete next.grid_counted;
           if (next.direction_display === "card") delete next.direction_display;
           if (next.flow === (next.placement === "side" ? "in" : "out")) delete next.flow;
-          ["invert", "hide_name", "subtract"].forEach((key) => { if (!next[key]) delete next[key]; });
+          ["invert", "hide_name", "subtract", "add", "hide"].forEach((key) => { if (!next[key]) delete next[key]; });
           if (!(Number(next.hide_below) > 0)) delete next.hide_below;
           c.devices[i] = next;
           d = next;
