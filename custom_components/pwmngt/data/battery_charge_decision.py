@@ -177,7 +177,10 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   (pv_for_sale()), its cost being the sale price of the hours it comes in
   -- in the dearest hours, but an hour only sells PV that is in the
   battery by then; the PV is only sold along with a sale charged from the
-  grid (a PV-only sale is issue #65). sale_hours/sale_floors (the SoC each sale
+  grid (a PV-only sale is issue #65). Issue #175 (Claus 2026-12-03): an
+  hour selling under _SALE_MIN_HOUR_KWH is left out (the rest planned
+  again), and a sale earning under _SALE_MIN_PROFIT in all isn't planned
+  -- it isn't worth its commands. sale_hours/sale_floors (the SoC each sale
   hour stops at -- what the house still needs after it) are carried into
   "yes_today" for data/battery_data.py, which runs the sale.
 - NEW (issue #75, Claus 2026-11-13): the plan is made as soon as
@@ -518,6 +521,13 @@ _FULL_CHARGE_TARGET = 100
 # must pay for.
 _SALE_HOURS = range(6, 23)
 _SALE_CHARGE_LOSS = 0.10
+# Issue #175 (Claus 2026-12-03): a sale that isn't worth its commands --
+# each one costs EEPROM writes on a Growatt, and a "0.2 kWh, profit ~0 kr"
+# line on the battery card only confuses (Kasper 2026-12-03). A sale
+# earning less than this in all is not planned, and an hour selling less
+# than this is left out, the rest planned again.
+_SALE_MIN_PROFIT = 5.0
+_SALE_MIN_HOUR_KWH = 0.5
 
 # Issue #75: a planned charge hour moves to one of today's remaining hours
 # before _DAY_END_HOUR only when that hour is at least this much cheaper
@@ -1541,25 +1551,33 @@ def calculate_battery_charge_decision(
             more adds energy, but at its own (higher) price."""
             best: tuple[list[int], float, float, dict[int, float], float] = ([], 0.0, 0.0, {}, 0.0)
             for count in range(1, len(extra) + 1):
-                result = plan_sale(
-                    inputs.sale_prices_tomorrow,
-                    _average(extra[:count]),
-                    inputs.sale_price_difference,
-                    max_power_kw,
-                    house_kwh,
-                    min(room_kwh, count * kwh_per_charge_hour),
-                    hours_allowed,
-                    pv_sale,
-                )
+                hours = list(hours_allowed)
+                while True:
+                    result = plan_sale(
+                        inputs.sale_prices_tomorrow,
+                        _average(extra[:count]),
+                        inputs.sale_price_difference,
+                        max_power_kw,
+                        house_kwh,
+                        min(room_kwh, count * kwh_per_charge_hour),
+                        hours,
+                        pv_sale,
+                    )
+                    # Issue #175: an hour selling only a little is left out.
+                    small = {hour for hour, energy in result[3].items() if energy < _SALE_MIN_HOUR_KWH}
+                    if not small:
+                        break
+                    hours = [hour for hour in hours if hour not in small]
                 if result[2] > best[2]:
                     best = result
             return best
 
         for _attempt in range(3):
             sale_hours, sale_kwh, sale_profit, sold, grid_kwh = best_sale(candidates)
-            if grid_kwh <= 0.05:
+            if grid_kwh <= 0.05 or sale_profit < _SALE_MIN_PROFIT:
                 # Issue #163: the PV is only sold along with a sale charged
-                # from the grid -- a PV-only sale is issue #65.
+                # from the grid -- a PV-only sale is issue #65. Issue #175:
+                # nor is a sale too small to be worth its commands.
                 sale_hours, sale_kwh, sale_profit, sold, grid_kwh = [], 0.0, 0.0, {}, 0.0
             sale_pv_kwh = sale_kwh - grid_kwh
             # Only the grid's part is charged tonight.
