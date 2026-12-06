@@ -3739,6 +3739,8 @@ const PWM_FLOW_TEXTS = {
     houseNone: "Not included",
     houseAdd: "Add to the house's value",
     houseSubtract: "Subtract from the house's value",
+    centerSensor: "The house's sensor (+/- devices marked add/subtract)",
+    centerBalance: "Balance: solar + grid + battery (- devices marked subtract)",
     labels: {
       title: "Title",
       background: "Background (#000, theme, transparent)",
@@ -3754,6 +3756,7 @@ const PWM_FLOW_TEXTS = {
       hide_name: "Hide name",
       secondary: "Extra lines (entities)",
       house_value: "The house's value",
+      mode: "The house's value is",
       hide: "Only in the house's value (no circle)",
       placement: "Placement",
       hide_below: "Hide below (W)",
@@ -3804,6 +3807,8 @@ const PWM_FLOW_TEXTS = {
     houseNone: "Ikke med",
     houseAdd: "Læg til husets visning",
     houseSubtract: "Træk fra husets visning",
+    centerSensor: "Husets sensor (+/- enheder lagt til/trukket fra)",
+    centerBalance: "Balance: sol + net + batteri (- enheder trukket fra)",
     labels: {
       title: "Titel",
       background: "Baggrund (#000, theme, transparent)",
@@ -3819,6 +3824,7 @@ const PWM_FLOW_TEXTS = {
       hide_name: "Skjul navn",
       secondary: "Ekstra linjer (entiteter)",
       house_value: "Husets visning",
+      mode: "Husets tal er",
       hide: "Kun i husets tal (ingen cirkel)",
       placement: "Placering",
       hide_below: "Skjul under (W)",
@@ -4029,11 +4035,16 @@ class PwMPowerFlowCard extends HTMLElement {
       .map((charger) => find(charger, "power"))
       .filter(Boolean)
       .map((entity) => ({ entity, icon: "mdi:ev-station", subtract: true }));
+    const house = find("pv", "house_power");
+    // Issue #178: with solar, grid and battery the middle is their balance,
+    // which holds the inverter's own use too and always adds up with them.
+    if (side.length === 3) {
+      return { show_date: true, center: { entity: house || "", mode: "balance" }, devices: [...side, ...chargers] };
+    }
     // Issue #176: House power leaves out the inverter's own use, so it is
     // added to the middle without a circle of its own.
     const ownUse = find("pv", "inverter_own_consumption");
     const extra = ownUse ? [{ entity: ownUse, icon: "mdi:solar-power", add: true, hide: true }] : [];
-    const house = find("pv", "house_power");
     if (house || side.length) {
       return { show_date: true, center: { entity: house || "" }, devices: [...side, ...chargers, ...extra] };
     }
@@ -4405,6 +4416,20 @@ class PwMPowerFlowCard extends HTMLElement {
     this._center.el.addEventListener("click", () => this._moreInfo(c.center.entity));
   }
 
+  /**
+   * Issue #178: the house as solar + grid + battery (their share to the house,
+   * so the device by the grid is already left out) minus the devices marked
+   * "subtract". "add" devices are ignored -- the balance already holds them.
+   * Null when the left column has no roles or one of them can't be read.
+   */
+  _balanceWatts(split, powers) {
+    const roleIndexes = Object.values(this._roleIndex || {});
+    if (!split || !roleIndexes.length || roleIndexes.some((i) => powers[i] === null)) return null;
+    const subtracted = this._config.devices.reduce(
+      (sum, d, i) => (d.subtract && powers[i] !== null && !roleIndexes.includes(i) ? sum + powers[i] : sum), 0);
+    return Math.max(0, split.pvToHouse + split.gridToHouse + split.batteryToHouse - subtracted);
+  }
+
   /** Issue #113: each device's left-column role (pv/grid/battery) or null. */
   _sideRoles() {
     const entities = (this._hass && this._hass.entities) || {};
@@ -4562,9 +4587,12 @@ class PwMPowerFlowCard extends HTMLElement {
 
     // The middle shows the house's power minus the devices marked "subtract"
     // and plus those marked "add" (#176, e.g. the inverter's own use, which
-    // House power leaves out) -- display only.
-    let centerWatts = pwmFlowToWatt(h.states[c.center.entity]);
-    if (centerWatts !== null) {
+    // House power leaves out) -- display only. Issue #178: in "balance" mode
+    // it is what solar, grid and battery send into the house, so it always
+    // adds up with them; the sensor is the fallback when they can't be read.
+    const balance = c.center.mode === "balance" ? this._balanceWatts(split, powers) : null;
+    let centerWatts = balance !== null ? balance : pwmFlowToWatt(h.states[c.center.entity]);
+    if (centerWatts !== null && balance === null) {
       const adjustment = c.devices.reduce((sum, d, i) => {
         if (powers[i] === null) return sum;
         if (d.add) return sum + powers[i];
@@ -4714,15 +4742,23 @@ function pwmFlowGeneralSchema(t) {
   ];
 }
 
-const PWM_FLOW_CENTER_SCHEMA = [
-  { name: "entity", selector: { entity: {} } },
-  { type: "grid", name: "", schema: [
-    { name: "name", selector: { text: {} } },
-    { name: "icon", selector: { icon: {} } },
-    { name: "color", selector: { text: {} } },
-  ] },
-  { name: "secondary", selector: { entity: { multiple: true } } },
-];
+/** Built per render: the dropdown labels follow the user's language. */
+function pwmFlowCenterSchema(t) {
+  return [
+    { name: "entity", selector: { entity: {} } },
+    // Issue #178: "balance" saves `mode: balance`; the sensor is the default and left out.
+    { name: "mode", selector: { select: { mode: "dropdown", options: [
+      { value: "sensor", label: t.centerSensor },
+      { value: "balance", label: t.centerBalance },
+    ] } } },
+    { type: "grid", name: "", schema: [
+      { name: "name", selector: { text: {} } },
+      { name: "icon", selector: { icon: {} } },
+      { name: "color", selector: { text: {} } },
+    ] },
+    { name: "secondary", selector: { entity: { multiple: true } } },
+  ];
+}
 
 /** Built per render: the dropdown labels follow the user's language. */
 function pwmFlowDeviceSchema(t) {
@@ -4878,11 +4914,13 @@ class PwMPowerFlowCardEditor extends HTMLElement {
         this._fire();
       });
 
-    this._form(this.querySelector("#c"), PWM_FLOW_CENTER_SCHEMA,
-      { ...c.center, secondary: pwmFlowSecondaryList(c.center.secondary).map((s) => s.entity) },
+    this._form(this.querySelector("#c"), pwmFlowCenterSchema(t),
+      { ...c.center, mode: c.center.mode || "sensor",
+        secondary: pwmFlowSecondaryList(c.center.secondary).map((s) => s.entity) },
       t.labels,
       (v) => {
         c.center = pwmFlowClean({ ...v, secondary: pwmFlowMergeSecondary(v.secondary, c.center.secondary) });
+        if (c.center.mode === "sensor") delete c.center.mode;
         this._fire();
       });
 
