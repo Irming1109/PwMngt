@@ -2542,15 +2542,18 @@ class PwMBatteryCard extends HTMLElement {
       if (chargeTarget === null) return [];
       const pct = Math.round(chargeTarget);
       const lines = [];
-      if (hours) {
+      const dayHours = Array.isArray(status.attributes.day_hours) ? status.attributes.day_hours : [];
+      // Issue #181: dearer daytime hours can take the whole battery, so the
+      // charge may cover no evening hour at all.
+      const coverHours = hours ?? (dayHours.length ? pwmHourRanges(dayHours) : null);
+      if (coverHours) {
         // Issue #50: the grid charge covers these hours -- together with
         // tomorrow's expected PV surplus when there is one (#43 takes the
         // surplus off the charge, so the grid share alone is not enough).
         const withPv = surplus !== null && surplus >= 0.05;
-        lines.push(withPv ? t.chargeWithPvCovers(pct, kwh, hours) : t.chargeCovers(pct, hours));
+        lines.push(withPv ? t.chargeWithPvCovers(pct, kwh, coverHours) : t.chargeCovers(pct, coverHours));
         // Issue #59: and the expensive daytime hours, down to the evening
         // reserve less what the PV surplus refills before it (#70).
-        const dayHours = Array.isArray(status.attributes.day_hours) ? status.attributes.day_hours : [];
         const dayKwh = number(status.attributes.day_kwh);
         const reserve = number(status.attributes.evening_reserve_soc);
         const floor = number(status.attributes.day_floor_soc) ?? reserve;
