@@ -184,7 +184,11 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   (the purchase price of the extra charge hours, incl. everything, plus
   _SALE_CHARGE_LOSS) is at least that threshold. The best hours first, each
   at most the battery's max power for an hour minus what the house takes
-  of it, and only after the last charge hour. Issue #163 (Claus
+  of it, and only after the last charge hour. Issue #182 (Claus
+  2026-12-07): that is checked for each number of extra charge hours, with
+  the hours #75/#159 move to today counted as before the sale -- a bigger
+  sale needing a daytime charge hour no longer drops the smaller one the
+  night charges for in time. Issue #163 (Claus
   2026-12-02): the room tomorrow's cautious PV surplus fills is never
   charged for the sale, and the PV beyond the house's own plan (after
   the evening hours the charge does not cover) is sold too
@@ -1738,53 +1742,81 @@ def calculate_battery_charge_decision(
             inputs.battery_factor,
         )
 
+        def sale_target(grid_kwh: float) -> float:
+            """The night charge target with grid_kwh charged for the sale
+            -- only the grid's part is charged tonight."""
+            sale_pct = math.ceil(grid_kwh * inputs.battery_factor / inputs.battery_size * 100) if grid_kwh > 0 else 0
+            return min(sale_ceiling, house_target + sale_pct)
+
+        def last_charge_hour(grid_kwh: float) -> int:
+            """Issue #182: the last of tomorrow's hours the charge for
+            grid_kwh runs in -- after #75/#159 moved the hours today's
+            remaining ones gain by (move_to_today(), as below), since
+            today's hours all come before the sale; -1 when all moved."""
+            hours = prices_sorted_day[: max(hours_needed(sale_target(grid_kwh)), 1)]
+            kept, _today, _moved = move_to_today(
+                hours,
+                inputs.prices_today_remaining or {},
+                charge_hour_cost(inputs, battery_max_charge, _average([price for _hour, price in hours])),
+            )
+            return max((hour for hour, _price in kept), default=-1)
+
+        def plan_count(
+            count: int, hours: list[int]
+        ) -> tuple[list[int], float, float, dict[int, float], float]:
+            """plan_sale() with `count` extra charge hours, hours that sell
+            only a little left out (issue #175)."""
+            while True:
+                result = plan_sale(
+                    inputs.sale_prices_tomorrow,
+                    _average(extra[:count]),
+                    inputs.sale_price_difference,
+                    max_power_kw,
+                    house_kwh,
+                    min(room_kwh, count * kwh_per_charge_hour),
+                    hours,
+                    pv_sale,
+                )
+                small = {hour for hour, energy in result[3].items() if energy < _SALE_MIN_HOUR_KWH}
+                if not small:
+                    return result
+                hours = [hour for hour in hours if hour not in small]
+
         def best_sale(
             hours_allowed: list[int],
         ) -> tuple[list[int], float, float, dict[int, float], float]:
             """The most profitable number of extra charge hours: each one
-            more adds energy, but at its own (higher) price."""
+            more adds energy, but at its own (higher) price. The battery
+            must be charged before it can sell -- issue #182 (Rene
+            2026-12-07): checked for each count, so a sale the night's
+            hours charge for in time isn't dropped because a bigger one
+            needs a daytime charge hour after the sale (no sale at 07-09 at
+            4.4-5.2 kr: the 7th charge hour was 13:00)."""
             best: tuple[list[int], float, float, dict[int, float], float] = ([], 0.0, 0.0, {}, 0.0)
             for count in range(1, len(extra) + 1):
                 hours = list(hours_allowed)
-                while True:
-                    result = plan_sale(
-                        inputs.sale_prices_tomorrow,
-                        _average(extra[:count]),
-                        inputs.sale_price_difference,
-                        max_power_kw,
-                        house_kwh,
-                        min(room_kwh, count * kwh_per_charge_hour),
-                        hours,
-                        pv_sale,
-                    )
-                    # Issue #175: an hour selling only a little is left out.
-                    small = {hour for hour, energy in result[3].items() if energy < _SALE_MIN_HOUR_KWH}
-                    if not small:
+                for _attempt in range(3):
+                    result = plan_count(count, hours)
+                    last = last_charge_hour(result[4])
+                    if not result[0] or min(result[0]) > last:
                         break
-                    hours = [hour for hour in hours if hour not in small]
-                if result[2] > best[2]:
+                    # Only the hours after the charge -- planned again,
+                    # since a smaller sale may need fewer charge hours.
+                    hours = [hour for hour in hours if hour > last]
+                else:
+                    continue
+                if result[0] and min(result[0]) > last and result[2] > best[2]:
                     best = result
             return best
 
-        for _attempt in range(3):
-            sale_hours, sale_kwh, sale_profit, sold, grid_kwh = best_sale(candidates)
-            if grid_kwh <= 0.05 or sale_profit < _SALE_MIN_PROFIT:
-                # Issue #163: the PV is only sold along with a sale charged
-                # from the grid -- a PV-only sale is issue #65. Issue #175:
-                # nor is a sale too small to be worth its commands.
-                sale_hours, sale_kwh, sale_profit, sold, grid_kwh = [], 0.0, 0.0, {}, 0.0
-            sale_pv_kwh = sale_kwh - grid_kwh
-            # Only the grid's part is charged tonight.
-            sale_pct = math.ceil(grid_kwh * inputs.battery_factor / inputs.battery_size * 100) if grid_kwh > 0 else 0
-            charge_target = min(sale_ceiling, house_target + sale_pct)
-            charge_hours = [hour for hour, _price in prices_sorted_day[: max(hours_needed(charge_target), 1)]]
-            last_charge_hour = max(charge_hours)
-            if not sale_hours or min(sale_hours) > last_charge_hour:
-                break
-            # The battery must be charged before it can sell.
-            candidates = [hour for hour in candidates if hour > last_charge_hour]
-            sale_hours, sale_kwh, sale_profit, sold, sale_pv_kwh = [], 0.0, 0.0, {}, 0.0
-            charge_target = house_target
+        sale_hours, sale_kwh, sale_profit, sold, grid_kwh = best_sale(candidates)
+        if grid_kwh <= 0.05 or sale_profit < _SALE_MIN_PROFIT:
+            # Issue #163: the PV is only sold along with a sale charged
+            # from the grid -- a PV-only sale is issue #65. Issue #175:
+            # nor is a sale too small to be worth its commands.
+            sale_hours, sale_kwh, sale_profit, sold, grid_kwh = [], 0.0, 0.0, {}, 0.0
+        sale_pv_kwh = sale_kwh - grid_kwh
+        charge_target = sale_target(grid_kwh)
         if sale_pv_kwh > 0:
             # Issue #163: the evening hours the PV was kept for are held too.
             covered_later = sorted(set(covered_later) | set(uncovered))
