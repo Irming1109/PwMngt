@@ -387,6 +387,179 @@ const PWM_STALE_STYLE = `
   .pwm-stale div { display:flex; align-items:center; gap:6px; }
   .pwm-stale ha-icon { --mdc-icon-size:16px; flex:none; }`;
 
+/*
+ * Issue #180: numbers in a card's header, like the apexcharts cards' header
+ * states -- a big value with a small unit and the name small below. Shared,
+ * so any PwMngt card can take `header_entities` with a few lines: the style,
+ * pwmRenderHeaderStates() in its update and pwmHeaderStatesEditor() in its
+ * editor. Each item: entity, name, unit, decimals, color, colorize (the
+ * card's own colour for that entity, via the card's colorFor callback).
+ */
+const PWM_HEADER_STATES_STYLE = `
+  .pwm-hs { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px 16px; margin-left:auto; }
+  .pwm-hs:empty { display:none; }
+  .pwm-hs-item { display:flex; flex-direction:column; align-items:flex-end; line-height:1.15; }
+  .pwm-hs-val { font-size:1.4em; font-weight:500; white-space:nowrap; }
+  .pwm-hs-unit { font-size:.6em; font-weight:400; margin-left:2px; opacity:.85; }
+  .pwm-hs-name { font-size:.65em; font-weight:400; opacity:.65; white-space:nowrap; }`;
+
+const PWM_HEADER_STATES_TEXTS = {
+  en: {
+    heading: "Numbers in the header",
+    add: "+ Add number",
+    remove: "Remove",
+    labels: { entity: "Entity", name: "Name", unit: "Unit (empty = the entity's)", decimals: "Decimals",
+      color: "Colour (e.g. #9ccc65)", colorize: "Colour as on the card" },
+  },
+  da: {
+    heading: "Tal i toppen",
+    add: "+ Tilføj tal",
+    remove: "Fjern",
+    labels: { entity: "Entitet", name: "Navn", unit: "Enhed (tom = entitetens)", decimals: "Decimaler",
+      color: "Farve (fx #9ccc65)", colorize: "Farve som på kortet" },
+  },
+};
+
+function pwmHeaderStatesTexts(hass) {
+  const language = (hass && ((hass.locale && hass.locale.language) || hass.language)) || "en";
+  return PWM_HEADER_STATES_TEXTS[String(language).split("-")[0]] || PWM_HEADER_STATES_TEXTS.en;
+}
+
+/** `header_entities` may hold entity_ids or {entity, ...} objects. */
+function pwmHeaderStateList(items) {
+  if (!items) return [];
+  return (Array.isArray(items) ? items : [items])
+    .map((item) => (typeof item === "string" ? { entity: item } : item))
+    .filter((item) => item && item.entity);
+}
+
+/** The value and unit apart, so the unit can be drawn small. */
+function pwmHeaderStateParts(hass, item) {
+  const state = hass.states[item.entity];
+  if (!state) return { value: "—", unit: "" };
+  const unit = item.unit !== undefined && item.unit !== "" ? item.unit : state.attributes.unit_of_measurement || "";
+  const value = Number(state.state);
+  if (state.state === "" || !Number.isFinite(value)) {
+    // unavailable, text: as HA shows it, without the unit.
+    const text = typeof hass.formatEntityState === "function" ? hass.formatEntityState(state) : state.state;
+    return { value: text, unit: "" };
+  }
+  const language = (hass.locale && hass.locale.language) || hass.language || "en";
+  const entry = hass.entities && hass.entities[item.entity];
+  const fixed = Number(item.decimals);
+  const digits = item.decimals !== undefined && item.decimals !== "" && Number.isInteger(fixed) && fixed >= 0
+    ? fixed
+    : entry && Number.isInteger(entry.display_precision) ? entry.display_precision : null;
+  const options = digits === null
+    ? { maximumFractionDigits: 2 }
+    : { minimumFractionDigits: digits, maximumFractionDigits: digits };
+  return { value: value.toLocaleString(language, options), unit };
+}
+
+/**
+ * Fills `box` (a .pwm-hs element made once by the card, so card-mod
+ * survives -- #115) with the header numbers. colorFor(entityId) gives the
+ * card's own colour for an item with `colorize`.
+ */
+function pwmRenderHeaderStates(box, hass, items, colorFor) {
+  const list = pwmHeaderStateList(items);
+  if (box.childElementCount !== list.length) {
+    box.replaceChildren(...list.map(() => {
+      const item = document.createElement("div");
+      item.className = "pwm-hs-item";
+      item.innerHTML = `<div class="pwm-hs-val"><span></span><span class="pwm-hs-unit"></span></div><div class="pwm-hs-name"></div>`;
+      item.addEventListener("click", () => {
+        if (!item.dataset.entity) return;
+        box.dispatchEvent(new CustomEvent("hass-more-info", {
+          detail: { entityId: item.dataset.entity }, bubbles: true, composed: true,
+        }));
+      });
+      return item;
+    }));
+  }
+  list.forEach((cfg, i) => {
+    const el = box.children[i];
+    const parts = pwmHeaderStateParts(hass, cfg);
+    const [value, unit] = el.querySelectorAll(".pwm-hs-val span");
+    value.textContent = parts.value;
+    unit.textContent = parts.unit;
+    unit.style.display = parts.unit ? "" : "none";
+    el.querySelector(".pwm-hs-name").textContent = pwmEntityName(hass, cfg.entity, cfg.name);
+    el.dataset.entity = cfg.entity;
+    el.style.cursor = "pointer";
+    const color = cfg.color || (cfg.colorize && colorFor ? colorFor(cfg.entity) : "");
+    el.querySelector(".pwm-hs-val").style.color = color || "";
+  });
+}
+
+const PWM_HEADER_STATE_SCHEMA = [
+  { name: "entity", selector: { entity: {} } },
+  { type: "grid", name: "", schema: [
+    { name: "name", selector: { text: {} } },
+    { name: "unit", selector: { text: {} } },
+    { name: "decimals", selector: { number: { min: 0, max: 4, mode: "box" } } },
+    { name: "color", selector: { text: {} } },
+    { name: "colorize", selector: { boolean: {} } },
+  ] },
+];
+
+/**
+ * The editor part for `header_entities`: one box per number plus an add
+ * button, in `container`. makeForm(container, schema, data, labels, onChange)
+ * is the card editor's own ha-form helper; onChange(list) gets the new list
+ * (empty = leave the key out), rerender() redraws the editor.
+ */
+function pwmHeaderStatesEditor(container, hass, items, makeForm, onChange, rerender) {
+  const t = pwmHeaderStatesTexts(hass);
+  // Not pwmHeaderStateList(): a new row has no entity yet and must stay.
+  const list = (Array.isArray(items) ? items : items ? [items] : [])
+    .map((item) => (typeof item === "string" ? { entity: item } : { ...item }));
+  const heading = document.createElement("h3");
+  heading.textContent = t.heading;
+  container.appendChild(heading);
+  list.forEach((item, i) => {
+    const box = document.createElement("div");
+    box.className = "pwm-flow-dev";
+    const head = document.createElement("div");
+    head.className = "pwm-flow-dev-head";
+    const title = document.createElement("span");
+    const name = () => {
+      const state = hass && hass.states[item.entity];
+      return `#${i + 1} ${item.name || (state ? state.attributes.friendly_name : item.entity || "")}`;
+    };
+    title.textContent = name();
+    const remove = document.createElement("button");
+    remove.className = "pwm-flow-btn";
+    remove.textContent = "✕";
+    remove.title = t.remove;
+    remove.addEventListener("click", () => {
+      list.splice(i, 1);
+      onChange(list);
+      rerender();
+    });
+    head.append(title, remove);
+    box.appendChild(head);
+    container.appendChild(box);
+    makeForm(box, PWM_HEADER_STATE_SCHEMA, item, t.labels, (v) => {
+      const next = pwmFlowClean(v);
+      if (!next.colorize) delete next.colorize;
+      list[i] = next;
+      item = next;
+      title.textContent = name();
+      onChange(list);
+    });
+  });
+  const add = document.createElement("button");
+  add.className = "pwm-flow-add";
+  add.textContent = t.add;
+  add.addEventListener("click", () => {
+    list.push({ entity: "" });
+    onChange(list);
+    rerender();
+  });
+  container.appendChild(add);
+}
+
 function pwmFieldDomain(field) {
   return field.type === "sensor" ? "sensor" : field.type;
 }
@@ -3987,9 +4160,9 @@ class PwMPowerFlowCard extends HTMLElement {
     // replaced -- card-mod puts its own <card-mod> element in here, and a
     // rebuild only redraws the .stage, so outside styling survives it.
     this.shadowRoot.innerHTML = `
-      <style>${PWM_FLOW_CARD_STYLE}${PWM_STALE_STYLE}</style>
+      <style>${PWM_FLOW_CARD_STYLE}${PWM_STALE_STYLE}${PWM_HEADER_STATES_STYLE}</style>
       <ha-card>
-        <div class="header"><span class="title"></span><span class="date"></span></div>
+        <div class="header"><span class="title"></span><span class="date"></span><div class="pwm-hs"></div></div>
         <div class="stage"></div>
         <div class="pwm-stale" style="display:none"></div>
       </ha-card>`;
@@ -4583,7 +4756,17 @@ class PwMPowerFlowCard extends HTMLElement {
     }
     date.textContent = dateText;
     title.style.display = c.title ? "" : "none";
-    this.shadowRoot.querySelector(".header").style.display = c.title || dateText ? "" : "none";
+    // Issue #180: numbers in the header, to the right of the title and date.
+    const states = this.shadowRoot.querySelector(".pwm-hs");
+    pwmRenderHeaderStates(states, h, c.header_entities, (entity) => {
+      if (entity === c.center.entity) return c.center.color || "#29b6f6";
+      const i = c.devices.findIndex((d) => d.entity === entity);
+      return i < 0 ? "" : color(i);
+    });
+    const hasStates = states.childElementCount > 0;
+    const header = this.shadowRoot.querySelector(".header");
+    header.classList.toggle("has-states", hasStates);
+    header.style.display = c.title || dateText || hasStates ? "" : "none";
 
     // The middle shows the house's power minus the devices marked "subtract"
     // and plus those marked "add" (#176, e.g. the inverter's own use, which
@@ -4661,6 +4844,7 @@ const PWM_FLOW_CARD_STYLE = `
             font-family: var(--pwm-flow-font, Montserrat, var(--ha-font-family-body, Roboto), sans-serif); }
   .header { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px; padding:0 4px 4px;
             font-size:1.25em; font-weight:500; color:var(--pwm-flow-fg); }
+  .header.has-states { justify-content:flex-start; align-items:flex-start; }
   .stage { position:relative; width:100%; margin:0 auto; container-type:inline-size; }
   svg { position:absolute; inset:0; width:100%; height:100%; overflow:visible; }
   .line path { fill:none; stroke:var(--c); }
@@ -4879,6 +5063,7 @@ class PwMPowerFlowCardEditor extends HTMLElement {
         .pwm-flow-hint { font-size: 12px; opacity: .7; margin-top: 4px; }
       </style>
       <div class="pwm-flow-sect"><h3></h3><div id="g"></div></div>
+      <div class="pwm-flow-sect" id="hs"></div>
       <div class="pwm-flow-sect"><h3></h3><div id="c"></div></div>
       <div class="pwm-flow-sect"><h3></h3><div id="d"></div>
         <button class="pwm-flow-add" id="add"></button>
@@ -4923,6 +5108,15 @@ class PwMPowerFlowCardEditor extends HTMLElement {
         if (c.center.mode === "sensor") delete c.center.mode;
         this._fire();
       });
+
+    // Issue #180: the numbers in the header.
+    pwmHeaderStatesEditor(this.querySelector("#hs"), this._hass, c.header_entities,
+      (container, schema, data, labels, onChange) => this._form(container, schema, data, labels, onChange),
+      (list) => {
+        if (list.length) c.header_entities = list; else delete c.header_entities;
+        this._fire();
+      },
+      () => this._render());
 
     const list = this.querySelector("#d");
     const deviceSchema = pwmFlowDeviceSchema(t);
