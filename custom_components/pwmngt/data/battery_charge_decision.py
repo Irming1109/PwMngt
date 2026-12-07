@@ -256,7 +256,10 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   hour's floor, and today's own charge hours are left out of the
   consumption: plan_with_today_charge() plans again with the charge hours
   the plan chose, until the hours it counted on are the ones it charges
-  in (else the first plan, which counted on none).
+  in (else the first plan, which counted on none). Claus 2026-12-07:
+  night protection held the battery at 48 % from 21:00 while the plan
+  counted on 26 % -- in the other hours the SoC never goes below
+  battery_data's planned min SoC for the hour (its min_soc_plan).
 - NEW (issue #174, Claus 2026-12-03 -- no Node-RED counterpart): the PV
   that fills the battery is worth at least its sale price in the hour it
   comes in, not nothing. Tomorrow's cautious PV surplus is shared out over
@@ -286,7 +289,7 @@ import logging
 import math
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -1311,6 +1314,7 @@ def expected_start_soc(
     battery_min_soc: float,
     charge_hours: Collection[int] = (),
     sale_floors: dict[int, float] | None = None,
+    hold_floors: dict[int, float] | None = None,
 ) -> float | None:
     """Issue #166: the SoC (%) expected at midnight -- the SoC now minus
     the house's average consumption for the rest of today (no PV counted),
@@ -1319,7 +1323,12 @@ def expected_start_soc(
     battery -- the grid covers the house while it charges, and the charge
     itself is counted by the hours planned -- and in each of today's sale
     hours (hour -> the floor the sale stops at) the battery goes down to
-    the floor (Claus 2026-12-03)."""
+    the floor (Claus 2026-12-03). In the other hours the battery never goes
+    below battery_data's min SoC for the hour (hold_floors, hour -> %):
+    the grid covers the house from there. Claus 2026-12-07: night
+    protection held the battery at 48 % from 21:00, the plan counted on
+    26 % at midnight, so it planned two charge hours too many for the
+    house and left the sale only the dearer ones."""
     if soc is None or battery_size <= 0 or evening_consumption is None or late_evening_consumption is None:
         return None
     per_hour: dict[int, float] = {hour: evening_consumption / len(_EVENING_HOURS) for hour in _EVENING_HOURS}
@@ -1334,14 +1343,20 @@ def expected_start_soc(
         )
     left = 1 - now_minute / 60
     floors = sale_floors or {}
+    holds = hold_floors or {}
     expected = soc
     for hour in sorted(set(per_hour) | set(floors)):
         if hour < now_hour or hour in charge_hours:
             continue
+        before = expected
         kwh = per_hour.get(hour, 0.0) * (left if hour == now_hour else 1)
         expected -= kwh * battery_factor / battery_size * 100
         if hour in floors:
             expected = min(expected, floors[hour])
+        elif hour in holds:
+            # Held at the floor -- but a battery already below it doesn't
+            # rise by itself.
+            expected = max(expected, min(before, holds[hour]))
     return max(battery_min_soc, expected)
 
 
@@ -2755,6 +2770,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         soc_entity_id = pv_properties.battery_soc_entity_id(self.hass, self._entry)
         soc = read_float_state(self.hass.states.get(soc_entity_id)) if soc_entity_id else None
         sale_floors = self._read_today_sale_floors()
+        hold_floors = self._read_today_hold_floors(now)
 
         def start_soc_for(charge_hours: frozenset[int]) -> float | None:
             return expected_start_soc(
@@ -2771,6 +2787,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 inputs.battery_min_soc,
                 charge_hours,
                 sale_floors,
+                hold_floors,
             )
 
         status, attributes = plan_with_today_charge(inputs, start_soc_for)
@@ -2879,6 +2896,36 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             return {int(hour): float(floor) for hour, floor in zip(hours, floors)}
         except (TypeError, ValueError):
             return {}
+
+    def _read_today_hold_floors(self, now: datetime) -> dict[int, float]:
+        """Issue #166: today's remaining hours -> the min SoC Battery data
+        plans for each (its min_soc_plan attribute, data/battery_plan.py),
+        the sale hours left out -- _read_today_sale_floors() has them, and
+        there the battery goes down to the floor rather than being held at
+        it. Empty when unknown: the plan is only for showing and may be
+        missing, and then the start SoC is counted as before."""
+        # Imported here: battery_data imports this module.
+        from .battery_data import RULE_SALE
+
+        entity_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        plan = state.attributes.get("min_soc_plan") if state is not None else None
+        if not isinstance(plan, list):
+            return {}
+        today = now.date()
+        floors: dict[int, float] = {}
+        for entry in plan:
+            try:
+                start = dt_util.parse_datetime(str(entry.get("start")))
+                floor = entry.get("floor")
+                if start is None or floor is None or entry.get("rule") == RULE_SALE:
+                    continue
+                start = dt_util.as_local(start)
+                if start.date() == today and start.hour >= now.hour:
+                    floors[start.hour] = float(floor)
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return floors
 
     def _read_sale_prices_tomorrow(self) -> list[float] | None:
         """Issue #64/#72: tomorrow's sale prices (kr/kWh, hour 0-23) from
