@@ -574,7 +574,12 @@ DEFAULT_BATTERY_MIN_SOC = 5.0
 # used until enough has been measured (an assumption from before there
 # were real values: Claus's Growatt measured 1.00, Rene's Kostal 1.07 on
 # 2026-11-25, once the own use was counted). A measured value outside
-# the limits is taken as a measuring error and not used.
+# the limits is taken as a measuring error and not used. Issue #185: below
+# 1 is a calibration, not an error -- the plans apply the factor to the
+# same house + own use it is measured on, so an own use counted too high
+# or a SoC that doesn't follow the energy cancels out. Without the sale
+# hours (#184) Claus's Growatt measured 0.93 and Rene's Kostal 0.868
+# (2026-12-08).
 DEFAULT_BATTERY_FACTOR = 1.07
-BATTERY_FACTOR_MIN = 0.9
+BATTERY_FACTOR_MIN = 0.75
 BATTERY_FACTOR_MAX = 1.25
