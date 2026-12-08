@@ -83,6 +83,14 @@ Deliberate differences from Node-RED (Claus, 2026-11-03):
   comes out below 1 instead of being counted twice. Only the hours after
   the last change of the battery size are measured (a replaced or
   extended battery), and the old factor is dropped until they are enough.
+- battery_sale_factor (issue #186): kWh of SoC per kWh sold to the grid,
+  measured in the hours the battery sold (grid below -0.1 kW, little PV,
+  no grid charge): (SoC drop - the house's share at battery_factor) / kWh
+  sold. battery_factor is a calibration for the house's consumption and
+  doesn't fit energy sent to the grid (Claus 2026-12-08: a sale cost ~1.04
+  kWh of SoC per kWh sold, the plan counted 0.936). Needs at least
+  _SALE_FACTOR_MIN_HOURS hours and a quarter of the battery sold; until
+  then the sale uses battery_factor (pv_properties.battery_sale_factor()).
 """
 
 import asyncio
@@ -105,6 +113,7 @@ from ..const import (
     BATTERY_FACTOR_MAX,
     BATTERY_FACTOR_MIN,
     CONF_ENTITY_MAP,
+    DEFAULT_BATTERY_FACTOR,
     DOMAIN,
     ENTITY_KEY_BATTERY_GRID_CHARGE_HOURLY,
     ENTITY_KEY_BATTERY_GRID_CHARGED_DAY,
@@ -185,6 +194,8 @@ PwM_CONSUMPTION_DATA_ATTRIBUTES: list[str] = [
     # number of hours it is measured over.
     "battery_factor",
     "battery_factor_hours",
+    "battery_sale_factor",
+    "battery_sale_factor_hours",
     # Diagnostics, not averages: how many days the histories hold, and
     # the newest one (ISO date).
     "history_days",
@@ -553,6 +564,12 @@ _FACTOR_DAYS = 10
 _FACTOR_MIN_BATTERY_KW = 0.3
 _FACTOR_MAX_PV_KW = 0.05
 _FACTOR_MAX_EXPORT_KW = 0.1
+# Issue #186: battery_sale_factor is measured in those hours the other way
+# round -- the grid took more than _FACTOR_MAX_EXPORT_KW -- once there are
+# _SALE_FACTOR_MIN_HOURS of them selling _SALE_FACTOR_MIN_SHARE of the
+# battery's size in all.
+_SALE_FACTOR_MIN_HOURS = 3
+_SALE_FACTOR_MIN_SHARE = 0.25
 _FACTOR_MIN_HOURS = 12
 
 
@@ -597,6 +614,45 @@ def calculate_battery_factor(
     if not BATTERY_FACTOR_MIN <= factor <= BATTERY_FACTOR_MAX:
         LOGGER.warning(
             "PwMngt: measured battery_factor %s is outside %s-%s -- not used",
+            factor,
+            BATTERY_FACTOR_MIN,
+            BATTERY_FACTOR_MAX,
+        )
+        return None
+    return factor, len(used)
+
+
+def calculate_battery_sale_factor(
+    hours: list[FactorHour], battery_size: float, battery_factor: float
+) -> tuple[float, int] | None:
+    """Issue #186: (battery_sale_factor, hours measured) -- the SoC energy
+    a kWh sold to the grid costs, in the hours the battery sold (no PV, no
+    grid charge). The house's share of the SoC drop is taken off at
+    battery_factor -- the plans count a sale hour the same way: the kWh
+    sold times this factor plus the house's kWh times battery_factor. So
+    the factor holds the losses of selling at full power, which the
+    house's own calibration doesn't. None while too little is sold or the
+    result is outside BATTERY_FACTOR_MIN/MAX."""
+    if battery_size <= 0:
+        return None
+    used = [
+        hour
+        for hour in hours
+        if hour.battery_kw >= _FACTOR_MIN_BATTERY_KW
+        and hour.pv_kw <= _FACTOR_MAX_PV_KW
+        and hour.grid < -_FACTOR_MAX_EXPORT_KW
+        and hour.grid_charge < _GRID_CHARGE_HOUR_KWH
+    ]
+    sold = sum(-hour.grid for hour in used)
+    soc_kwh = sum(hour.soc_drop for hour in used) / 100 * battery_size
+    # House + own use, as battery_factor is measured on and the plans count.
+    house_kwh = sum(hour.consumption + hour.own_use for hour in used)
+    if len(used) < _SALE_FACTOR_MIN_HOURS or sold < battery_size * _SALE_FACTOR_MIN_SHARE:
+        return None
+    factor = round((soc_kwh - house_kwh * battery_factor) / sold, 3)
+    if not BATTERY_FACTOR_MIN <= factor <= BATTERY_FACTOR_MAX:
+        LOGGER.warning(
+            "PwMngt: measured battery_sale_factor %s is outside %s-%s -- not used",
             factor,
             BATTERY_FACTOR_MIN,
             BATTERY_FACTOR_MAX,
@@ -815,6 +871,9 @@ class PwMngtConsumptionDataStoredData(restore_state.ExtraStoredData):
     # plans keep it while the first measurement after a restart runs.
     battery_factor: float | None = None
     battery_factor_hours: int | None = None
+    # Issue #186: the same for the sale's factor.
+    battery_sale_factor: float | None = None
+    battery_sale_factor_hours: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -824,6 +883,8 @@ class PwMngtConsumptionDataStoredData(restore_state.ExtraStoredData):
             "source_signature": self.source_signature,
             "battery_factor": self.battery_factor,
             "battery_factor_hours": self.battery_factor_hours,
+            "battery_sale_factor": self.battery_sale_factor,
+            "battery_sale_factor_hours": self.battery_sale_factor_hours,
         }
 
     @classmethod
@@ -835,6 +896,8 @@ class PwMngtConsumptionDataStoredData(restore_state.ExtraStoredData):
             source_signature=restored.get("source_signature"),
             battery_factor=restored.get("battery_factor"),
             battery_factor_hours=restored.get("battery_factor_hours"),
+            battery_sale_factor=restored.get("battery_sale_factor"),
+            battery_sale_factor_hours=restored.get("battery_sale_factor_hours"),
         )
 
 
@@ -877,6 +940,10 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
             source_signature=self._source_signature,
             battery_factor=self._attr_extra_state_attributes.get("battery_factor"),
             battery_factor_hours=self._attr_extra_state_attributes.get("battery_factor_hours"),
+            battery_sale_factor=self._attr_extra_state_attributes.get("battery_sale_factor"),
+            battery_sale_factor_hours=self._attr_extra_state_attributes.get(
+                "battery_sale_factor_hours"
+            ),
         )
 
     async def async_added_to_hass(self) -> None:
@@ -894,6 +961,10 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
             self._source_signature = data.source_signature
             self._attr_extra_state_attributes["battery_factor"] = data.battery_factor
             self._attr_extra_state_attributes["battery_factor_hours"] = data.battery_factor_hours
+            self._attr_extra_state_attributes["battery_sale_factor"] = data.battery_sale_factor
+            self._attr_extra_state_attributes["battery_sale_factor_hours"] = (
+                data.battery_sale_factor_hours
+            )
 
         self.async_on_remove(
             event.async_track_time_change(
@@ -1083,8 +1154,9 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
         own_entity_id: str | None,
         grid_charge_entity_id: str | None,
     ) -> None:
-        """Issue #129: measure battery_factor (see the module docstring).
-        Keeps the last value when this run can't measure one."""
+        """Issues #129/#186: measure battery_factor and battery_sale_factor
+        (see the module docstring). Keeps the last values when this run
+        can't measure them."""
         soc_id = pv_properties.battery_soc_entity_id(self.hass, self._entry)
         battery_id = pv_properties.battery_power_entity_id(self.hass, self._entry)
         pv_id = pv_properties.pv_total_entity_id(self.hass, self._entry)
@@ -1130,8 +1202,8 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
         )
         consumption = sums.get(property_entity_id)
         if not soc_changes or not consumption:
-            if size_changed is not None:
-                self._drop_battery_factor(size_changed)
+            for key in ("battery_factor", "battery_sale_factor"):
+                self._store_factor(key, None, size_changed)
             return
         soc = soc_at_hours(soc_changes, list(consumption))
         samples: list[FactorHour] = []
@@ -1161,38 +1233,47 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
                     grid_charge=charged,
                 )
             )
-        result = calculate_battery_factor(samples, battery_size)
+        self._store_factor(
+            "battery_factor", calculate_battery_factor(samples, battery_size), size_changed
+        )
+        # Issue #186: the house's share of a sale hour at the factor the
+        # plans use for it -- the one just stored (the state isn't written
+        # yet, so pv_properties.battery_factor() would read the old one).
+        house_factor = pv_properties.usable_factor(
+            self._attr_extra_state_attributes.get("battery_factor"), DEFAULT_BATTERY_FACTOR
+        )
+        self._store_factor(
+            "battery_sale_factor",
+            calculate_battery_sale_factor(samples, battery_size, house_factor),
+            size_changed,
+        )
+
+    def _store_factor(
+        self, key: str, result: tuple[float, int] | None, size_changed: datetime | None
+    ) -> None:
+        """Issues #129/#186: a measured factor (key) and its hours -- the
+        last one is kept while a run can't measure one, but forgotten when
+        the battery size changed since (the hours before it counted each
+        SoC point with the wrong kWh)."""
+        attributes = self._attr_extra_state_attributes
         if result is None:
-            if size_changed is not None:
-                self._drop_battery_factor(size_changed)
+            if size_changed is not None and attributes.get(key) is not None:
+                LOGGER.info(
+                    "PwMngt: %s %s dropped -- the battery size changed %s, too few hours measured since",
+                    key,
+                    attributes.get(key),
+                    dt_util.as_local(size_changed).isoformat(timespec="minutes"),
+                )
+                attributes[key] = None
+                attributes[f"{key}_hours"] = None
             return
         factor, hours = result
-        attributes = self._attr_extra_state_attributes
-        if attributes.get("battery_factor") != factor:
+        if attributes.get(key) != factor:
             LOGGER.info(
-                "PwMngt: battery_factor %s measured over %d hours (was %s)",
-                factor,
-                hours,
-                attributes.get("battery_factor"),
+                "PwMngt: %s %s measured over %d hours (was %s)", key, factor, hours, attributes.get(key)
             )
-        attributes["battery_factor"] = factor
-        attributes["battery_factor_hours"] = hours
-
-    def _drop_battery_factor(self, size_changed: datetime) -> None:
-        """Issue #129: forget a battery_factor measured before the battery
-        size changed, while the hours after it are too few to measure a
-        new one -- the plans use DEFAULT_BATTERY_FACTOR meanwhile."""
-        attributes = self._attr_extra_state_attributes
-        if attributes.get("battery_factor") is None:
-            return
-        LOGGER.info(
-            "PwMngt: battery_factor %s dropped -- the battery size changed %s, "
-            "too few hours measured since",
-            attributes.get("battery_factor"),
-            dt_util.as_local(size_changed).isoformat(timespec="minutes"),
-        )
-        attributes["battery_factor"] = None
-        attributes["battery_factor_hours"] = None
+        attributes[key] = factor
+        attributes[f"{key}_hours"] = hours
 
     async def _async_check_battery_in_consumption(self, property_entity_id: str) -> None:
         """Issue #94: a Repair while the property counter looks like it

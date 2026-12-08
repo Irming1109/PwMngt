@@ -215,6 +215,14 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   hours/floors (today_sale_*), and sale_kept tells the battery card. On
   8 Dec the night cost ~1.88 kr against ~1.0 the night before, so the
   2.56/2.62 kr sale kept ~32 kWh.
+- NEW (issue #186, Claus 2026-12-08): battery_factor is a calibration for
+  the house's consumption and doesn't fit energy sold to the grid (Claus: a
+  sale cost ~1.04 kWh of SoC per kWh sold, the plan counted 0.936). The
+  sale's own kWh -- its room, extra charge (sale_target()), PV for sale,
+  the sold part of sale_floors() and #183's revision -- use
+  battery_sale_factor (measured in data/consumption_data.py, until then
+  battery_factor); the charge power per hour and the house keep
+  battery_factor.
 - NEW (issue #75, Claus 2026-11-13): the plan is made as soon as
   tomorrow's real prices are out (~13:10, the "tomorrow" sensor turning
   "on") instead of waiting for the 14:00 hourly nudge, and a planned
@@ -788,6 +796,10 @@ class BatteryChargeInputs:
     # Issue #129: kWh of SoC per kWh the house takes from the battery
     # (pv_properties.battery_factor(), was the fixed TARGET_MARGIN).
     battery_factor: float = DEFAULT_BATTERY_FACTOR
+    # Issue #186: kWh of SoC per kWh the battery sells to the grid
+    # (pv_properties.battery_sale_factor()) -- only the sale uses it; None =
+    # battery_factor.
+    battery_sale_factor: float | None = None
     # Issue #141: the highest average charge price (kr/kWh, same price
     # basis as prices_tomorrow) for a full charge before a dark day, 0 = off.
     always_charge_price: float = 0.0
@@ -1248,20 +1260,23 @@ def sale_floors(
     battery_size: float,
     sold: dict[int, float] | None = None,
     battery_factor: float = DEFAULT_BATTERY_FACTOR,
+    sale_factor: float | None = None,
 ) -> list[int]:
     """Issue #64: the SoC (%) each sale hour stops at -- what the house
     still needs from the battery in the planned hours after it (the
     covered day and evening hours) and what the later sale hours sell, on
-    top of the minimum SoC."""
+    top of the minimum SoC. Issue #186: the house's kWh at battery_factor,
+    the sold kWh at sale_factor (None = battery_factor)."""
     floors = []
     sold = sold or {}
+    sale_factor = sale_factor or battery_factor
     for hour in hours:
-        later = sum(house_kwh.get(h, 0.0) for h in covered if h > hour)
-        later += sum(energy for h, energy in sold.items() if h > hour)
+        later = sum(house_kwh.get(h, 0.0) for h in covered if h > hour) * battery_factor
+        later += sum(energy for h, energy in sold.items() if h > hour) * sale_factor
         floors.append(
             min(
                 _DAY_CHARGE_CEILING,
-                int(battery_min_soc + math.ceil(later * battery_factor / battery_size * 100)),
+                int(battery_min_soc + math.ceil(later / battery_size * 100)),
             )
         )
     return floors
@@ -1788,10 +1803,11 @@ def calculate_battery_charge_decision(
         )
         extra = charge_pool[base_hours:]
         kwh_per_charge_hour = battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / inputs.battery_factor
+        # Issue #186: what a kWh sold to the grid costs in SoC -- the
+        # house's battery_factor is a calibration for its consumption only.
+        sale_factor = inputs.battery_sale_factor or inputs.battery_factor
         sale_ceiling = max(ceiling, _SALE_CHARGE_CEILING)
-        room_kwh = (
-            max(sale_ceiling - house_target - pv_room, 0.0) / 100 * inputs.battery_size / inputs.battery_factor
-        )
+        room_kwh = max(sale_ceiling - house_target - pv_room, 0.0) / 100 * inputs.battery_size / sale_factor
         max_power_kw = (
             inputs.battery_max_charge_raw
             if inputs.battery_max_charge_raw is not None
@@ -1813,13 +1829,13 @@ def calculate_battery_charge_decision(
             direct_pv.pv_kept,
             inputs.sale_prices_tomorrow,
             inputs.battery_size,
-            inputs.battery_factor,
+            sale_factor,
         )
 
         def sale_target(grid_kwh: float) -> float:
             """The night charge target with grid_kwh charged for the sale
             -- only the grid's part is charged tonight."""
-            sale_pct = math.ceil(grid_kwh * inputs.battery_factor / inputs.battery_size * 100) if grid_kwh > 0 else 0
+            sale_pct = math.ceil(grid_kwh * sale_factor / inputs.battery_size * 100) if grid_kwh > 0 else 0
             return min(sale_ceiling, house_target + sale_pct)
 
         def last_charge_hour(grid_kwh: float) -> int:
@@ -1902,6 +1918,7 @@ def calculate_battery_charge_decision(
             inputs.battery_size,
             sold,
             inputs.battery_factor,
+            sale_factor,
         )
 
     # Issue #174: the room the direct PV would otherwise fill -- above the
@@ -2112,6 +2129,7 @@ def night_charge_chunks(
     battery_size: float,
     battery_factor: float,
     battery_max_charge: float,
+    sale_factor: float | None = None,
 ) -> list[tuple[float, float]]:
     """Issue #183: the grid charge a plan buys, as (price kr/kWh, kWh of a
     sale it stands for), dearest first -- what energy kept from today's sale
@@ -2119,12 +2137,14 @@ def night_charge_chunks(
     the charge from start_soc to charge_target, in its cheapest planned
     hours (tomorrow's, and today's own from #75/#159) -- each charges at
     most one hour's worth, and the dearest one the rest, since the charge
-    stops at the target and cheaper_hours_suffice() skips a dearer hour."""
+    stops at the target and cheaper_hours_suffice() skips a dearer hour.
+    Issue #186: the charge counted in kWh of a sale at sale_factor (None =
+    battery_factor), as sale_target() does; an hour's worth as the plan."""
     target = attributes.get("charge_target")
     start = attributes.get("start_soc")
     if target is None or start is None or battery_size <= 0 or battery_factor <= 0:
         return []
-    need = max(float(target) - float(start), 0.0) / 100 * battery_size / battery_factor
+    need = max(float(target) - float(start), 0.0) / 100 * battery_size / (sale_factor or battery_factor)
     today = prices_today_remaining or {}
     prices = [prices_tomorrow[hour] for hour in range(24) if attributes.get(f"hour_{hour}")]
     prices += [today[hour] for hour in attributes.get("today_charge_hours") or [] if hour in today]
@@ -2148,6 +2168,7 @@ def revise_today_sale(
     threshold: float,
     battery_size: float,
     battery_factor: float,
+    sale_factor: float | None = None,
 ) -> SaleRevision | None:
     """Issue #183 (Claus 2026-12-08): today's sale planned last night was
     priced against last night's charge -- once tomorrow's prices are out,
@@ -2161,9 +2182,12 @@ def revise_today_sale(
     sold as planned. An hour that would sell under _SALE_MIN_HOUR_KWH, or a
     sale earning under _SALE_MIN_PROFIT in all, is dropped (#175). Only the
     hours that haven't started; the hours after a kept kWh stop that much
-    higher. None when nothing changes or something is unknown."""
+    higher. Issue #186: the house's share of an hour at battery_factor, the
+    sold kWh at sale_factor (None = battery_factor). None when nothing
+    changes or something is unknown."""
     future = sorted(hour for hour in sale_floors if hour > now_hour)
-    if not future or not chunks or battery_size <= 0 or battery_factor <= 0:
+    sale_factor = sale_factor or battery_factor
+    if not future or not chunks or battery_size <= 0 or battery_factor <= 0 or sale_factor <= 0:
         return None
     by_hour = {entry.hour: entry for entry in path}
     sold: dict[int, float] = {}
@@ -2171,8 +2195,8 @@ def revise_today_sale(
         entry = by_hour.get(hour)
         if entry is None or hour not in sale_prices:
             return None
-        drop_kwh = (entry.soc_start - entry.soc_end) / 100 * battery_size / battery_factor
-        sold[hour] = max(drop_kwh - entry.house_kwh, 0.0)
+        drop_kwh = (entry.soc_start - entry.soc_end) / 100 * battery_size
+        sold[hour] = max((drop_kwh - entry.house_kwh * battery_factor) / sale_factor, 0.0)
 
     loss = 1 - _SALE_CHARGE_LOSS
     left = [[price, energy] for price, energy in chunks]
@@ -2211,7 +2235,7 @@ def revise_today_sale(
     floors = {hour: floor for hour, floor in sale_floors.items() if hour <= now_hour}
     raised = 0.0
     for hour in future:
-        raised += kept[hour] * battery_factor / battery_size * 100
+        raised += kept[hour] * sale_factor / battery_size * 100
         if sold[hour] - kept[hour] > 0.005:
             floors[hour] = float(min(_FULL_CHARGE_TARGET, math.ceil(sale_floors[hour] + raised - 1e-9)))
     return SaleRevision(
@@ -3084,6 +3108,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             prices_today_remaining=self._read_prices_today_remaining(),
             today=dt_util.now().strftime("%Y-%m-%d"),
             battery_factor=pv_properties.battery_factor(self.hass, self._entry),
+            battery_sale_factor=pv_properties.battery_sale_factor(self.hass, self._entry),
         )
         now = dt_util.now()
         soc_entity_id = pv_properties.battery_soc_entity_id(self.hass, self._entry)
@@ -3144,10 +3169,12 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                     inputs.battery_size,
                     inputs.battery_factor,
                     effective_max_charge(inputs.battery_max_charge_raw),
+                    inputs.battery_sale_factor,
                 ),
                 inputs.sale_price_difference,
                 inputs.battery_size,
                 inputs.battery_factor,
+                inputs.battery_sale_factor,
             )
             if revision is not None:
                 LOGGER.info(

@@ -281,15 +281,35 @@ def battery_factor(hass: HomeAssistant, entry: ConfigEntry) -> float:
     """Issue #129: kWh of SoC per kWh the house takes from the battery --
     consumption_data's measured "battery_factor", or DEFAULT_BATTERY_FACTOR
     while it has none (or one outside BATTERY_FACTOR_MIN/MAX)."""
+    return usable_factor(_consumption_data_attribute(hass, entry, "battery_factor"), DEFAULT_BATTERY_FACTOR)
+
+
+def battery_sale_factor(hass: HomeAssistant, entry: ConfigEntry) -> float:
+    """Issue #186: kWh of SoC per kWh the battery sells to the grid --
+    consumption_data's measured "battery_sale_factor", or battery_factor()
+    while it has none (or one outside BATTERY_FACTOR_MIN/MAX). Only the
+    sale uses it: battery_factor is a calibration measured on the house's
+    consumption and doesn't fit energy sent to the grid."""
+    return usable_factor(
+        _consumption_data_attribute(hass, entry, "battery_sale_factor"),
+        battery_factor(hass, entry),
+    )
+
+
+def usable_factor(value, default: float) -> float:
+    """A measured battery factor, or default when it's missing or outside
+    BATTERY_FACTOR_MIN/MAX (a measuring error)."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return value if BATTERY_FACTOR_MIN <= value <= BATTERY_FACTOR_MAX else default
+
+
+def _consumption_data_attribute(hass: HomeAssistant, entry: ConfigEntry, key: str):
     entity_id = consumption_data_entity_id(hass, entry)
     state = hass.states.get(entity_id) if entity_id else None
-    try:
-        value = float(state.attributes.get("battery_factor")) if state is not None else None
-    except (TypeError, ValueError):
-        value = None
-    if value is None or not BATTERY_FACTOR_MIN <= value <= BATTERY_FACTOR_MAX:
-        return DEFAULT_BATTERY_FACTOR
-    return value
+    return state.attributes.get(key) if state is not None else None
 
 
 def history_period_days_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
