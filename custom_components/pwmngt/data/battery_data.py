@@ -1307,10 +1307,13 @@ def calculate_battery_data(
         and inputs.sale_floors is not None
         and len(inputs.sale_hours) == len(inputs.sale_floors)
     ):
+        # Issue #183: today's sale revised by the plan for the coming night
+        # comes without a target -- the one charged for it still holds.
+        target = inputs.sale_target if inputs.sale_target is not None else sale_target
         sale_date = today
         sale_hours = [int(h) for h in inputs.sale_hours]
         sale_floors = [float(v) for v in inputs.sale_floors]
-        sale_target = inputs.sale_target if sale_hours else None
+        sale_target = target if sale_hours else None
     # Issue #155: a night charge above the ceiling, remembered for the day.
     high_charge_date = previous.high_charge_date
     high_charge_target_value = previous.high_charge_target
@@ -2495,10 +2498,25 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
 
     def _read_sale_plan(self) -> dict[str, Any]:
         """Issue #64: sale_hours/sale_floors for BatteryInputs, from Battery
-        charge status while it is "yes_today"."""
+        charge status while it is "yes_today" -- issue #183: or today's
+        sale as the plan for the coming night revised it (today_sale_*; the
+        sale_target stays what the ledger has)."""
         entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
-        if state is None or state.state != _CHARGE_STATUS_YES_TODAY:
+        if state is None:
+            return {}
+        if state.attributes.get("today_sale_date") == dt_util.now().date().isoformat():
+            hours = state.attributes.get("today_sale_hours")
+            floors = state.attributes.get("today_sale_floors")
+            if isinstance(hours, list) and isinstance(floors, list) and len(hours) == len(floors):
+                try:
+                    return {
+                        "sale_hours": [int(hour) for hour in hours],
+                        "sale_floors": [float(floor) for floor in floors],
+                    }
+                except (TypeError, ValueError):
+                    return {}
+        if state.state != _CHARGE_STATUS_YES_TODAY:
             return {}
         hours = state.attributes.get("sale_hours")
         floors = state.attributes.get("sale_floors")

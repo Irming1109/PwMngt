@@ -1171,6 +1171,9 @@ const PWM_BATTERY_TEXTS = {
       (pvKwh ? ` (${pvKwh} of it tomorrow's PV)` : "") +
       ` - expected profit about ${profit} kr`,
     saleToday: (hours) => `Today the battery sells at ${hours}`,
+    saleKept: (kwh, hours) => `Today's sale at ${hours} keeps about ${kwh} in the battery`,
+    saleKeptNote: (sale, charge) =>
+      `The sale earns ${sale} kr/kWh, but the energy saves tonight's charge at ${charge} kr/kWh - with the losses the difference is below the sale threshold`,
     pvDirect: (kwh, hours, price) =>
       `Tomorrow's PV at ${hours} (about ${kwh}) is sold straight to the grid - it sells for at least ${price} kr, more than the night charge costs`,
     pvRelease: (hours, floor) => `Today the battery uses solar power at ${hours} - down to ${floor}%`,
@@ -1296,6 +1299,9 @@ const PWM_BATTERY_TEXTS = {
       (pvKwh ? ` (heraf ${pvKwh} fra solen i morgen)` : "") +
       ` - forventet gevinst ca. ${profit} kr`,
     saleToday: (hours) => `I dag sælger batteriet kl. ${hours}`,
+    saleKept: (kwh, hours) => `Salget kl. ${hours} i dag beholder ca. ${kwh} i batteriet`,
+    saleKeptNote: (sale, charge) =>
+      `Salget giver ${sale} kr/kWh, men strømmen sparer nattens ladning til ${charge} kr/kWh - med tabet er forskellen under salgstærsklen`,
     pvDirect: (kwh, hours, price) =>
       `Solen i morgen kl. ${hours} (ca. ${kwh}) sælges direkte til nettet - den sælges for mindst ${price} kr, mere end nattens ladning koster`,
     pvRelease: (hours, floor) => `I dag bruger batteriet solstrøm kl. ${hours} - ned til ${floor} %`,
@@ -2021,6 +2027,21 @@ class PwMBatteryCard extends HTMLElement {
         this._banner("ok", sale.selling ? t.sellingNow : t.saleToday(pwmHourRanges(sale.hours)))
       );
     }
+    // Issue #183: what today's sale keeps, once tomorrow's prices showed
+    // the night charge it saves costs more than the sale earns.
+    const kept = this._saleKeptToday(status);
+    if (isAuto && kept) {
+      todayGroup.appendChild(
+        this._banner(
+          "ok",
+          t.saleKept(t.kwh(kept.kwh), pwmHourRanges(kept.hours)),
+          t.saleKeptNote(
+            kept.salePrice.toFixed(2).replace(".", t.decimal),
+            kept.chargePrice.toFixed(2).replace(".", t.decimal)
+          )
+        )
+      );
+    }
 
     // Manual control.
     const title = document.createElement("div");
@@ -2699,6 +2720,27 @@ class PwMBatteryCard extends HTMLElement {
     const selling = data.attributes.selling === true;
     if (!all.some((hour) => hour >= now) && !selling) return null;
     return { hours: all, selling };
+  }
+
+  /**
+   * Issue #183: what today's sale keeps in the battery ({kwh, hours,
+   * salePrice, chargePrice} -- the prices weighted by kWh), from Battery
+   * charge status's sale_kept -- or null when nothing is kept today or the
+   * hours are over.
+   */
+  _saleKeptToday(status) {
+    const a = status ? status.attributes : null;
+    if (!a || !Array.isArray(a.sale_kept)) return null;
+    const now = new Date();
+    const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+      now.getDate()).padStart(2, "0")}`;
+    if (a.sale_kept_date !== date) return null;
+    const entries = a.sale_kept.filter((entry) => entry && Number(entry.kwh) > 0);
+    const hours = entries.map((entry) => Number(entry.hour));
+    if (!hours.some((hour) => hour >= now.getHours())) return null;
+    const kwh = entries.reduce((sum, entry) => sum + Number(entry.kwh), 0);
+    const weighted = (key) => entries.reduce((sum, entry) => sum + Number(entry[key]) * Number(entry.kwh), 0) / kwh;
+    return { kwh, hours, salePrice: weighted("sale_price"), chargePrice: weighted("charge_price") };
   }
 
   /**

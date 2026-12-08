@@ -201,6 +201,20 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   -- it isn't worth its commands. sale_hours/sale_floors (the SoC each sale
   hour stops at -- what the house still needs after it) are carried into
   "yes_today" for data/battery_data.py, which runs the sale.
+- NEW (issue #183, Claus 2026-12-08, no Node-RED counterpart): today's
+  sale was priced against last night's charge. Every plan made once
+  tomorrow's prices are out weighs today's sale hours that haven't started
+  against keeping the energy (revise_today_sale()): what was charged for
+  them is paid either way, and a kWh kept saves the night charge it
+  replaces (night_charge_chunks(), dearest first). The cheapest sale hours
+  first, a kWh is kept while its sale price minus that charge price /
+  (1 - _SALE_CHARGE_LOSS) is below the sale threshold -- the plan's own
+  sum, and a sale costs one cycle more than keeping. What the night charge
+  doesn't need is sold as planned, and #175's minimums apply. The night is
+  then planned again from the higher SoC, Battery data takes the revised
+  hours/floors (today_sale_*), and sale_kept tells the battery card. On
+  8 Dec the night cost ~1.88 kr against ~1.0 the night before, so the
+  2.56/2.62 kr sale kept ~32 kWh.
 - NEW (issue #75, Claus 2026-11-13): the plan is made as soon as
   tomorrow's real prices are out (~13:10, the "tomorrow" sensor turning
   "on") instead of waiting for the 14:00 hourly nudge, and a planned
@@ -435,6 +449,16 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     # Issue #166: the SoC (%) expected at midnight the charge hours were
     # counted from (None = from empty).
     "start_soc",
+    # Issue #183: today's sale hours and the SoC (%) each stops at, as this
+    # run revised them (today_sale_date = today), for data/battery_data.py --
+    # None when the run changed nothing. sale_kept: what today's sale keeps
+    # in all ({"hour", "kwh", "sale_price", "charge_price"} per hour) and
+    # the day it belongs to, for the battery card.
+    "today_sale_date",
+    "today_sale_hours",
+    "today_sale_floors",
+    "sale_kept_date",
+    "sale_kept",
     # Issue #75: today's remaining hours (before 17:00) a planned charge
     # hour moved to, the date they belong to (YYYY-MM-DD), and the planned
     # hours they replaced (tomorrow's hours, for the battery card).
@@ -1402,6 +1426,51 @@ def expected_start_soc(
     protection held the battery at 48 % from 21:00, the plan counted on
     26 % at midnight, so it planned two charge hours too many for the
     house and left the sale only the dearer ones."""
+    path = expected_soc_path(
+        soc,
+        now_hour,
+        now_minute,
+        day_hourly_consumption,
+        evening_consumption,
+        late_evening_consumption,
+        battery_size,
+        battery_factor,
+        charge_hours,
+        sale_floors,
+        hold_floors,
+    )
+    if path is None:
+        return None
+    expected = path[-1].soc_end if path else soc
+    return max(battery_min_soc, expected)  # type: ignore[type-var]
+
+
+@dataclass(frozen=True)
+class SocPathHour:
+    """Issue #183: one of today's remaining hours in expected_soc_path()."""
+
+    hour: int
+    soc_start: float  # SoC (%) when the hour starts -- now, for the current hour
+    soc_end: float
+    house_kwh: float  # the house's expected use in the hour (the part left of the current one)
+
+
+def expected_soc_path(
+    soc: float | None,
+    now_hour: int,
+    now_minute: int,
+    day_hourly_consumption: list[float | None] | None,
+    evening_consumption: float | None,
+    late_evening_consumption: float | None,
+    battery_size: float,
+    battery_factor: float,
+    charge_hours: Collection[int] = (),
+    sale_floors: dict[int, float] | None = None,
+    hold_floors: dict[int, float] | None = None,
+) -> list[SocPathHour] | None:
+    """Issue #166/#183: the SoC expected hour by hour for the rest of today
+    -- see expected_start_soc(), which takes the last hour's end (no lower
+    bound here). None when something is unknown."""
     if soc is None or battery_size <= 0 or evening_consumption is None or late_evening_consumption is None:
         return None
     per_hour: dict[int, float] = {hour: evening_consumption / len(_EVENING_HOURS) for hour in _EVENING_HOURS}
@@ -1418,11 +1487,15 @@ def expected_start_soc(
     floors = sale_floors or {}
     holds = hold_floors or {}
     expected = soc
+    path: list[SocPathHour] = []
     for hour in sorted(set(per_hour) | set(floors)):
-        if hour < now_hour or hour in charge_hours:
+        if hour < now_hour:
             continue
         before = expected
         kwh = per_hour.get(hour, 0.0) * (left if hour == now_hour else 1)
+        if hour in charge_hours:
+            path.append(SocPathHour(hour, before, before, kwh))
+            continue
         expected -= kwh * battery_factor / battery_size * 100
         if hour in floors:
             expected = min(expected, floors[hour])
@@ -1430,7 +1503,8 @@ def expected_start_soc(
             # Held at the floor -- but a battery already below it doesn't
             # rise by itself.
             expected = max(expected, min(before, holds[hour]))
-    return max(battery_min_soc, expected)
+        path.append(SocPathHour(hour, before, expected, kwh))
+    return path
 
 
 def charge_hours_needed(target_pct: float, battery_size: float, battery_max_charge: float) -> int:
@@ -2011,6 +2085,148 @@ def plan_with_today_charge(
             break
         counted = chosen
     return first  # type: ignore[return-value]
+
+
+@dataclass(frozen=True)
+class KeptSale:
+    """Issue #183: what one of today's sale hours no longer sells."""
+
+    hour: int
+    kwh: float  # kWh kept in the battery instead of sold
+    sale_price: float  # what the hour sells for (kr/kWh)
+    charge_price: float  # the night charge it replaces (kr/kWh, average)
+
+
+@dataclass(frozen=True)
+class SaleRevision:
+    """Issue #183: today's sale after revise_today_sale()."""
+
+    floors: dict[int, float]  # today's sale hours left -> the SoC (%) each stops at
+    kept: list[KeptSale]
+
+
+def night_charge_chunks(
+    attributes: dict[str, Any],
+    prices_tomorrow: list[float],
+    prices_today_remaining: dict[int, float] | None,
+    battery_size: float,
+    battery_factor: float,
+    battery_max_charge: float,
+) -> list[tuple[float, float]]:
+    """Issue #183: the grid charge a plan buys, as (price kr/kWh, kWh of a
+    sale it stands for), dearest first -- what energy kept from today's sale
+    saves first. The plan's own units (sale_target(), kwh_per_charge_hour):
+    the charge from start_soc to charge_target, in its cheapest planned
+    hours (tomorrow's, and today's own from #75/#159) -- each charges at
+    most one hour's worth, and the dearest one the rest, since the charge
+    stops at the target and cheaper_hours_suffice() skips a dearer hour."""
+    target = attributes.get("charge_target")
+    start = attributes.get("start_soc")
+    if target is None or start is None or battery_size <= 0 or battery_factor <= 0:
+        return []
+    need = max(float(target) - float(start), 0.0) / 100 * battery_size / battery_factor
+    today = prices_today_remaining or {}
+    prices = [prices_tomorrow[hour] for hour in range(24) if attributes.get(f"hour_{hour}")]
+    prices += [today[hour] for hour in attributes.get("today_charge_hours") or [] if hour in today]
+    per_hour = battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / battery_factor
+    chunks: list[tuple[float, float]] = []
+    for price in sorted(prices):
+        if need <= 0.005:
+            break
+        energy = min(per_hour, need)
+        chunks.append((price, energy))
+        need -= energy
+    return sorted(chunks, key=lambda chunk: -chunk[0])
+
+
+def revise_today_sale(
+    sale_floors: dict[int, float],
+    now_hour: int,
+    path: list[SocPathHour],
+    sale_prices: dict[int, float],
+    chunks: list[tuple[float, float]],
+    threshold: float,
+    battery_size: float,
+    battery_factor: float,
+) -> SaleRevision | None:
+    """Issue #183 (Claus 2026-12-08): today's sale planned last night was
+    priced against last night's charge -- once tomorrow's prices are out,
+    selling now is weighed against keeping the energy instead. What was
+    charged for it is paid either way; a kWh kept saves the night charge
+    it replaces (chunks, dearest first, night_charge_chunks()). So the
+    cheapest sale hours first, a kWh is kept while its sale price minus
+    that charge price / (1 - _SALE_CHARGE_LOSS) -- the plan's own sum
+    (plan_sale()) -- is below the sale threshold: a sale costs one cycle
+    more than keeping the energy. What the night charge doesn't need is
+    sold as planned. An hour that would sell under _SALE_MIN_HOUR_KWH, or a
+    sale earning under _SALE_MIN_PROFIT in all, is dropped (#175). Only the
+    hours that haven't started; the hours after a kept kWh stop that much
+    higher. None when nothing changes or something is unknown."""
+    future = sorted(hour for hour in sale_floors if hour > now_hour)
+    if not future or not chunks or battery_size <= 0 or battery_factor <= 0:
+        return None
+    by_hour = {entry.hour: entry for entry in path}
+    sold: dict[int, float] = {}
+    for hour in future:
+        entry = by_hour.get(hour)
+        if entry is None or hour not in sale_prices:
+            return None
+        drop_kwh = (entry.soc_start - entry.soc_end) / 100 * battery_size / battery_factor
+        sold[hour] = max(drop_kwh - entry.house_kwh, 0.0)
+
+    loss = 1 - _SALE_CHARGE_LOSS
+    left = [[price, energy] for price, energy in chunks]
+    kept: dict[int, float] = {hour: 0.0 for hour in future}
+    kept_cost: dict[int, float] = {hour: 0.0 for hour in future}
+    profit = 0.0
+    index = 0
+    # The cheapest sale against the dearest charge first -- once a pair
+    # passes, every later one does too (dearer sale, cheaper charge).
+    for hour in sorted(future, key=lambda h: (sale_prices[h], -h)):
+        energy = sold[hour]
+        while energy > 0.005:
+            if index >= len(left):
+                profit += energy * threshold  # nothing to replace: sold as planned
+                break
+            price, chunk = left[index]
+            take = min(energy, chunk)
+            margin = sale_prices[hour] - price / loss
+            if margin < threshold:
+                kept[hour] += take
+                kept_cost[hour] += take * price
+            else:
+                profit += take * margin
+            energy -= take
+            left[index][1] -= take
+            if left[index][1] <= 0.005:
+                index += 1
+    if not any(kwh > 0.005 for kwh in kept.values()):
+        return None
+    for hour in future:
+        if 0.005 < kept[hour] and sold[hour] - kept[hour] < _SALE_MIN_HOUR_KWH:
+            kept[hour] = sold[hour]
+    if profit < _SALE_MIN_PROFIT:
+        kept = dict(sold)
+
+    floors = {hour: floor for hour, floor in sale_floors.items() if hour <= now_hour}
+    raised = 0.0
+    for hour in future:
+        raised += kept[hour] * battery_factor / battery_size * 100
+        if sold[hour] - kept[hour] > 0.005:
+            floors[hour] = float(min(_FULL_CHARGE_TARGET, math.ceil(sale_floors[hour] + raised - 1e-9)))
+    return SaleRevision(
+        floors=floors,
+        kept=[
+            KeptSale(
+                hour=hour,
+                kwh=round(kept[hour], 2),
+                sale_price=round(sale_prices[hour], 2),
+                charge_price=round(kept_cost[hour] / kept[hour], 2) if kept_cost[hour] > 0 else 0.0,
+            )
+            for hour in future
+            if kept[hour] > 0.005
+        ],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2874,16 +3090,20 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         soc = read_float_state(self.hass.states.get(soc_entity_id)) if soc_entity_id else None
         sale_floors = self._read_today_sale_floors()
         hold_floors = self._read_today_hold_floors(now)
+        evening = (
+            inputs.evening_consumption_adjusted
+            if inputs.evening_consumption_adjusted is not None
+            else inputs.evening_consumption
+        )
 
         def start_soc_for(charge_hours: frozenset[int]) -> float | None:
+            # Reads sale_floors when called -- issue #183 revises them below.
             return expected_start_soc(
                 soc,
                 now.hour,
                 now.minute,
                 inputs.day_hourly_consumption,
-                inputs.evening_consumption_adjusted
-                if inputs.evening_consumption_adjusted is not None
-                else inputs.evening_consumption,
+                evening,
                 inputs.late_evening_consumption,
                 inputs.battery_size,
                 inputs.battery_factor,
@@ -2894,6 +3114,49 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             )
 
         status, attributes = plan_with_today_charge(inputs, start_soc_for)
+        revision: SaleRevision | None = None
+        if manual is None and status == _STATUS_YES_TOMORROW and sale_floors:
+            # Issue #183: keep what today's sale would sell for less than
+            # the night charge it saves -- then plan the night again from
+            # the higher SoC.
+            path = expected_soc_path(
+                soc,
+                now.hour,
+                now.minute,
+                inputs.day_hourly_consumption,
+                evening,
+                inputs.late_evening_consumption,
+                inputs.battery_size,
+                inputs.battery_factor,
+                frozenset(attributes.get("today_charge_hours") or []),
+                sale_floors,
+                hold_floors,
+            )
+            revision = revise_today_sale(
+                sale_floors,
+                now.hour,
+                path or [],
+                hub_properties.sale_prices_today(self.hass, inputs.today),
+                night_charge_chunks(
+                    attributes,
+                    inputs.prices_tomorrow,
+                    inputs.prices_today_remaining,
+                    inputs.battery_size,
+                    inputs.battery_factor,
+                    effective_max_charge(inputs.battery_max_charge_raw),
+                ),
+                inputs.sale_price_difference,
+                inputs.battery_size,
+                inputs.battery_factor,
+            )
+            if revision is not None:
+                LOGGER.info(
+                    "PwMngt: today's sale keeps %s -- the night charge it saves costs more than the sale earns",
+                    ", ".join(f"{kept.kwh} kWh at {kept.hour}:00" for kept in revision.kept),
+                )
+                sale_floors = revision.floors
+                status, attributes = plan_with_today_charge(inputs, start_soc_for)
+        self._apply_sale_revision(attributes, revision, inputs.today)
         if manual is not None:
             # Issue #105: the automation's own plan stays as the snapshot
             # "reset" goes back to, and as what the card says it would do.
@@ -2922,6 +3185,39 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self._attr_native_value = status
         self._attr_extra_state_attributes = attributes
         self.async_write_ha_state()
+
+    def _apply_sale_revision(
+        self, attributes: dict[str, Any], revision: SaleRevision | None, today: str
+    ) -> None:
+        """Issue #183: today_sale_* -- today's sale hours and floors as this
+        run revised them, for data/battery_data.py (None when this run
+        changed nothing: Battery data keeps what it has) -- and sale_kept,
+        what today's sale keeps in all, for the battery card."""
+        previous = self._attr_extra_state_attributes or {}
+        kept = list(previous.get("sale_kept") or []) if previous.get("sale_kept_date") == today else []
+        attributes["today_sale_date"] = None
+        attributes["today_sale_hours"] = None
+        attributes["today_sale_floors"] = None
+        if revision is not None:
+            hours = sorted(revision.floors)
+            attributes["today_sale_date"] = today
+            attributes["today_sale_hours"] = hours
+            attributes["today_sale_floors"] = [revision.floors[hour] for hour in hours]
+            merged = {int(entry["hour"]): dict(entry) for entry in kept if isinstance(entry, dict)}
+            for item in revision.kept:
+                entry = merged.get(item.hour)
+                if entry is None:
+                    merged[item.hour] = {
+                        "hour": item.hour,
+                        "kwh": item.kwh,
+                        "sale_price": item.sale_price,
+                        "charge_price": item.charge_price,
+                    }
+                else:
+                    entry["kwh"] = round(float(entry.get("kwh") or 0.0) + item.kwh, 2)
+            kept = [merged[hour] for hour in sorted(merged)]
+        attributes["sale_kept_date"] = today if kept else None
+        attributes["sale_kept"] = kept or None
 
     # -- input readers (Node-RED fallback when missing/unknown) ----------
 
