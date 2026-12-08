@@ -86,7 +86,10 @@ Deliberate differences from Node-RED (Claus, 2026-11-03):
 - battery_sale_factor (issue #186): kWh of SoC per kWh sold to the grid,
   measured in the hours the battery sold (grid below -0.1 kW, little PV,
   no grid charge): (SoC drop - the house's share at battery_factor) / kWh
-  sold. battery_factor is a calibration for the house's consumption and
+  sold. The house's share is its counter plus the inverter's normal own
+  use per hour -- the extra own use while selling at full power is the
+  sale's own loss (0.5.85 took the hour's own use off: 0.908 instead of
+  ~1.0). battery_factor is a calibration for the house's consumption and
   doesn't fit energy sent to the grid (Claus 2026-12-08: a sale cost ~1.04
   kWh of SoC per kWh sold, the plan counted 0.936). Needs at least
   _SALE_FACTOR_MIN_HOURS hours and a quarter of the battery sold; until
@@ -598,14 +601,7 @@ def calculate_battery_factor(
     BATTERY_FACTOR_MIN/MAX (a measuring error rather than the battery)."""
     if battery_size <= 0:
         return None
-    used = [
-        hour
-        for hour in hours
-        if hour.battery_kw >= _FACTOR_MIN_BATTERY_KW
-        and hour.pv_kw <= _FACTOR_MAX_PV_KW
-        and hour.grid >= -_FACTOR_MAX_EXPORT_KW
-        and hour.grid_charge < _GRID_CHARGE_HOUR_KWH
-    ]
+    used = _house_only_hours(hours)
     soc_kwh = sum(hour.soc_drop for hour in used) / 100 * battery_size
     house_kwh = sum(hour.consumption + hour.own_use - max(hour.grid, 0.0) for hour in used)
     if len(used) < _FACTOR_MIN_HOURS or house_kwh < battery_size or soc_kwh <= 0:
@@ -622,13 +618,26 @@ def calculate_battery_factor(
     return factor, len(used)
 
 
+def _house_only_hours(hours: list[FactorHour]) -> list[FactorHour]:
+    """Issues #129/#184: the hours only the battery covered the house --
+    discharging, little PV, no sale to the grid and no grid charge."""
+    return [
+        hour
+        for hour in hours
+        if hour.battery_kw >= _FACTOR_MIN_BATTERY_KW
+        and hour.pv_kw <= _FACTOR_MAX_PV_KW
+        and hour.grid >= -_FACTOR_MAX_EXPORT_KW
+        and hour.grid_charge < _GRID_CHARGE_HOUR_KWH
+    ]
+
+
 def calculate_battery_sale_factor(
     hours: list[FactorHour], battery_size: float, battery_factor: float
 ) -> tuple[float, int] | None:
     """Issue #186: (battery_sale_factor, hours measured) -- the SoC energy
     a kWh sold to the grid costs, in the hours the battery sold (no PV, no
-    grid charge). The house's share of the SoC drop is taken off at
-    battery_factor -- the plans count a sale hour the same way: the kWh
+    grid charge). The house's share of the SoC drop (its counter plus the
+    normal own use per hour) is taken off at battery_factor -- the plans count a sale hour the same way: the kWh
     sold times this factor plus the house's kWh times battery_factor. So
     the factor holds the losses of selling at full power, which the
     house's own calibration doesn't. None while too little is sold or the
@@ -645,8 +654,16 @@ def calculate_battery_sale_factor(
     ]
     sold = sum(-hour.grid for hour in used)
     soc_kwh = sum(hour.soc_drop for hour in used) / 100 * battery_size
-    # House + own use, as battery_factor is measured on and the plans count.
-    house_kwh = sum(hour.consumption + hour.own_use for hour in used)
+    # The house's share: its counter plus the inverter's normal own use per
+    # hour (from the hours only the battery covered the house) -- what the
+    # plans count for a sale hour's house. The own use above it in a sale
+    # hour is the inverter's loss of selling at full power (Claus
+    # 2026-12-08: 1.2-1.6 kWh an hour against ~0.3) and belongs to the sale.
+    house_hours = _house_only_hours(hours)
+    normal_own = (
+        sum(hour.own_use for hour in house_hours) / len(house_hours) if house_hours else 0.0
+    )
+    house_kwh = sum(hour.consumption + min(hour.own_use, normal_own) for hour in used)
     if len(used) < _SALE_FACTOR_MIN_HOURS or sold < battery_size * _SALE_FACTOR_MIN_SHARE:
         return None
     factor = round((soc_kwh - house_kwh * battery_factor) / sold, 3)
