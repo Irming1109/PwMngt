@@ -75,7 +75,8 @@ Deliberate differences from Node-RED (Claus, 2026-11-03):
   set against Solcast's forecast for the PV surplus.
 - battery_factor (issue #129): kWh of SoC the battery loses per kWh of
   the above (house + own use - grid) in the hours only the battery
-  covered the house, over the last _FACTOR_DAYS days -- the measured
+  covered the house (not the hours it sold to the grid, issue #184), over
+  the last _FACTOR_DAYS days -- the measured
   replacement of the fixed 7 % (TARGET_MARGIN), see
   pv_properties.battery_factor(). Measured against the same counters the
   plans use, so a house counter that does count the inverter after all
@@ -542,12 +543,16 @@ _GRID_CHARGE_HOUR_KWH = 0.1
 # SoC's state history reaches Recorder's purge_keep_days, 10 by default),
 # in hours the battery discharged at least _FACTOR_MIN_BATTERY_KW while
 # PV gave at most _FACTOR_MAX_PV_KW and the battery wasn't grid charged.
-# It needs at least _FACTOR_MIN_HOURS of them, holding a battery's full
-# size or more in all -- a few hours of a whole-percent SoC are too
+# Issue #184: nor an hour the grid took more than _FACTOR_MAX_EXPORT_KW on
+# average -- a sale (#64): what the battery sold is in its SoC drop but
+# not in what the house took, so 4 sale hours lifted a factor of 0.94 to
+# 1.22. It needs at least _FACTOR_MIN_HOURS of them, holding a battery's
+# full size or more in all -- a few hours of a whole-percent SoC are too
 # coarse.
 _FACTOR_DAYS = 10
 _FACTOR_MIN_BATTERY_KW = 0.3
 _FACTOR_MAX_PV_KW = 0.05
+_FACTOR_MAX_EXPORT_KW = 0.1
 _FACTOR_MIN_HOURS = 12
 
 
@@ -559,7 +564,7 @@ class FactorHour:
     soc_drop: float  # SoC points at the hour's start minus its end
     consumption: float  # the house counter's change
     own_use: float  # the inverter's own use
-    grid: float  # bought from the grid
+    grid: float  # the grid's mean, positive = bought, negative = sold
     battery_kw: float  # positive = discharging
     pv_kw: float
     grid_charge: float  # the battery's grid-charge counter's change
@@ -570,7 +575,8 @@ def calculate_battery_factor(
 ) -> tuple[float, int] | None:
     """Issue #129: (battery_factor, hours measured) -- the SoC energy the
     battery lost over what the house took from it (house counter + own
-    use - grid) in the hours only the battery covered the house. None
+    use - grid) in the hours only the battery covered the house -- not
+    the hours it sold to the grid (issue #184). None
     while too little is measured or the result is outside
     BATTERY_FACTOR_MIN/MAX (a measuring error rather than the battery)."""
     if battery_size <= 0:
@@ -580,6 +586,7 @@ def calculate_battery_factor(
         for hour in hours
         if hour.battery_kw >= _FACTOR_MIN_BATTERY_KW
         and hour.pv_kw <= _FACTOR_MAX_PV_KW
+        and hour.grid >= -_FACTOR_MAX_EXPORT_KW
         and hour.grid_charge < _GRID_CHARGE_HOUR_KWH
     ]
     soc_kwh = sum(hour.soc_drop for hour in used) / 100 * battery_size
