@@ -376,12 +376,15 @@ _MANUAL_ATTRIBUTES = (
 )
 
 PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
-    # Issue #187: the evening hours 17-23 the plan covers from the battery
-    # today (the covered_hours that midnight carried into "yes_today"),
-    # and that day -- kept when the next plan is made, so battery_hold's
-    # house floor for the tenants knows them all evening.
+    # Issue #187: today's grid charged plan -- set at midnight when last
+    # night's plan charges from the grid ("yes_tomorrow" -> "yes_today"):
+    # that day, the evening hours 17-23 (covered_hours) and the daytime
+    # hours 06-16 (day_hours) it covers from the battery. Kept when the
+    # charge ends and when the next plan is made, so battery_hold covers
+    # the tenants only in those hours, and only on such a day.
     "today_covered_date",
     "today_covered_hours",
+    "today_day_hours",
     # Average price (kr/kWh) of the cheapest hours picked for grid
     # charging, and of the most expensive evening hours they're compared
     # against. Old: "gns_billigste_timer" / "gns_dyreste_timer".
@@ -556,6 +559,7 @@ _RUNTIME_ATTRIBUTES = (
     "last_charge",
     "today_covered_date",
     "today_covered_hours",
+    "today_day_hours",
 )
 
 # battery_command (select.py) options meaning tonight's grid charge is
@@ -2736,9 +2740,10 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             self._attr_native_value or _STATUS_NOT_CALCULATED, self._attr_extra_state_attributes
         )
         if status == _STATUS_YES_TODAY and self._attr_native_value == _STATUS_YES_TOMORROW:
-            # Issue #187: last evening's covered hours are today's now.
+            # Issue #187: last evening's grid charged plan is today's now.
             attributes["today_covered_date"] = dt_util.now().date().isoformat()
             attributes["today_covered_hours"] = list(attributes.get("covered_hours") or [])
+            attributes["today_day_hours"] = list(attributes.get("day_hours") or [])
         if status != self._attr_native_value:
             self._attr_native_value = status
             self._attr_extra_state_attributes = attributes
@@ -2969,6 +2974,9 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             key: None for key in PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES
         }
         self._attr_extra_state_attributes["last_charge"] = last_charge
+        # Issue #187: the charge ended, but the day it was for goes on.
+        for key in ("today_covered_date", "today_covered_hours", "today_day_hours"):
+            self._attr_extra_state_attributes[key] = attributes.get(key)
         self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -3339,6 +3347,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             # Issue #187: today's covered hours outlive tomorrow's plan.
             attributes["today_covered_date"] = inputs.today
             attributes["today_covered_hours"] = previous.get("today_covered_hours")
+            attributes["today_day_hours"] = previous.get("today_day_hours")
         if previous.get("today_charge_date") == attributes.get("today_charge_date") is not None:
             # Issue #168: a re-plan the same evening keeps the hours already
             # skipped.

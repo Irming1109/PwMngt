@@ -352,9 +352,35 @@ _TENANTS_START_SECONDS = 120
 _TENANTS_STOP_W = 150.0
 _TENANTS_STOP_SECONDS = 15 * 60
 _TENANTS_FLOOR_HYSTERESIS = 2.0
-# Issue #187: the evening hours the battery always covers (#50), when
-# today's plan doesn't say which (no plan last night, or reset since).
+# Issue #187: the evening hours the battery always covers (#50) -- the
+# house's floor while "Prioritize tenants" covers them on a day without
+# a grid charged plan.
 _TENANTS_DEFAULT_COVERED_HOURS = (17, 18, 19, 20)
+
+
+@dataclass
+class TenantsDay:
+    """Issue #187: today's grid charged plan (Battery charge status's
+    today_* attributes) -- the evening and daytime hours it covers from
+    the battery."""
+
+    covered_hours: list[int]
+    day_hours: list[int]
+
+
+def tenants_allowed(hour: int, day: TenantsDay | None, prioritize: bool) -> bool:
+    """Issue #187 (Claus 2026-12-10): the battery covers the tenants as
+    the grid charge it was charged with for them -- only on a day whose
+    night charged from the grid, and only in the hours that plan covers
+    from the battery (day_hours, covered_hours). A day without a grid
+    charge leaves the PV in the battery for the house. "Prioritize
+    tenants" (his own automation outside PwMngt) allows it at any hour.
+    The house's floor applies either way."""
+    if prioritize:
+        return True
+    if day is None:
+        return False
+    return hour in day.covered_hours or hour in day.day_hours
 # The power never goes above the house plus the tenants plus this, so a
 # main meter that lags can't make the battery export.
 _TENANTS_CAP_MARGIN_W = 300.0
@@ -1269,19 +1295,25 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
         )
 
     def _read_tenants(self, limit: float | None) -> dict[str, Any]:
-        """Issue #187: the tenants' inputs -- nothing while the switch is off."""
+        """Issue #187: the tenants' inputs -- nothing while the switch is
+        off, or outside the hours tenants_allowed() gives them."""
         if limit is None or not pv_properties.tenants_cover_on(self.hass, self._entry):
+            return {}
+        now = dt_util.now()
+        day = self._tenants_day(now)
+        if not tenants_allowed(
+            now.hour, day, pv_properties.sell_override_on(self.hass, self._entry)
+        ):
             return {}
         house_hourly = self._house_hourly_kwh()
         if house_hourly is None:
             return {}
-        now = dt_util.now()
         floor = tenants_house_floor(
             limit,
             now.hour,
             now.minute,
             house_hourly,
-            self._today_covered_hours(now),
+            day.covered_hours if day is not None else list(_TENANTS_DEFAULT_COVERED_HOURS),
             self._next_charge_hour(now.hour),
             pv_properties.battery_min_soc(self.hass, self._entry),
             self._read(pv_properties.battery_size_entity_id(self.hass, self._entry)) or 0.0,
@@ -1323,20 +1355,22 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
         hourly.update({hour: max(night - evening - late, 0.0) / 6 for hour in range(0, 6)})
         return hourly
 
-    def _today_covered_hours(self, now) -> list[int]:
-        """Issue #187: the evening hours today's plan covers from the
-        battery (Battery charge status's today_covered_hours), else
-        _TENANTS_DEFAULT_COVERED_HOURS."""
+    def _tenants_day(self, now) -> TenantsDay | None:
+        """Issue #187: today's grid charged plan from Battery charge
+        status, or None when last night didn't charge from the grid."""
         entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
-        if state is not None and state.attributes.get("today_covered_date") == now.date().isoformat():
-            hours = state.attributes.get("today_covered_hours")
-            if isinstance(hours, list):
-                try:
-                    return [int(h) for h in hours]
-                except (TypeError, ValueError):
-                    pass
-        return list(_TENANTS_DEFAULT_COVERED_HOURS)
+        if state is None or state.attributes.get("today_covered_date") != now.date().isoformat():
+            return None
+
+        def hours(key: str) -> list[int]:
+            value = state.attributes.get(key)
+            try:
+                return [int(h) for h in value] if isinstance(value, list) else []
+            except (TypeError, ValueError):
+                return []
+
+        return TenantsDay(hours("today_covered_hours"), hours("today_day_hours"))
 
     def _next_charge_hour(self, hour: int) -> int | None:
         """Issue #187: the next planned grid charge hour before 06:00 --
