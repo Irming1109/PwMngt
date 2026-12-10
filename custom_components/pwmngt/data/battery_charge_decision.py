@@ -851,10 +851,15 @@ def evening_hour_consumption(inputs: BatteryChargeInputs) -> dict[int, float]:
     )
 
 
-# Issue #187 (Claus 2026-12-10): until the tenants' profile is measured,
-# the plan keeps this many SoC points for them, spread evenly over the
-# hours 06-24 the battery may cover them in.
+# Issue #187 (Claus 2026-12-10): until a few hours of the tenants are
+# measured (tenants_profile.py's preliminary day), the plan keeps this
+# many SoC points for them, spread evenly over the hours 06-24 the
+# battery may cover them in.
 TENANTS_FALLBACK_POINTS = 10.0
+# Issue #187: tenants_source on the plan -- besides pv_properties'
+# "profile"/"preliminary": nothing measured yet, or left out of the plan.
+TENANTS_SOURCE_FALLBACK = "fallback"
+TENANTS_SOURCE_LEFT_OUT = "left_out"
 _TENANTS_FALLBACK_HOURS = range(6, 24)
 # Issue #187: tenants using more than this times the house are taken for
 # a wrong meter, not tenants.
@@ -865,8 +870,9 @@ def tenants_hourly_kwh(
     tenants: list[float] | None, battery_size: float, battery_factor: float
 ) -> list[float]:
     """Issue #187: the tenants' kWh for each hour 00-23 the plan counts
-    with -- the profile's, or TENANTS_FALLBACK_POINTS of the battery
-    spread over _TENANTS_FALLBACK_HOURS while it is too thin (None)."""
+    with -- the profile's or preliminary day's, or TENANTS_FALLBACK_POINTS
+    of the battery spread over _TENANTS_FALLBACK_HOURS while nothing is
+    measured (None)."""
     if tenants is not None and len(tenants) == 24:
         return [max(0.0, float(value)) for value in tenants]
     if battery_size <= 0:
@@ -878,14 +884,16 @@ def tenants_hourly_kwh(
     return [per_hour if hour in _TENANTS_FALLBACK_HOURS else 0.0 for hour in range(24)]
 
 
-def add_tenants(inputs: "BatteryChargeInputs", tenants: list[float] | None) -> "BatteryChargeInputs":
+def add_tenants(
+    inputs: "BatteryChargeInputs", hourly: list[float]
+) -> "BatteryChargeInputs | None":
     """Issue #187: the consumption the plan counts with, plus the tenants'
-    (tenants_hourly_kwh()) -- the night charge, the day and evening hours
-    and the sale then make room for them, in every hour the battery
-    covers the house. Only the plan: battery_data's floors (the house's
-    reserve) keep their own, house-only averages. Averages that are
-    unknown (None) stay unknown."""
-    hourly = tenants_hourly_kwh(tenants, inputs.battery_size, inputs.battery_factor)
+    kWh for each hour 00-23 (tenants_hourly_kwh()) -- the night charge,
+    the day and evening hours and the sale then make room for them, in
+    every hour the battery covers the house. Only the plan: battery_data's
+    floors (the house's reserve) keep their own, house-only averages.
+    Averages that are unknown (None) stay unknown. None when the tenants
+    are left out (more than _TENANTS_MAX_HOUSE_RATIO x the house)."""
     house = sum(value or 0.0 for value in inputs.day_hourly_consumption or []) + (
         inputs.night_consumption or 0.0
     )
@@ -899,7 +907,7 @@ def add_tenants(inputs: "BatteryChargeInputs", tenants: list[float] | None) -> "
             _TENANTS_MAX_HOUSE_RATIO,
             house,
         )
-        return inputs
+        return None
 
     def plus(value: float | None, hours) -> float | None:
         return None if value is None else round(value + sum(hourly[h] for h in hours), 3)
@@ -3182,38 +3190,59 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             battery_factor=pv_properties.battery_factor(self.hass, self._entry),
             battery_sale_factor=pv_properties.battery_sale_factor(self.hass, self._entry),
         )
+        house_inputs = inputs
+        tenants_hourly: list[float] | None = None
+        tenants_source: str | None = None
         if pv_properties.tenants_cover_on(self.hass, self._entry):
             # Issue #187: plan for the tenants as well.
-            inputs = add_tenants(
-                inputs, pv_properties.tenants_expected_kwh(self.hass, self._entry, tomorrow=True)
+            expected, tenants_source = pv_properties.tenants_expected_kwh(
+                self.hass, self._entry, tomorrow=True
             )
+            tenants_hourly = tenants_hourly_kwh(
+                expected, inputs.battery_size, inputs.battery_factor
+            )
+            with_tenants = add_tenants(inputs, tenants_hourly)
+            if with_tenants is None:
+                tenants_source = TENANTS_SOURCE_LEFT_OUT
+            else:
+                inputs = with_tenants
+                tenants_source = tenants_source or TENANTS_SOURCE_FALLBACK
         now = dt_util.now()
         soc_entity_id = pv_properties.battery_soc_entity_id(self.hass, self._entry)
         soc = read_float_state(self.hass.states.get(soc_entity_id)) if soc_entity_id else None
         sale_floors = self._read_today_sale_floors()
         hold_floors = self._read_today_hold_floors(now)
-        evening = (
-            inputs.evening_consumption_adjusted
-            if inputs.evening_consumption_adjusted is not None
-            else inputs.evening_consumption
-        )
 
-        def start_soc_for(charge_hours: frozenset[int]) -> float | None:
-            # Reads sale_floors when called -- issue #183 revises them below.
-            return expected_start_soc(
-                soc,
-                now.hour,
-                now.minute,
-                inputs.day_hourly_consumption,
-                evening,
-                inputs.late_evening_consumption,
-                inputs.battery_size,
-                inputs.battery_factor,
-                inputs.battery_min_soc,
-                charge_hours,
-                sale_floors,
-                hold_floors,
+        def evening_of(plan_inputs: BatteryChargeInputs) -> float | None:
+            return (
+                plan_inputs.evening_consumption_adjusted
+                if plan_inputs.evening_consumption_adjusted is not None
+                else plan_inputs.evening_consumption
             )
+
+        evening = evening_of(inputs)
+
+        def start_soc_with(plan_inputs: BatteryChargeInputs):
+            def start_soc_for(charge_hours: frozenset[int]) -> float | None:
+                # Reads sale_floors when called -- issue #183 revises them below.
+                return expected_start_soc(
+                    soc,
+                    now.hour,
+                    now.minute,
+                    plan_inputs.day_hourly_consumption,
+                    evening_of(plan_inputs),
+                    plan_inputs.late_evening_consumption,
+                    plan_inputs.battery_size,
+                    plan_inputs.battery_factor,
+                    plan_inputs.battery_min_soc,
+                    charge_hours,
+                    sale_floors,
+                    hold_floors,
+                )
+
+            return start_soc_for
+
+        start_soc_for = start_soc_with(inputs)
 
         status, attributes = plan_with_today_charge(inputs, start_soc_for)
         revision: SaleRevision | None = None
@@ -3261,6 +3290,15 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 sale_floors = revision.floors
                 status, attributes = plan_with_today_charge(inputs, start_soc_for)
         self._apply_sale_revision(attributes, revision, inputs.today)
+        tenants_attributes = self._tenants_attributes(
+            status,
+            attributes,
+            house_inputs,
+            start_soc_with(house_inputs),
+            tenants_hourly,
+            tenants_source,
+        )
+        attributes.update(tenants_attributes)
         if manual is not None:
             # Issue #105: the automation's own plan stays as the snapshot
             # "reset" goes back to, and as what the card says it would do.
@@ -3269,6 +3307,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             status, attributes = plan_with_today_charge(
                 replace(inputs, manual_target=float(manual["target"])), start_soc_for
             )
+            attributes.update(tenants_attributes)
             attributes.update(
                 {
                     "manual_target": float(manual["target"]),
@@ -3289,6 +3328,51 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self._attr_native_value = status
         self._attr_extra_state_attributes = attributes
         self.async_write_ha_state()
+
+    def _tenants_attributes(
+        self,
+        status: str,
+        attributes: dict[str, Any],
+        house_inputs: BatteryChargeInputs,
+        house_start_soc_for: Callable[[frozenset[int]], float | None],
+        tenants_hourly: list[float] | None,
+        tenants_source: str | None,
+    ) -> dict[str, Any]:
+        """Issue #187: what the automation's plan charges extra tonight for
+        the tenants, for the battery card -- tenants_soc (points of the
+        charge target) and tenants_kwh, by planning once more for the house
+        alone; tenants_expected_kwh, the tenants' kWh tomorrow the plan
+        counted with, and tenants_source (TENANTS_SOURCE_*). All None while
+        "Cover tenants from battery" is off. A sale and a full charge can
+        change with the tenants too, so this is the charge target's
+        difference, not only the tenants' own hours."""
+        result: dict[str, Any] = {
+            "tenants_source": tenants_source,
+            "tenants_expected_kwh": None,
+            "tenants_soc": None,
+            "tenants_kwh": None,
+        }
+        if tenants_source is None:
+            return result
+        if tenants_hourly is not None:
+            result["tenants_expected_kwh"] = round(sum(tenants_hourly), 1)
+        if tenants_source == TENANTS_SOURCE_LEFT_OUT:
+            return result
+        try:
+            house_status, house_attributes = plan_with_today_charge(
+                house_inputs, house_start_soc_for
+            )
+        except Exception:  # noqa: BLE001 -- only for the card, never the plan
+            LOGGER.exception("PwMngt: could not plan without the tenants")
+            return result
+        extra = max(
+            0.0,
+            auto_charge_target(status, attributes)
+            - auto_charge_target(house_status, house_attributes),
+        )
+        result["tenants_soc"] = round(extra)
+        result["tenants_kwh"] = round(extra / 100 * house_inputs.battery_size, 1)
+        return result
 
     def _apply_sale_revision(
         self, attributes: dict[str, Any], revision: SaleRevision | None, today: str

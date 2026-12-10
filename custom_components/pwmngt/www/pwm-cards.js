@@ -1223,6 +1223,14 @@ const PWM_BATTERY_TEXTS = {
     editTonight: "Choose tonight's charge",
     // Tomorrow is a dark day: the automation charges up to 100 %.
     darkDay: "Very little sun tomorrow - so up to 100% instead of 95%",
+    tenants: (pct, kwh, expected, source) =>
+      `Of this for the tenants: ${pct}% (${kwh}) - they are expected to use ${expected} tomorrow (${source})`,
+    tenantsSource: {
+      profile: "their weekday profile",
+      preliminary: "preliminary, from what is measured so far",
+      fallback: "a reserve of 10 points until they are measured",
+    },
+    tenantsLeftOut: "The tenants are left out of tonight's plan - their use looks too large; check Main meter power",
     fullCharge: (soc, price) => `The charge hours cost ${price} kr/kWh on average - so charged to ${soc}%, with room for tomorrow's sun up to 100%`,
     editorNone: "No grid charge",
     editorAuto: (label) => `Automatic: ${label}`,
@@ -1351,6 +1359,14 @@ const PWM_BATTERY_TEXTS = {
     editTonight: "Vælg nattens ladning",
     // I morgen er en mørk dag: automatikken lader op til 100 %.
     darkDay: "Meget lidt sol i morgen - derfor op til 100 % i stedet for 95 %",
+    tenants: (pct, kwh, expected, source) =>
+      `Heraf til lejerne: ${pct} % (${kwh}) - de forventes at bruge ${expected} i morgen (${source})`,
+    tenantsSource: {
+      profile: "efter deres ugeprofil",
+      preliminary: "foreløbigt, ud fra det, der er målt indtil nu",
+      fallback: "en reserve på 10 point, til de er målt",
+    },
+    tenantsLeftOut: "Lejerne er ikke med i nattens plan - deres forbrug ser for stort ud; tjek Main meter power",
     fullCharge: (soc, price) => `Ladetimerne koster i snit ${price} kr/kWh - derfor ladet til ${soc} %, med plads til morgendagens sol op til 100 %`,
     editorNone: "Ingen netladning",
     editorAuto: (label) => `Automatik: ${label}`,
@@ -1931,6 +1947,9 @@ class PwMBatteryCard extends HTMLElement {
         } else if (planned && Number(status.attributes.charge_ceiling) === 100 && Number(status.attributes.charge_target) > 95) {
           statusGroup.appendChild(this._note(t.darkDay));
         }
+        // Issue #187: how much of tonight's charge is for the tenants.
+        const tenantsNote = this._tenantsNote(t, status, planned);
+        if (tenantsNote) statusGroup.appendChild(tenantsNote);
       }
       if (editable && !editAttached && statusBanner) {
         editAttached = this._attachEditLine(statusBanner);
@@ -2720,6 +2739,27 @@ class PwMBatteryCard extends HTMLElement {
     const selling = data.attributes.selling === true;
     if (!all.some((hour) => hour >= now) && !selling) return null;
     return { hours: all, selling };
+  }
+
+  /**
+   * Issue #187: the share of tonight's charge for the tenants
+   * ("Cover tenants from battery"), from Battery charge status's tenants_*
+   * -- or null while the switch is off or nothing is planned.
+   */
+  _tenantsNote(t, status, planned) {
+    const a = status.attributes;
+    const source = a.tenants_source;
+    if (!source) return null;
+    if (source === "left_out") return this._note(t.tenantsLeftOut);
+    if (!planned || !Number.isFinite(Number(a.tenants_soc)) || a.tenants_soc === null) return null;
+    return this._note(
+      t.tenants(
+        Math.round(Number(a.tenants_soc)),
+        t.kwh(Number(a.tenants_kwh) || 0),
+        t.kwh(Number(a.tenants_expected_kwh) || 0),
+        t.tenantsSource[source] || source
+      )
+    );
   }
 
   /**

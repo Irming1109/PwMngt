@@ -122,18 +122,30 @@ def tenants_energy_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | N
     return _pv_entity_id(hass, entry, "sensor", "tenants_energy")
 
 
+TENANTS_SOURCE_PROFILE = "profile"
+TENANTS_SOURCE_PRELIMINARY = "preliminary"
+
+
 def tenants_expected_kwh(
     hass: HomeAssistant, entry: ConfigEntry, tomorrow: bool = False
-) -> list[float] | None:
+) -> tuple[list[float] | None, str | None]:
     """Issue #187: the tenants' expected kWh for each local hour 00-23 of
-    today (or tomorrow), from data/tenants_profile.py -- None without Main
-    meter power or while too little is measured."""
+    today (or tomorrow), from data/tenants_profile.py, and where it comes
+    from -- the weekday profile, else the preliminary day measured so far
+    (TENANTS_SOURCE_*). (None, None) without Main meter power or while
+    too little is measured for either."""
     entity_id = _pv_entity_id(hass, entry, "sensor", "tenants_consumption_profile")
     state = hass.states.get(entity_id) if entity_id else None
     if state is None:
-        return None
-    hours = state.attributes.get("expected_tomorrow" if tomorrow else "expected_today")
-    return list(hours) if isinstance(hours, list) and len(hours) == 24 else None
+        return None, None
+    for key, source in (
+        ("expected_tomorrow" if tomorrow else "expected_today", TENANTS_SOURCE_PROFILE),
+        ("expected_preliminary", TENANTS_SOURCE_PRELIMINARY),
+    ):
+        hours = state.attributes.get(key)
+        if isinstance(hours, list) and len(hours) == 24:
+            return list(hours), source
+    return None, None
 
 
 def sell_override_on(hass: HomeAssistant, entry: ConfigEntry) -> bool:

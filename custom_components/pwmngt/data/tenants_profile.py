@@ -9,8 +9,12 @@ wrong. Each weekday x hour gets the median of the same weekday and hour
 over the last _PROFILE_WEEKS weeks -- the median, so one holiday or a
 week away doesn't skew it. A slot with fewer than _MIN_WEEKS measured
 weeks uses that hour's average over all days instead, and with fewer
-than _MIN_DAYS measured days the tenants aren't counted at all (None).
-The profile starts from nothing -- no seed (Claus 2026-12-10).
+than _MIN_DAYS measured days the profile isn't used (None). Until then
+the plan uses a preliminary day (calculate_preliminary(), issue #187,
+Claus 2026-12-10): each hour's mean of the hours measured so far, the
+mean of all of them for an hour not measured yet -- once at least
+_MIN_PRELIMINARY_HOURS are measured. The profile starts from nothing --
+no seed (Claus 2026-12-10).
 
 Long-term statistics rather than state history: they are never purged
 (see helpers/statistics_helper.py).
@@ -44,6 +48,8 @@ LOGGER = logging.getLogger(__name__)
 _PROFILE_WEEKS = 6
 _MIN_WEEKS = 3
 _MIN_DAYS = 7
+# Issue #187: the preliminary day needs this many measured hours.
+_MIN_PRELIMINARY_HOURS = 3
 # An hour above this is a counter glitch, not tenants (a main fuse of
 # 3 x 63 A is about 43 kW).
 _MAX_HOURLY_KWH = 50.0
@@ -130,6 +136,22 @@ def calculate_tenants_profile(hours: dict[datetime, float]) -> TenantsProfile:
     return profile
 
 
+def calculate_preliminary(hours: dict[datetime, float]) -> list[float] | None:
+    """Issue #187: the tenants' kWh for each hour 00-23 from what is
+    measured so far, partial days included -- each hour's mean, the mean
+    of all measured hours for an hour not measured yet. None below
+    _MIN_PRELIMINARY_HOURS measured hours."""
+    if len(hours) < _MIN_PRELIMINARY_HOURS:
+        return None
+    by_hour: list[list[float]] = [[] for _ in range(24)]
+    for start, kwh in hours.items():
+        by_hour[start.hour].append(kwh)
+    overall = statistics.fmean(hours.values())
+    return [
+        round(statistics.fmean(values) if values else overall, 3) for values in by_hour
+    ]
+
+
 class PwMngtTenantsProfileSensor(SensorEntity):
     """Diagnostic sensor on PwM PV: state = days measured, attributes =
     today's and tomorrow's expected hours plus the whole profile. The
@@ -152,6 +174,7 @@ class PwMngtTenantsProfileSensor(SensorEntity):
         self._attr_device_info = pv_device_info(entry)
         self._attr_native_value = None
         self._profile = TenantsProfile()
+        self._preliminary: list[float] | None = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -179,7 +202,9 @@ class PwMngtTenantsProfileSensor(SensorEntity):
         except Exception:  # noqa: BLE001 -- never let the profile break setup
             LOGGER.exception("PwMngt: could not read the statistics of %s", entity_id)
             return
-        self._profile = calculate_tenants_profile(hourly_kwh(sums.get(entity_id) or {}))
+        hours = hourly_kwh(sums.get(entity_id) or {})
+        self._profile = calculate_tenants_profile(hours)
+        self._preliminary = calculate_preliminary(hours)
         self._attr_native_value = self._profile.days_measured
         self.async_write_ha_state()
 
@@ -190,6 +215,8 @@ class PwMngtTenantsProfileSensor(SensorEntity):
         return {
             "expected_today": profile.expected_day(today),
             "expected_tomorrow": profile.expected_day(today + timedelta(days=1)),
+            # Issue #187: the plan's day while the profile is too thin.
+            "expected_preliminary": self._preliminary,
             "profile": dict(zip(WEEKDAYS, profile.slots)),
             "weeks": dict(zip(WEEKDAYS, profile.weeks)),
             "hour_average": profile.hour_average,
