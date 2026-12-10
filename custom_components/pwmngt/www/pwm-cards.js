@@ -1187,6 +1187,8 @@ const PWM_BATTERY_TEXTS = {
     decimal: ".",
     notHigher: (price) =>
       `Not charged higher - only hours priced above ${price} kr/kWh (charge price + price difference) are worth charging for`,
+    // The words in notHigher that open the "PV battery price difference" setting.
+    priceDifferenceLink: "price difference",
     surplusCoversWorth: (hours, kwh) =>
       `Tomorrow's PV surplus (${kwh}, cautious estimate) covers ${hours}, the hours tonight's charge would cover`,
     manualTitle: "Manual battery control",
@@ -1323,6 +1325,7 @@ const PWM_BATTERY_TEXTS = {
     decimal: ",",
     notHigher: (price) =>
       `Lades ikke højere - kun timer med pris over ${price} kr/kWh (ladepris + prisforskel) er værd at lade til`,
+    priceDifferenceLink: "prisforskel",
     surplusCoversWorth: (hours, kwh) =>
       `Forventet sol-overskud i morgen (${kwh}, forsigtigt skøn) dækker kl. ${hours}, de timer natladningen skulle dække`,
     manualTitle: "Manuel betjening af batteri",
@@ -1595,6 +1598,12 @@ const PWM_BATTERY_CARD_STYLE = `
   .pwm-edit-line {
     cursor: pointer;
   }
+  .pwm-text-link {
+    color: var(--primary-color);
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
   .pwm-edit-line:hover {
     filter: brightness(1.08);
   }
@@ -1785,6 +1794,9 @@ class PwMBatteryCard extends HTMLElement {
       data: pwmFindEntityId(this._hass, "pv", "sensor", "battery_data"),
       // Issue #105: the night editor's lowest value (= no grid charge).
       minSoc: pwmFindEntityId(this._hass, "pv", "select", "battery_min_soc"),
+      // The price difference the night charge is weighed with -- opened
+      // from the "not charged higher" line.
+      priceDifference: pwmFindEntityId(this._hass, "pv", "select", "pv_battery_price_difference"),
     };
     this._signature = undefined;
   }
@@ -1937,6 +1949,7 @@ class PwMBatteryCard extends HTMLElement {
           // Only a planned charge's first line starts with the charge
           // target -- a "not charged" reason can name the nightly target.
           if (editable && planned && index === 0) editAttached = this._attachEditChip(note);
+          this._linkText(note, t.priceDifferenceLink, this._ids.priceDifference);
           statusGroup.appendChild(note);
         });
         // Issue #141: charged full (room left for tomorrow's sun) -- cheap.
@@ -2870,6 +2883,38 @@ class PwMBatteryCard extends HTMLElement {
           el.appendChild(document.createTextNode(part));
         }
       });
+  }
+
+  /**
+   * Make the first phrase in el's text nodes a link that opens entityId's
+   * more-info dialog (where the setting is changed) -- nothing when the
+   * entity isn't found or the phrase isn't there.
+   */
+  _linkText(el, phrase, entityId) {
+    if (!entityId || !phrase) return;
+    const node = Array.from(el.childNodes).find(
+      (child) => child.nodeType === Node.TEXT_NODE && child.textContent.includes(phrase)
+    );
+    if (!node) return;
+    const index = node.textContent.indexOf(phrase);
+    const rest = node.splitText(index);
+    rest.splitText(phrase.length);
+    const link = document.createElement("span");
+    link.className = "pwm-text-link";
+    link.textContent = phrase;
+    link.setAttribute("role", "link");
+    link.tabIndex = 0;
+    const open = (event) => {
+      event.stopPropagation();
+      this.dispatchEvent(
+        new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true })
+      );
+    };
+    link.addEventListener("click", open);
+    link.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") open(event);
+    });
+    rest.replaceWith(link);
   }
 
   _button(text, onClick) {
