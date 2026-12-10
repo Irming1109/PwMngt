@@ -376,6 +376,12 @@ _MANUAL_ATTRIBUTES = (
 )
 
 PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
+    # Issue #187: the evening hours 17-23 the plan covers from the battery
+    # today (the covered_hours that midnight carried into "yes_today"),
+    # and that day -- kept when the next plan is made, so battery_hold's
+    # house floor for the tenants knows them all evening.
+    "today_covered_date",
+    "today_covered_hours",
     # Average price (kr/kWh) of the cheapest hours picked for grid
     # charging, and of the most expensive evening hours they're compared
     # against. Old: "gns_billigste_timer" / "gns_dyreste_timer".
@@ -543,7 +549,14 @@ _STATUS_YES_TOMORROW = "yes_tomorrow"
 # until this hour; the night's charge hours are 0-5.
 _NIGHT_END_HOUR = 6
 # Kept when a manual target changes the running night's plan.
-_RUNTIME_ATTRIBUTES = ("skipped_hours", "extended_hours", "charge_watchdog", "last_charge")
+_RUNTIME_ATTRIBUTES = (
+    "skipped_hours",
+    "extended_hours",
+    "charge_watchdog",
+    "last_charge",
+    "today_covered_date",
+    "today_covered_hours",
+)
 
 # battery_command (select.py) options meaning tonight's grid charge is
 # running -- stopped when the charge is postponed (see _handle_postpone).
@@ -2722,6 +2735,10 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         status, attributes = carry_to_today(
             self._attr_native_value or _STATUS_NOT_CALCULATED, self._attr_extra_state_attributes
         )
+        if status == _STATUS_YES_TODAY and self._attr_native_value == _STATUS_YES_TOMORROW:
+            # Issue #187: last evening's covered hours are today's now.
+            attributes["today_covered_date"] = dt_util.now().date().isoformat()
+            attributes["today_covered_hours"] = list(attributes.get("covered_hours") or [])
         if status != self._attr_native_value:
             self._attr_native_value = status
             self._attr_extra_state_attributes = attributes
@@ -3318,6 +3335,10 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 }
             )
         previous = self._attr_extra_state_attributes
+        if previous.get("today_covered_date") == inputs.today:
+            # Issue #187: today's covered hours outlive tomorrow's plan.
+            attributes["today_covered_date"] = inputs.today
+            attributes["today_covered_hours"] = previous.get("today_covered_hours")
         if previous.get("today_charge_date") == attributes.get("today_charge_date") is not None:
             # Issue #168: a re-plan the same evening keeps the hours already
             # skipped.

@@ -352,6 +352,9 @@ _TENANTS_START_SECONDS = 120
 _TENANTS_STOP_W = 150.0
 _TENANTS_STOP_SECONDS = 15 * 60
 _TENANTS_FLOOR_HYSTERESIS = 2.0
+# Issue #187: the evening hours the battery always covers (#50), when
+# today's plan doesn't say which (no plan last night, or reset since).
+_TENANTS_DEFAULT_COVERED_HOURS = (17, 18, 19, 20)
 # The power never goes above the house plus the tenants plus this, so a
 # main meter that lags can't make the battery export.
 _TENANTS_CAP_MARGIN_W = 300.0
@@ -700,6 +703,7 @@ def tenants_house_floor(
     hour: int,
     minute: int,
     house_hourly: dict[int, float],
+    covered_hours: list[int],
     next_charge_hour: int | None,
     battery_min_soc: float,
     battery_size: float,
@@ -707,20 +711,25 @@ def tenants_house_floor(
 ) -> float | None:
     """Issue #187 (Claus 2026-12-10, the house first): the SoC (%) the
     battery keeps for the house alone -- battery_data's minimum SoC, and
-    17-06 at least the battery's minimum plus the house's own use from now
-    until the next planned grid charge (or 06:00) times battery_factor.
-    06-17 battery_data's day floors already keep the evening's reserve.
+    17-24 at least the battery's minimum plus the house's own use in the
+    rest of the evening hours today's plan covers from the battery
+    (covered_hours, before the next planned grid charge) times
+    battery_factor. Only those hours (Claus 2026-12-10): the plan charged
+    the house for them and the tenants on top, so a floor over the whole
+    night was above the charge and the tenants were never covered. 06-17
+    battery_data's day floors already keep the evening's reserve, and
+    after the covered hours the house has no planned reserve left.
     house_hourly: the house's kWh for each hour (consumption_data, without
     the tenants). None without a battery size."""
     if battery_size <= 0:
         return None
-    if 6 <= hour < 17:
+    if hour < 17:
         return limit
-    hours: list[int] = []
-    current = hour
-    while current != 6 and current != next_charge_hour:
-        hours.append(current)
-        current = (current + 1) % 24
+    hours = sorted(
+        h
+        for h in set(covered_hours)
+        if hour <= h < 24 and (next_charge_hour is None or next_charge_hour < hour or h < next_charge_hour)
+    )
     kwh = sum(house_hourly.get(h, 0.0) for h in hours)
     if hours and hours[0] == hour:
         # Only the rest of the current hour.
@@ -1272,6 +1281,7 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             now.hour,
             now.minute,
             house_hourly,
+            self._today_covered_hours(now),
             self._next_charge_hour(now.hour),
             pv_properties.battery_min_soc(self.hass, self._entry),
             self._read(pv_properties.battery_size_entity_id(self.hass, self._entry)) or 0.0,
@@ -1312,6 +1322,21 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
         hourly.update({hour: late / 3 for hour in range(21, 24)})
         hourly.update({hour: max(night - evening - late, 0.0) / 6 for hour in range(0, 6)})
         return hourly
+
+    def _today_covered_hours(self, now) -> list[int]:
+        """Issue #187: the evening hours today's plan covers from the
+        battery (Battery charge status's today_covered_hours), else
+        _TENANTS_DEFAULT_COVERED_HOURS."""
+        entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if state is not None and state.attributes.get("today_covered_date") == now.date().isoformat():
+            hours = state.attributes.get("today_covered_hours")
+            if isinstance(hours, list):
+                try:
+                    return [int(h) for h in hours]
+                except (TypeError, ValueError):
+                    pass
+        return list(_TENANTS_DEFAULT_COVERED_HOURS)
 
     def _next_charge_hour(self, hour: int) -> int | None:
         """Issue #187: the next planned grid charge hour before 06:00 --
