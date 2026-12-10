@@ -79,7 +79,7 @@
               "invert_main_meter_power": "Invert main meter power sign",
               "pv_direct_consumption": "PV direct consumption",
               "pv_total_consumption": "PV total consumption",
-              "property_consumption_total": "Total property consumption"
+              "property_consumption_total": "House consumption behind the inverter's meter"
             },
             "data_description": {
               "grid_power": "The entity that reports current power flow to/from the grid (W). Only \"W\"-unit sensors are listed.",
@@ -88,7 +88,7 @@
               "invert_main_meter_power": "Tick if the main meter reports export as positive. PwMngt expects positive = buying from the grid.",
               "pv_direct_consumption": "Growatt Modbus: leave empty -- PwMngt calculates it from House Consumption, PV, grid import and battery discharge. Otherwise: the entity that reports power currently consumed directly from PV production (W), without going through the battery. Only \"W\"-unit sensors are listed.",
               "pv_total_consumption": "Growatt Modbus: leave empty -- PwMngt sums PV direct consumption over time. Otherwise: the entity that reports total cumulative PV consumption (kWh). Only \"kWh\"-unit sensors are listed.",
-              "property_consumption_total": "The house's own cumulative consumption (kWh) -- WITHOUT the battery's charging, from the grid or PV. A counter that includes battery charging makes the night consumption, and so Battery nightly target, too high: the battery is then charged more every night. Use your inverter's own house consumption counter -- pre-filled automatically for supported brands. Must be a raw, ever-increasing lifetime counter, not a Daily Utility Meter helper (PwMngt tracks the local-midnight reset itself). Only \"kWh\"-unit sensors are listed."
+              "property_consumption_total": "The house's own cumulative consumption (kWh) behind the inverter's own meter -- not tenants behind a separate main meter (see Main meter power), and WITHOUT the battery's charging, from the grid or PV. A counter that includes battery charging makes the night consumption, and so Battery nightly target, too high: the battery is then charged more every night. Use your inverter's own house consumption counter -- pre-filled automatically for supported brands. Must be a raw, ever-increasing lifetime counter, not a Daily Utility Meter helper (PwMngt tracks the local-midnight reset itself). Only \"kWh\"-unit sensors are listed."
             }
           },
           "solar_forecast": {
@@ -223,7 +223,7 @@
           "pv_forecast_tomorrow": "PV forecast tomorrow",
           "spot_electricity_price": "Electricity price (incl. VAT)",
           "electricity_price_surcharge": "Price surcharge (optional)",
-          "property_consumption_total": "Total property consumption",
+          "property_consumption_total": "House consumption behind the inverter's meter",
           "main_fuse_load_l1": "Main fuse load L1",
           "main_fuse_load_l2": "Main fuse load L2",
           "main_fuse_load_l3": "Main fuse load L3",
@@ -263,7 +263,7 @@
           "pv_forecast_tomorrow": "The entity that reports tomorrow's forecasted PV production for the whole plant (kWh), e.g. from a solar forecast integration. Only \"kWh\"-unit sensors are listed. Pre-filled automatically if Solcast PV Forecast is installed and unambiguous -- pick a different entity if you don't want that.",
           "spot_electricity_price": "The entity that reports your current total electricity price including VAT/tariffs (kr/kWh) -- not the raw spot price -- e.g. Strømligning's own VAT-inclusive price sensor. Only \"kr/kWh\"-unit sensors are listed.",
           "electricity_price_surcharge": "A fixed amount (kr/kWh, incl. VAT) your supplier adds on top of the price above, if your configured price entity doesn't already include it -- e.g. a flat per-kWh markup. Added to that price everywhere PwMngt calculates money from it. Leave at 0 if your price entity already reflects what you actually pay.",
-          "property_consumption_total": "The house's own cumulative consumption (kWh) -- WITHOUT the battery's charging, from the grid or PV. A counter that includes battery charging makes the night consumption, and so Battery nightly target, too high: the battery is then charged more every night. Use your inverter's own house consumption counter -- pre-filled automatically for supported brands. Must be a raw, ever-increasing lifetime counter, not a Daily Utility Meter helper (PwMngt tracks the local-midnight reset itself). Only \"kWh\"-unit sensors are listed.",
+          "property_consumption_total": "The house's own cumulative consumption (kWh) behind the inverter's own meter -- not tenants behind a separate main meter (see Main meter power), and WITHOUT the battery's charging, from the grid or PV. A counter that includes battery charging makes the night consumption, and so Battery nightly target, too high: the battery is then charged more every night. Use your inverter's own house consumption counter -- pre-filled automatically for supported brands. Must be a raw, ever-increasing lifetime counter, not a Daily Utility Meter helper (PwMngt tracks the local-midnight reset itself). Only \"kWh\"-unit sensors are listed.",
           "main_fuse_load_l1": "The entity that reports the current load (A) on phase L1 of the property's main fuse. Only \"A\"-unit sensors are listed. Optional -- leave empty (\"Not available\") if you don't have a phase-current meter; the value is then treated as 0.",
           "main_fuse_load_l2": "The entity that reports the current load (A) on phase L2 of the property's main fuse. Only \"A\"-unit sensors are listed. Optional -- leave empty (\"Not available\") if you don't have a phase-current meter; the value is then treated as 0.",
           "main_fuse_load_l3": "The entity that reports the current load (A) on phase L3 of the property's main fuse. Only \"A\"-unit sensors are listed. Optional -- leave empty (\"Not available\") if you don't have a phase-current meter; the value is then treated as 0.",
@@ -573,7 +573,9 @@
               "covering_house_car_charging": "Car charging - battery covers the house only",
               "car_charging_pv_to_car": "Car charging - PV to the house and the car",
               "car_charging_pv_to_battery": "Car charging - PV surplus into the battery",
-              "car_charging_on_surplus": "Car charging on PV surplus - released"
+              "car_charging_on_surplus": "Car charging on PV surplus - released",
+              "covering_tenants": "Covering the tenants too - main meter at 0 W",
+              "tenants_paused_house_reserve": "Tenants paused - the house's reserve is reached"
             }
           },
           "target_power": {

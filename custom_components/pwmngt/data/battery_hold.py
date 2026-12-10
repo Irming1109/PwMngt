@@ -336,6 +336,25 @@ STATUS_CAR_CHARGING_PV_TO_CAR = "car_charging_pv_to_car"
 STATUS_CAR_CHARGING_PV_TO_BATTERY = "car_charging_pv_to_battery"
 # Issue #33: the car charges on PV surplus -- the hold has let go.
 STATUS_CAR_CHARGING_ON_SURPLUS = "car_charging_on_surplus"
+# Issue #187: covering the tenants behind the main meter as well, and
+# paused because the house's own reserve is reached.
+STATUS_COVERING_TENANTS = "covering_tenants"
+STATUS_TENANTS_PAUSED_HOUSE_RESERVE = "tenants_paused_house_reserve"
+
+# Issue #187: the tenants are covered once they and the main meter have
+# bought at least _TENANTS_START_W for _TENANTS_START_SECONDS (a start and a stop are the
+# hold's EEPROM writes, so a kettle doesn't start it), and let go once
+# they have used less than _TENANTS_STOP_W for _TENANTS_STOP_SECONDS.
+# The cover pauses at the house's floor and starts again
+# _TENANTS_FLOOR_HYSTERESIS points above it.
+_TENANTS_START_W = 500.0
+_TENANTS_START_SECONDS = 120
+_TENANTS_STOP_W = 150.0
+_TENANTS_STOP_SECONDS = 15 * 60
+_TENANTS_FLOOR_HYSTERESIS = 2.0
+# The power never goes above the house plus the tenants plus this, so a
+# main meter that lags can't make the battery export.
+_TENANTS_CAP_MARGIN_W = 300.0
 
 PwM_BATTERY_HOLD_SENSORS: list[SensorEntityDescription] = [
     # New in PwMngt -- Node-RED wrote this straight to
@@ -482,6 +501,11 @@ class BatteryHoldState:
     # Issue #33: since when PV has covered the house and the car with
     # _CAR_RELEASE_SURPLUS_W to spare during a car's hold; 0 = not now.
     car_surplus_start: float = 0.0
+    # Issue #187: the hold covers the tenants now, and since when they
+    # have used above _TENANTS_START_W / below _TENANTS_STOP_W (0 = not now).
+    tenants_covering: bool = False
+    tenants_high_start: float = 0.0
+    tenants_low_start: float = 0.0
 
 
 @dataclass
@@ -514,6 +538,13 @@ class BatteryHoldInputs:
     # meter's power (W, positive = buying; None = no field or unreadable).
     sell_override: bool = False
     main_meter_power: float | None = None
+    # Issue #187: "Cover tenants from battery" (pv_properties.
+    # tenants_cover_on()), the tenants' power (W, Tenants power) and the
+    # house's floor (SoC %, tenants_house_floor()) -- the battery covers
+    # the tenants only above it.
+    tenants_cover: bool = False
+    tenants_power: float | None = None
+    tenants_floor: float | None = None
 
 
 @dataclass
@@ -664,6 +695,100 @@ def _hold_target(soc: float, limit: float, pv_power: float, house_power: float) 
     return max(0.0, min(house_power, pv_power - _MARGIN_W)), STATUS_HOLDING_AT_LIMIT
 
 
+def tenants_house_floor(
+    limit: float,
+    hour: int,
+    minute: int,
+    house_hourly: dict[int, float],
+    next_charge_hour: int | None,
+    battery_min_soc: float,
+    battery_size: float,
+    battery_factor: float,
+) -> float | None:
+    """Issue #187 (Claus 2026-12-10, the house first): the SoC (%) the
+    battery keeps for the house alone -- battery_data's minimum SoC, and
+    17-06 at least the battery's minimum plus the house's own use from now
+    until the next planned grid charge (or 06:00) times battery_factor.
+    06-17 battery_data's day floors already keep the evening's reserve.
+    house_hourly: the house's kWh for each hour (consumption_data, without
+    the tenants). None without a battery size."""
+    if battery_size <= 0:
+        return None
+    if 6 <= hour < 17:
+        return limit
+    hours: list[int] = []
+    current = hour
+    while current != 6 and current != next_charge_hour:
+        hours.append(current)
+        current = (current + 1) % 24
+    kwh = sum(house_hourly.get(h, 0.0) for h in hours)
+    if hours and hours[0] == hour:
+        # Only the rest of the current hour.
+        kwh -= house_hourly.get(hour, 0.0) * minute / 60
+    floor = battery_min_soc + math.ceil(max(kwh, 0.0) * battery_factor / battery_size * 100)
+    return max(limit, min(floor, _FULL_SOC))
+
+
+def _tenants_target(st: BatteryHoldState, inputs: BatteryHoldInputs, starting: bool) -> float:
+    """Issue #187: the power (W) that brings the main meter to 0 W -- the
+    house and the tenants -- like #171's _zero_export_target(): the power
+    last written plus the main meter's power once that write has settled.
+    Between 0 and the house plus the tenants plus a margin."""
+    house_power = inputs.house_power or 0.0
+    cap = house_power + max(inputs.tenants_power or 0.0, 0.0) + _TENANTS_CAP_MARGIN_W
+    if starting or st.power_w is None:
+        return max(0.0, cap - _TENANTS_CAP_MARGIN_W)
+    target = st.power_w
+    if inputs.now - st.last_write >= _BLOCK_SETTLE_SECONDS:
+        target += inputs.main_meter_power or 0.0
+    target = min(max(target, 0.0), cap)
+    if (inputs.soc or 0.0) >= _FULL_SOC:
+        # A full battery can't take the PV surplus: export it, as the
+        # inverter's own control would.
+        target = max(target, inputs.pv_power or 0.0)
+    return target
+
+
+def _tenants_wanted(st: BatteryHoldState, inputs: BatteryHoldInputs, soc: float, limit: float) -> tuple[bool, bool]:
+    """Issue #187: (cover the tenants now, paused at the house's floor).
+    Updates the tenants' timers in st."""
+    now = inputs.now
+    usable = (
+        inputs.tenants_cover
+        and inputs.tenants_power is not None
+        and inputs.tenants_floor is not None
+        and inputs.main_meter_power is not None
+        and not inputs.car_charging
+    )
+    if not usable:
+        st.tenants_high_start = 0.0
+        st.tenants_low_start = 0.0
+        return False, False
+    tenants_power = inputs.tenants_power
+    # Starting needs the main meter to buy as well -- tenants covered by
+    # the PV surplus already need nothing from the battery.
+    if min(tenants_power, inputs.main_meter_power) >= _TENANTS_START_W:
+        st.tenants_high_start = st.tenants_high_start or now
+    else:
+        st.tenants_high_start = 0.0
+    if tenants_power < _TENANTS_STOP_W:
+        st.tenants_low_start = st.tenants_low_start or now
+    else:
+        st.tenants_low_start = 0.0
+    floor = max(limit, inputs.tenants_floor)
+    if st.tenants_covering:
+        if soc <= floor:
+            return False, True
+        quiet = st.tenants_low_start and now - st.tenants_low_start >= _TENANTS_STOP_SECONDS
+        return not quiet, False
+    busy = st.tenants_high_start and now - st.tenants_high_start >= _TENANTS_START_SECONDS
+    if not busy:
+        return False, False
+    if soc < floor + _TENANTS_FLOOR_HYSTERESIS:
+        return False, True
+    return True, False
+
+
 def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -> BatteryHoldResult:
     """One run of '"Lås" batteri - growatt' -- see the module docstring
     for what differs from Node-RED."""
@@ -683,6 +808,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         # the hold -- a command like "Lad nu", so it applies in manual
         # mode too. The hold's own bookkeeping starts over afterwards.
         st.holding = False
+        st.tenants_covering = False
         st.discharge_start = 0.0
         st.waiting = False
         st.held_off_below = False
@@ -753,6 +879,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         paused_status = STATUS_PAUSED_OTHER_COMMAND
     if paused_status is not None:
         st.power_w = 0.0
+        st.tenants_covering = False
         st.last_switch = 0.0  # May hold at once when the other command ends.
         st.discharge_start = 0.0
         st.waiting = False
@@ -809,6 +936,11 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     elif not st.car_surplus_start:
         st.car_surplus_start = now
 
+    # Issue #187: the tenants behind the main meter, above the house's
+    # floor. A car outranks them (the battery never covers a car).
+    tenants_cover, tenants_paused = _tenants_wanted(st, inputs, soc, limit)
+    tenants_ending = st.tenants_covering and not tenants_cover
+
     if car_cover:
         if car_surplus and now - st.car_surplus_start >= _CAR_RELEASE_SECONDS:
             if switch_ok:
@@ -820,6 +952,19 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
             should_hold = True
         elif switch_ok:
             should_hold = True
+        else:
+            status = STATUS_WAITING_MIN_SWITCH_TIME
+    elif tenants_cover:
+        if active or switch_ok:
+            should_hold = True
+        else:
+            status = STATUS_WAITING_MIN_SWITCH_TIME
+    elif tenants_ending and active and soc > limit:
+        # Paused at the house's floor or the tenants are quiet: back to the
+        # inverter's own control, which covers the house only. At or below
+        # the limit the hold simply goes on holding (no EEPROM write).
+        if switch_ok:
+            should_hold = False
         else:
             status = STATUS_WAITING_MIN_SWITCH_TIME
     elif (
@@ -871,6 +1016,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         else:
             status = STATUS_WAITING_MIN_SWITCH_TIME
 
+    st.tenants_covering = tenants_cover and should_hold
     if should_hold and not active:
         st.waiting = False
         st.held_off_below = False
@@ -878,6 +1024,8 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         st.last_switch = now
         if car_cover:
             target, _ = _car_target(st, inputs, starting=True)
+        elif tenants_cover:
+            target = _tenants_target(st, inputs, starting=True)
         else:
             target, hold_status = _hold_target(soc, limit, pv_power, house_power)
             if hold_status in _STANDBY_STATUSES:
@@ -891,17 +1039,27 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         st.power_w = 0.0
         st.last_write = now
         st.last_switch = now
-        return BatteryHoldResult(st, _COMMAND_INTERNAL, status or STATUS_RELEASED, False, None)
+        return BatteryHoldResult(
+            st,
+            _COMMAND_INTERNAL,
+            status or (STATUS_TENANTS_PAUSED_HOUSE_RESERVE if tenants_paused else STATUS_RELEASED),
+            False,
+            None,
+        )
 
     st.holding = active
     if not active:
         if status is None and inputs.car_charging and soc > limit:
             status = STATUS_CAR_CHARGING_ON_SURPLUS
+        if status is None and tenants_paused:
+            status = STATUS_TENANTS_PAUSED_HOUSE_RESERVE
         return BatteryHoldResult(st, None, status or STATUS_NORMAL_OPERATION, active, None)
 
     # The power while the hold is active.
     if car_cover:
         target, status = _car_target(st, inputs, starting=started_by_other)
+    elif tenants_cover:
+        target, status = _tenants_target(st, inputs, starting=started_by_other), STATUS_COVERING_TENANTS
     else:
         target, hold_status = _hold_target(soc, limit, pv_power, house_power)
         if hold_status in _STANDBY_STATUSES:
@@ -948,6 +1106,9 @@ class PwMngtBatteryHoldStoredData(ExtraStoredData):
                 standby_w=float(restored.get("standby_w") or _STANDBY_START_W),
                 last_standby_learn=float(restored.get("last_standby_learn") or 0.0),
                 car_surplus_start=float(restored.get("car_surplus_start") or 0.0),
+                tenants_covering=bool(restored.get("tenants_covering", False)),
+                tenants_high_start=float(restored.get("tenants_high_start") or 0.0),
+                tenants_low_start=float(restored.get("tenants_low_start") or 0.0),
             )
         )
 
@@ -1073,8 +1234,9 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             battery_power *= pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER)
         command_entity_id = pv_properties.battery_command_entity_id(self.hass, self._entry)
         command_state = self.hass.states.get(command_entity_id) if command_entity_id else None
+        limit = self._read(pv_properties.battery_data_entity_id(self.hass, self._entry))
         return BatteryHoldInputs(
-            limit=self._read(pv_properties.battery_data_entity_id(self.hass, self._entry)),
+            limit=limit,
             soc=self._read(self._soc_entity_id),
             pv_power=self._read(pv_properties.pv_total_entity_id(self.hass, self._entry)),
             house_power=self._house_power(),
@@ -1093,8 +1255,80 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             step_w=self._read_step_w(),
             sell_override=pv_properties.sell_override_on(self.hass, self._entry),
             main_meter_power=self._read_main_meter_power(),
+            **self._read_tenants(limit),
             **self._read_car_charging(),
         )
+
+    def _read_tenants(self, limit: float | None) -> dict[str, Any]:
+        """Issue #187: the tenants' inputs -- nothing while the switch is off."""
+        if limit is None or not pv_properties.tenants_cover_on(self.hass, self._entry):
+            return {}
+        house_hourly = self._house_hourly_kwh()
+        if house_hourly is None:
+            return {}
+        now = dt_util.now()
+        floor = tenants_house_floor(
+            limit,
+            now.hour,
+            now.minute,
+            house_hourly,
+            self._next_charge_hour(now.hour),
+            pv_properties.battery_min_soc(self.hass, self._entry),
+            self._read(pv_properties.battery_size_entity_id(self.hass, self._entry)) or 0.0,
+            pv_properties.battery_factor(self.hass, self._entry),
+        )
+        return {
+            "tenants_cover": True,
+            "tenants_power": self._read(pv_properties.tenants_power_entity_id(self.hass, self._entry)),
+            "tenants_floor": floor,
+        }
+
+    def _house_hourly_kwh(self) -> dict[int, float] | None:
+        """Issue #187: the house's own kWh for each hour 17-06 from
+        consumption_data's averages (without the chargers when known) --
+        None while they are missing: then the tenants aren't covered at
+        all, rather than without a reserve for the house."""
+        entity_id = pv_properties.consumption_data_entity_id(self.hass, self._entry)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if state is None:
+            return None
+
+        def average(*keys: str) -> float | None:
+            for key in keys:
+                try:
+                    value = state.attributes.get(key)
+                    if value is not None:
+                        return max(float(value), 0.0)
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+        evening = average("evening_average_adjusted", "evening_average")
+        late = average("late_evening_average_adjusted", "late_evening_average")
+        night = average("nighttime_average_adjusted", "nighttime_average")
+        if evening is None or late is None or night is None:
+            return None
+        hourly = {hour: evening / 4 for hour in range(17, 21)}
+        hourly.update({hour: late / 3 for hour in range(21, 24)})
+        hourly.update({hour: max(night - evening - late, 0.0) / 6 for hour in range(0, 6)})
+        return hourly
+
+    def _next_charge_hour(self, hour: int) -> int | None:
+        """Issue #187: the next planned grid charge hour before 06:00 --
+        today's evening hours (today_charge_hours) or tonight's (hour_N)."""
+        entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if state is None:
+            return None
+        today = set(state.attributes.get("today_charge_hours") or [])
+        current = (hour + 1) % 24
+        while current != 6:
+            if (current >= 17 and current in today) or (
+                current < 6 and state.attributes.get(f"hour_{current}") is True
+            ):
+                return current
+            current = (current + 1) % 24
+        return None
 
     def _read_main_meter_power(self) -> float | None:
         """Issue #171: Main meter power (W, positive = buying), or None."""

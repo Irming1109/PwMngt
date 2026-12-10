@@ -11,14 +11,16 @@ from ..const import (
     DEFAULT_BATTERY_FACTOR,
     DEFAULT_BATTERY_MIN_SOC,
     DOMAIN,
+    ENTITY_KEY_MAIN_METER_POWER,
     ENTITY_KEY_SELL_FORCE_OVERRIDE,
     GRID_CONNECTION_ON_GRID,
     GRID_CONNECTION_STATUS_KEYS,
+    GROWATT_MODBUS_HOUSE_CONSUMPTION,
     GROWATT_MODBUS_PLATFORM,
     GROWATT_VPP_CONTROL_STATE_KEY,
     POWER_SIGN_OPTIONS,
 )
-from ..helpers.entity_registry_helper import find_entity_by_translation_key
+from ..helpers.entity_registry_helper import find_entity_by_name, find_entity_by_translation_key
 
 _DEFAULT_HISTORY_PERIOD_DAYS = 7
 
@@ -93,6 +95,45 @@ def pv_big_shifts_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | No
     """Entity id of data/solar_data.py's PV big shifts last 60 min sensor
     (data/pv_shift_data.py -- Old: sensor.udsving_60min)."""
     return _pv_entity_id(hass, entry, "sensor", "pv_big_shifts_last_60min")
+
+
+def tenants_cover_on(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Issue #187: the "Cover tenants from battery" switch is on, Main
+    meter power is picked and the inverter is a Growatt with the battery
+    hold (data/battery_hold.py covers the tenants -- a Kostal can't), so
+    a switch turned on anywhere else does nothing at all."""
+    if not entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_MAIN_METER_POWER):
+        return False
+    if find_entity_by_name(hass, GROWATT_MODBUS_PLATFORM, GROWATT_MODBUS_HOUSE_CONSUMPTION) is None:
+        return False
+    entity_id = _pv_entity_id(hass, entry, "switch", "tenants_cover")
+    state = hass.states.get(entity_id) if entity_id else None
+    return state is not None and state.state == "on"
+
+
+def tenants_power_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Entity id of the "Tenants power" sensor (issue #187, sensor.py)."""
+    return _pv_entity_id(hass, entry, "sensor", "tenants_power")
+
+
+def tenants_energy_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Entity id of the "Tenants energy" counter (issue #187, sensor.py) --
+    None without Main meter power."""
+    return _pv_entity_id(hass, entry, "sensor", "tenants_energy")
+
+
+def tenants_expected_kwh(
+    hass: HomeAssistant, entry: ConfigEntry, tomorrow: bool = False
+) -> list[float] | None:
+    """Issue #187: the tenants' expected kWh for each local hour 00-23 of
+    today (or tomorrow), from data/tenants_profile.py -- None without Main
+    meter power or while too little is measured."""
+    entity_id = _pv_entity_id(hass, entry, "sensor", "tenants_consumption_profile")
+    state = hass.states.get(entity_id) if entity_id else None
+    if state is None:
+        return None
+    hours = state.attributes.get("expected_tomorrow" if tomorrow else "expected_today")
+    return list(hours) if isinstance(hours, list) and len(hours) == 24 else None
 
 
 def sell_override_on(hass: HomeAssistant, entry: ConfigEntry) -> bool:

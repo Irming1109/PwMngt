@@ -851,6 +851,78 @@ def evening_hour_consumption(inputs: BatteryChargeInputs) -> dict[int, float]:
     )
 
 
+# Issue #187 (Claus 2026-12-10): until the tenants' profile is measured,
+# the plan keeps this many SoC points for them, spread evenly over the
+# hours 06-24 the battery may cover them in.
+TENANTS_FALLBACK_POINTS = 10.0
+_TENANTS_FALLBACK_HOURS = range(6, 24)
+# Issue #187: tenants using more than this times the house are taken for
+# a wrong meter, not tenants.
+_TENANTS_MAX_HOUSE_RATIO = 3
+
+
+def tenants_hourly_kwh(
+    tenants: list[float] | None, battery_size: float, battery_factor: float
+) -> list[float]:
+    """Issue #187: the tenants' kWh for each hour 00-23 the plan counts
+    with -- the profile's, or TENANTS_FALLBACK_POINTS of the battery
+    spread over _TENANTS_FALLBACK_HOURS while it is too thin (None)."""
+    if tenants is not None and len(tenants) == 24:
+        return [max(0.0, float(value)) for value in tenants]
+    if battery_size <= 0:
+        return [0.0] * 24
+    # The plan multiplies house kWh by battery_factor into SoC, so this is
+    # exactly TENANTS_FALLBACK_POINTS of SoC.
+    total = TENANTS_FALLBACK_POINTS / 100 * battery_size / battery_factor
+    per_hour = total / len(_TENANTS_FALLBACK_HOURS)
+    return [per_hour if hour in _TENANTS_FALLBACK_HOURS else 0.0 for hour in range(24)]
+
+
+def add_tenants(inputs: "BatteryChargeInputs", tenants: list[float] | None) -> "BatteryChargeInputs":
+    """Issue #187: the consumption the plan counts with, plus the tenants'
+    (tenants_hourly_kwh()) -- the night charge, the day and evening hours
+    and the sale then make room for them, in every hour the battery
+    covers the house. Only the plan: battery_data's floors (the house's
+    reserve) keep their own, house-only averages. Averages that are
+    unknown (None) stay unknown."""
+    hourly = tenants_hourly_kwh(tenants, inputs.battery_size, inputs.battery_factor)
+    house = sum(value or 0.0 for value in inputs.day_hourly_consumption or []) + (
+        inputs.night_consumption or 0.0
+    )
+    if house > 0 and sum(hourly) > _TENANTS_MAX_HOUSE_RATIO * house:
+        # A wrongly picked main meter rather than tenants -- never let it
+        # fill the battery every night.
+        LOGGER.warning(
+            "PwMngt: the tenants' expected %.1f kWh is above %d x the house's "
+            "%.1f kWh -- left out of the plan; check Main meter power",
+            sum(hourly),
+            _TENANTS_MAX_HOUSE_RATIO,
+            house,
+        )
+        return inputs
+
+    def plus(value: float | None, hours) -> float | None:
+        return None if value is None else round(value + sum(hourly[h] for h in hours), 3)
+
+    night_hours = list(range(17, 24)) + list(range(0, 6))
+    day_hourly = inputs.day_hourly_consumption
+    if day_hourly is not None:
+        day_hourly = [
+            None if value is None else round(value + hourly[hour], 3)
+            for hour, value in zip(_DAY_HOURS, day_hourly)
+        ]
+    return replace(
+        inputs,
+        day_consumption=plus(inputs.day_consumption, range(8, 16)),
+        night_consumption=plus(inputs.night_consumption, night_hours),
+        night_consumption_raw=plus(inputs.night_consumption_raw, night_hours),
+        evening_consumption=plus(inputs.evening_consumption, range(17, 21)),
+        evening_consumption_adjusted=plus(inputs.evening_consumption_adjusted, range(17, 21)),
+        late_evening_consumption=plus(inputs.late_evening_consumption, range(21, 24)),
+        day_hourly_consumption=day_hourly,
+    )
+
+
 def evening_hourly_need(
     night_consumption: float | None,
     night_consumption_raw: float | None,
@@ -3110,6 +3182,11 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             battery_factor=pv_properties.battery_factor(self.hass, self._entry),
             battery_sale_factor=pv_properties.battery_sale_factor(self.hass, self._entry),
         )
+        if pv_properties.tenants_cover_on(self.hass, self._entry):
+            # Issue #187: plan for the tenants as well.
+            inputs = add_tenants(
+                inputs, pv_properties.tenants_expected_kwh(self.hass, self._entry, tomorrow=True)
+            )
         now = dt_util.now()
         soc_entity_id = pv_properties.battery_soc_entity_id(self.hass, self._entry)
         soc = read_float_state(self.hass.states.get(soc_entity_id)) if soc_entity_id else None

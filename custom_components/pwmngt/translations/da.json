@@ -79,7 +79,7 @@
               "invert_main_meter_power": "Vend fortegn på hovedmåler effekt",
               "pv_direct_consumption": "PV direkte forbrug",
               "pv_total_consumption": "PV samlet forbrug",
-              "property_consumption_total": "Ejendommens samlede forbrug"
+              "property_consumption_total": "Husets forbrug bag inverterens måler"
             },
             "data_description": {
               "grid_power": "Den entity, der viser den aktuelle effekt til/fra nettet (W). Kun sensorer med enheden \"W\" vises.",
@@ -88,7 +88,7 @@
               "invert_main_meter_power": "Sæt flueben, hvis hovedmåleren viser salg som positiv. PwMngt forventer positiv = køb fra nettet.",
               "pv_direct_consumption": "Growatt Modbus: lad feltet stå tomt -- PwMngt beregner det selv ud fra husforbrug, PV, netkøb og batteriafladning. Ellers: den entity, der viser den effekt, der lige nu bruges direkte fra PV-produktionen (W) uden om batteriet. Kun sensorer med enheden \"W\" vises.",
               "pv_total_consumption": "Growatt Modbus: lad feltet stå tomt -- PwMngt summerer selv PV direkte forbrug over tid. Ellers: den entity, der viser det samlede, akkumulerede PV-forbrug (kWh). Kun sensorer med enheden \"kWh\" vises.",
-              "property_consumption_total": "Husets eget akkumulerede forbrug (kWh) -- UDEN batteriets ladning, hverken fra nettet eller PV. Tæller sensoren batteriladningen med, bliver natforbruget og dermed Battery nightly target for højt, og batteriet lades mere for hver nat. Brug inverterens egen tæller for husforbrug -- den udfyldes automatisk for understøttede mærker. Skal være en rå tæller, der kun stiger og aldrig nulstilles, ikke en Daily Utility Meter-hjælper (PwMngt håndterer selv nulstillingen ved midnat). Kun sensorer med enheden \"kWh\" vises."
+              "property_consumption_total": "Husets eget akkumulerede forbrug (kWh) bag inverterens egen måler -- ikke lejere bag en separat hovedmåler (se Main meter power), og UDEN batteriets ladning, hverken fra nettet eller PV. Tæller sensoren batteriladningen med, bliver natforbruget og dermed Battery nightly target for højt, og batteriet lades mere for hver nat. Brug inverterens egen tæller for husforbrug -- den udfyldes automatisk for understøttede mærker. Skal være en rå tæller, der kun stiger og aldrig nulstilles, ikke en Daily Utility Meter-hjælper (PwMngt håndterer selv nulstillingen ved midnat). Kun sensorer med enheden \"kWh\" vises."
             }
           },
           "solar_forecast": {
@@ -223,7 +223,7 @@
           "pv_forecast_tomorrow": "PV-prognose i morgen",
           "spot_electricity_price": "Elpris (inkl. moms)",
           "electricity_price_surcharge": "Pristillæg (valgfri)",
-          "property_consumption_total": "Ejendommens samlede forbrug",
+          "property_consumption_total": "Husets forbrug bag inverterens måler",
           "main_fuse_load_l1": "Hovedsikring belastning L1",
           "main_fuse_load_l2": "Hovedsikring belastning L2",
           "main_fuse_load_l3": "Hovedsikring belastning L3",
@@ -263,7 +263,7 @@
           "pv_forecast_tomorrow": "Den entity, der viser morgendagens forventede PV-produktion for hele anlægget (kWh), fx fra en solprognose-integration. Kun sensorer med enheden \"kWh\" vises. Udfyldes automatisk, hvis Solcast PV Forecast er installeret og entydig -- vælg en anden entity, hvis du ikke vil det.",
           "spot_electricity_price": "Den entity, der viser din samlede elpris lige nu inkl. moms og tariffer (kr/kWh) -- ikke den rå spotpris -- fx Strømlignings egen pris-sensor inkl. moms. Kun sensorer med enheden \"kr/kWh\" vises.",
           "electricity_price_surcharge": "Et fast beløb (kr/kWh inkl. moms), som din elleverandør lægger oven i prisen ovenfor, hvis den valgte pris-entity ikke allerede indeholder det -- fx et fast tillæg pr. kWh. Lægges til prisen overalt, hvor PwMngt regner kroner ud fra den. Lad stå på 0, hvis pris-entity'en allerede viser det, du faktisk betaler.",
-          "property_consumption_total": "Husets eget akkumulerede forbrug (kWh) -- UDEN batteriets ladning, hverken fra nettet eller PV. Tæller sensoren batteriladningen med, bliver natforbruget og dermed Battery nightly target for højt, og batteriet lades mere for hver nat. Brug inverterens egen tæller for husforbrug -- den udfyldes automatisk for understøttede mærker. Skal være en rå tæller, der kun stiger og aldrig nulstilles, ikke en Daily Utility Meter-hjælper (PwMngt håndterer selv nulstillingen ved midnat). Kun sensorer med enheden \"kWh\" vises.",
+          "property_consumption_total": "Husets eget akkumulerede forbrug (kWh) bag inverterens egen måler -- ikke lejere bag en separat hovedmåler (se Main meter power), og UDEN batteriets ladning, hverken fra nettet eller PV. Tæller sensoren batteriladningen med, bliver natforbruget og dermed Battery nightly target for højt, og batteriet lades mere for hver nat. Brug inverterens egen tæller for husforbrug -- den udfyldes automatisk for understøttede mærker. Skal være en rå tæller, der kun stiger og aldrig nulstilles, ikke en Daily Utility Meter-hjælper (PwMngt håndterer selv nulstillingen ved midnat). Kun sensorer med enheden \"kWh\" vises.",
           "main_fuse_load_l1": "Den entity, der viser den aktuelle belastning (A) på fase L1 af ejendommens hovedsikring. Kun sensorer med enheden \"A\" vises. Valgfri -- lad feltet stå tomt (\"Ikke tilgængelig\"), hvis du ikke har en fasestrømsmåler; værdien regnes så som 0.",
           "main_fuse_load_l2": "Den entity, der viser den aktuelle belastning (A) på fase L2 af ejendommens hovedsikring. Kun sensorer med enheden \"A\" vises. Valgfri -- lad feltet stå tomt (\"Ikke tilgængelig\"), hvis du ikke har en fasestrømsmåler; værdien regnes så som 0.",
           "main_fuse_load_l3": "Den entity, der viser den aktuelle belastning (A) på fase L3 af ejendommens hovedsikring. Kun sensorer med enheden \"A\" vises. Valgfri -- lad feltet stå tomt (\"Ikke tilgængelig\"), hvis du ikke har en fasestrømsmåler; værdien regnes så som 0.",
@@ -381,7 +381,9 @@
               "covering_house_car_charging": "Bil lader - batteriet dækker kun huset",
               "car_charging_pv_to_car": "Bil lader - PV til huset og bilen",
               "car_charging_pv_to_battery": "Bil lader - PV-overskud i batteriet",
-              "car_charging_on_surplus": "Bil lader på PV-overskud - frigivet"
+              "car_charging_on_surplus": "Bil lader på PV-overskud - frigivet",
+              "covering_tenants": "Dækker også lejerne - hovedmåleren på 0 W",
+              "tenants_paused_house_reserve": "Lejerne er sat på pause - husets reserve er nået"
             }
           },
           "target_power": {

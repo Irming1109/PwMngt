@@ -87,6 +87,7 @@ from .data.savings_data import (
     PwMngtSavingsPeriodSensor,
 )
 from .data.grid_purchase_cost import grid_purchase_cost_entities
+from .data.tenants_profile import PwMngtTenantsProfileSensor
 from .data.inverter_derived_data import (
     PwMngtBatteryPvChargedDerivedSensor,
     PwMngtPvDirectConsumptionDerivedSensor,
@@ -177,6 +178,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         sensors.append(PwMngtGridSplitSensor(description, entry, entity_map_key, split_fn))
         description, source_split_key = PwM_PV_MAIN_METER_INTEGRAL_SENSOR
         sensors.append(PwMngtEnergyIntegrationSensor(description, entry, source_split_key))
+        # Issue #187: the tenants behind the main meter, outside the
+        # inverter's own meter -- see PwMngtTenantsPowerSensor.
+        sensors.append(PwMngtTenantsPowerSensor(PwM_PV_TENANTS_POWER_SENSOR, entry))
+        description, source_split_key = PwM_PV_TENANTS_INTEGRAL_SENSOR
+        sensors.append(PwMngtEnergyIntegrationSensor(description, entry, source_split_key))
+        sensors.append(PwMngtTenantsProfileSensor(entry))
 
     # Issue #77: the inverter's own consumption (W) and today's kWh of it.
     # Issue #97: the house's power.
@@ -922,6 +929,36 @@ PwM_PV_MAIN_METER_INTEGRAL_SENSOR: tuple[SensorEntityDescription, str] = (
 )
 
 
+# Issue #187 -- no Node-RED counterpart: what the tenants behind the main
+# meter use, i.e. the main meter minus the inverter's own grid meter (both
+# positive = buying). Only created with Main meter power picked. Signed on
+# purpose: the two meters update at different moments, so the difference
+# dips below 0 now and then -- clamping those dips away would count every
+# one of them up and overstate the tenants. The energy counter is
+# therefore state_class TOTAL (it may fall a little), and
+# data/tenants_profile.py clamps each whole hour at 0 instead.
+PwM_PV_TENANTS_POWER_SENSOR = SensorEntityDescription(
+    key="tenants_power",
+    name="Tenants power",
+    icon="mdi:home-group",
+    device_class=SensorDeviceClass.POWER,
+    state_class=SensorStateClass.MEASUREMENT,
+    native_unit_of_measurement="W",
+)
+PwM_PV_TENANTS_INTEGRAL_SENSOR: tuple[SensorEntityDescription, str] = (
+    SensorEntityDescription(
+        key="tenants_energy",
+        name="Tenants energy",
+        icon="mdi:home-group",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement="kWh",
+        suggested_display_precision=2,
+    ),
+    "tenants_power",
+)
+
+
 # Issue #151: the daily totals with a last_period attribute (yesterday's
 # total). Not PV production today -- Claus 2026-12-01: that one is on the
 # Energy dashboard.
@@ -1445,6 +1482,56 @@ class PwMngtGridSplitSensor(SensorEntity):
         self._attr_native_value = self._split_fn(value * self._sign)
         self._attr_available = True
         self.async_write_ha_state()
+
+class PwMngtTenantsPowerSensor(SensorEntity):
+    """Issue #187: Main meter power minus Grid power (W, both normalized
+    to positive = buying via pv_properties.power_sign()) -- what the
+    tenants behind the main meter use. Unavailable while either source
+    is; signed, see PwM_PV_TENANTS_POWER_SENSOR. With the main meter and
+    the inverter's meter being the same meter it simply reads about 0."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(self, description: SensorEntityDescription, entry: ConfigEntry) -> None:
+        self.entity_description = description
+        self._attr_unique_id = f"{entry.entry_id}_pv_{description.key}"
+        self._attr_device_info = pv_device_info(entry)
+        self._attr_native_value = None
+        self._attr_available = False
+        entity_map = entry.options.get(CONF_ENTITY_MAP, {})
+        self._main_entity_id = entity_map.get(ENTITY_KEY_MAIN_METER_POWER) or None
+        self._grid_entity_id = entity_map.get(ENTITY_KEY_GRID_POWER) or None
+        self._main_sign = pv_properties.power_sign(entry, ENTITY_KEY_MAIN_METER_POWER)
+        self._grid_sign = pv_properties.power_sign(entry, ENTITY_KEY_GRID_POWER)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if not self._main_entity_id or not self._grid_entity_id:
+            return
+
+        @callback
+        def _handle_source_update(event) -> None:  # pylint: disable=unused-argument
+            self._recompute()
+
+        self.async_on_remove(
+            async_track_state_change_event(
+                self.hass, [self._main_entity_id, self._grid_entity_id], _handle_source_update
+            )
+        )
+        self._recompute()
+
+    @callback
+    def _recompute(self) -> None:
+        main = read_float_state(self.hass.states.get(self._main_entity_id))
+        grid = read_float_state(self.hass.states.get(self._grid_entity_id))
+        if main is None or grid is None:
+            self._attr_available = False
+        else:
+            self._attr_native_value = round(main * self._main_sign - grid * self._grid_sign, 1)
+            self._attr_available = True
+        self.async_write_ha_state()
+
 
 # Decimals of an energy-integration sensor's state (kWh). The display
 # uses suggested_display_precision; this only keeps the stored state

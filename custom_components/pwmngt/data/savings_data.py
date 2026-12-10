@@ -219,6 +219,7 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     CONF_ENTITY_MAP,
     DOMAIN,
+    ENTITY_KEY_MAIN_METER_POWER,
     ENTITY_KEY_BATTERY_DISCHARGE_HOURLY,
     ENTITY_KEY_BATTERY_GRID_CHARGE_HOURLY,
     ENTITY_KEY_ELECTRICITY_TAX_FULL_RATE,
@@ -581,6 +582,9 @@ class HourlyCountersState:
     battery_discharge: HourlyCounterState = field(default_factory=HourlyCounterState)
     # Issue #164: PwM PV's Energy export.
     grid_export: HourlyCounterState = field(default_factory=HourlyCounterState)
+    # Issue #187: PwM PV's Tenants energy and Main meter energy import.
+    tenants: HourlyCounterState = field(default_factory=HourlyCounterState)
+    main_meter_import: HourlyCounterState = field(default_factory=HourlyCounterState)
 
 
 @dataclass
@@ -1209,6 +1213,8 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                 "battery_grid_charge": vars(counters.battery_grid_charge),
                 "battery_discharge": vars(counters.battery_discharge),
                 "grid_export": vars(counters.grid_export),
+                "tenants": vars(counters.tenants),
+                "main_meter_import": vars(counters.main_meter_import),
             },
             "last_hour_price": self.ledger.last_hour_price,
             "this_hour_price": self.ledger.this_hour_price,
@@ -1283,6 +1289,8 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                         counters_raw.get("battery_discharge")
                     ),
                     grid_export=_counter_from_restored(counters_raw.get("grid_export")),
+                    tenants=_counter_from_restored(counters_raw.get("tenants")),
+                    main_meter_import=_counter_from_restored(counters_raw.get("main_meter_import")),
                 ),
                 last_hour_price=_price_from_restored(last_hour_raw),
                 this_hour_price=_price_from_restored(this_hour_raw),
@@ -1616,9 +1624,25 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
             self._grid_import_entity_id, counters.grid_import
         )
         purchase_ready = household_consumption is not None and grid_import is not None
+        # Issue #187: tenants behind the main meter -- the purchase is the
+        # main meter's, the consumption the house's plus the tenants', and
+        # what the inverter sends to the tenants isn't export. None without
+        # Main meter power; with it, both must be readable to book.
+        tenants = self._read_tenants_counters()
+        if tenants is not None and (tenants[0] is None or tenants[1] is None):
+            purchase_ready = False
+        tenants_kwh = 0.0
         if purchase_ready:
             counters.household_consumption = household_state
             counters.grid_import = grid_import_state
+            if tenants is not None:
+                fresh = tenants[4]
+                counters.tenants, counters.main_meter_import = tenants[2], tenants[3]
+                if fresh:
+                    # A new baseline books 0 kWh: this hour as before.
+                    tenants = None
+                else:
+                    tenants_kwh = max(tenants[0], 0.0)
         battery_grid_charge, battery_grid_charge_state = self._read_counter(
             self._battery_grid_charge_entity_id, counters.battery_grid_charge
         )
@@ -1668,11 +1692,15 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                 self.hass, self._entry
             )
             current_tax_period_id = self._current_tax_period_id()
+            purchase_consumption, purchase_import = household_consumption, grid_import
+            if tenants is not None:
+                purchase_consumption = household_consumption + tenants_kwh
+                purchase_import = tenants[1]
             self._ledger.purchase = calculate_purchase_prices(
                 self._ledger.purchase,
                 last_hour_real_price,
-                household_consumption,
-                grid_import,
+                purchase_consumption,
+                purchase_import,
                 tax_full_rate,
                 tax_reduced_enabled,
                 tax_threshold_kwh,
@@ -1685,17 +1713,20 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                 "run -- a required hourly reading is missing"
             )
 
-        self._book_export(sold_from_grid)
+        self._book_export(sold_from_grid, tenants_kwh)
 
         # Issue #53: after the booking, so the hour just booked counts in
         # the period it belongs to.
         self._roll_periods_and_write()
         self._dispatch_headline_values()
 
-    def _book_export(self, sold_from_grid: float) -> None:
+    def _book_export(self, sold_from_grid: float, tenants_kwh: float = 0.0) -> None:
         """Issue #164: the hour's export at the hour's sale price. Without
         a sale price the counter keeps its baseline, so the hour is booked
-        with the next one that has a price."""
+        with the next one that has a price. Issue #187: what the inverter
+        sent out went to the tenants first (tenants_kwh) -- only the rest
+        reached the grid; the tenants' part is in the purchase run at the
+        purchase price instead."""
         price = self._ledger.last_hour_sale_price
         if price is None:
             return
@@ -1706,8 +1737,36 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
             return
         self._ledger.counters.grid_export = export_state
         self._ledger.export = calculate_export_income(
-            self._ledger.export, export_kwh, sold_from_grid, price
+            self._ledger.export, max(export_kwh - tenants_kwh, 0.0), sold_from_grid, price
         )
+
+    def _read_tenants_counters(
+        self,
+    ) -> tuple[float | None, float | None, HourlyCounterState, HourlyCounterState, bool] | None:
+        """Issue #187: (tenants kWh, main meter import kWh, both new counter
+        states, and whether either got a new baseline -- then its 0 kWh
+        isn't the hour's) -- None without Main meter power."""
+        if not self._entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_MAIN_METER_POWER):
+            return None
+        registry = er.async_get(self.hass)
+        counters = self._ledger.counters
+        tenants_kwh, tenants_state = self._read_counter(
+            registry.async_get_entity_id("sensor", DOMAIN, f"{self._entry.entry_id}_pv_tenants_energy"),
+            counters.tenants,
+        )
+        main_kwh, main_state = self._read_counter(
+            registry.async_get_entity_id(
+                "sensor", DOMAIN, f"{self._entry.entry_id}_pv_main_meter_energy_import"
+            ),
+            counters.main_meter_import,
+        )
+        fresh = (
+            counters.tenants.last_raw_value is None
+            or counters.main_meter_import.last_raw_value is None
+            or tenants_state.last_entity_id != counters.tenants.last_entity_id
+            or main_state.last_entity_id != counters.main_meter_import.last_entity_id
+        )
+        return tenants_kwh, main_kwh, tenants_state, main_state, fresh
 
     def _grid_export_entity_id(self) -> str | None:
         """Issue #164: PwM PV's Energy export (sensor.py), found by its
