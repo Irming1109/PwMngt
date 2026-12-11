@@ -784,9 +784,16 @@ def _tenants_target(st: BatteryHoldState, inputs: BatteryHoldInputs, starting: b
     return target
 
 
-def _tenants_wanted(st: BatteryHoldState, inputs: BatteryHoldInputs, soc: float, limit: float) -> tuple[bool, bool]:
+def _tenants_wanted(
+    st: BatteryHoldState, inputs: BatteryHoldInputs, soc: float, limit: float, active: bool
+) -> tuple[bool, bool]:
     """Issue #187: (cover the tenants now, paused at the house's floor).
-    Updates the tenants' timers in st."""
+    Updates the tenants' timers in st. With the hold already active
+    (hold_min_soc), covering them is only a new remote power, no EEPROM
+    write -- so it starts at once when the tenants use above
+    _TENANTS_START_W, instead of the hold letting go first and waiting
+    _MIN_SWITCH_SECONDS to start again (Claus 2026-12-11: the day hold let
+    go at 17:00 and the tenants waited until 17:10, at two writes)."""
     now = inputs.now
     usable = (
         inputs.tenants_cover
@@ -816,7 +823,11 @@ def _tenants_wanted(st: BatteryHoldState, inputs: BatteryHoldInputs, soc: float,
             return False, True
         quiet = st.tenants_low_start and now - st.tenants_low_start >= _TENANTS_STOP_SECONDS
         return not quiet, False
-    busy = st.tenants_high_start and now - st.tenants_high_start >= _TENANTS_START_SECONDS
+    busy = (
+        tenants_power >= _TENANTS_START_W
+        if active
+        else st.tenants_high_start and now - st.tenants_high_start >= _TENANTS_START_SECONDS
+    )
     if not busy:
         return False, False
     if soc < floor + _TENANTS_FLOOR_HYSTERESIS:
@@ -973,7 +984,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
 
     # Issue #187: the tenants behind the main meter, above the house's
     # floor. A car outranks them (the battery never covers a car).
-    tenants_cover, tenants_paused = _tenants_wanted(st, inputs, soc, limit)
+    tenants_cover, tenants_paused = _tenants_wanted(st, inputs, soc, limit, active)
     tenants_ending = st.tenants_covering and not tenants_cover
 
     if car_cover:
