@@ -113,18 +113,19 @@ morning and the card promised more kWh than it holds (10 kWh battery,
 reserve 49 %: 10.4 kWh promised, about 4.3 kWh room).
 Issue #181 (Claus 2026-12-07): the evening no longer takes its share
 first. When the daytime and evening hours together need more than the
-battery holds up to the ceiling, fit_battery_hours() gives the room to the
-dearest hours, whatever the time of day -- the evening hours in time order
-(the evening is free from 17:00, so the battery covers them from 17 on),
-and the dearest hour that doesn't fit whole takes what is left when no
-chosen hour comes after it. The evening reserve is then only what the
+battery holds up to the ceiling, fit_battery_hours() splits the room
+between day and evening where it saves the most, whatever the time of day.
+The evening is weighed as a whole, in time order (it is free from 17:00,
+so the battery covers it from 17 on), so a cheap 17 doesn't keep the
+battery from dearer hours after it. A daytime hour that doesn't fit whole
+takes what is left when no chosen daytime hour comes after it. The evening
+reserve is then only what the
 chosen evening hours need. On 2026-12-07 07-09 cost 6.1-7.2 kr and 17-20
 3.5-4.2 kr: Torsten's 11 kWh battery was charged to 100 %, held there
 06-08 (#155) and at 80 % 10-16 for the evening, while the house bought from
 the grid. A normal day -- the evening dearest, or everything fits -- gives
 the same plan as before. #155's hold above the ceiling needs no change:
-the hours it holds the battery in are now always cheaper than the ones it
-is kept for.
+it only holds the battery in hours the split left out.
 
 Day end at 16:55 (issue #2, Node-RED: inject "16:55" on the same tab):
 a "yes_today" still standing then goes back to "not_calculated" and a
@@ -624,6 +625,9 @@ _MOVE_MIN_GAIN = 0.10
 # 17-21 (#50), after that the battery is free. They charge towards the
 # night's charge_target, as the night does.
 TONIGHT_START_HOUR = 21
+# Issue #181: less than this (kWh) in an hour is not worth planning for
+# (fit_battery_hours()).
+_MIN_FITTED_KWH = 0.05
 # Issue #166: how many times plan_with_today_charge() plans before it
 # settles for the first plan.
 _TODAY_CHARGE_PASSES = 3
@@ -1063,68 +1067,101 @@ def fit_battery_hours(
     day_needs: dict[int, float],
     evening_needs: dict[int, float],
     room_kwh: float,
+    energy_cost: float = 0.0,
 ) -> FittedHours:
     """Issue #104/#181: the daytime and evening hours the battery's room
-    (kWh) covers. All of them when they fit. Otherwise the dearest hour
-    first, whatever the time of day -- the evening no longer takes its
-    share before the day (Torsten 2026-12-07: 07-08 at 6.2-7.2 kr bought
-    from the grid while 80 % was kept for 17-20 at 3.5-4.2 kr).
+    (kWh) covers. All of them when they fit. Otherwise the split between
+    day and evening that saves the most -- each kWh its hour's price less
+    energy_cost (kr per kWh the house gets) -- whatever the time of day:
+    the evening no longer takes its share before the day (Torsten
+    2026-12-07: 07-08 at 6.2-7.2 kr bought from the grid while 80 % was
+    kept for 17-20 at 3.5-4.2 kr).
 
     The battery discharges in time order: the evening is free from 17:00
     (Node-RED's FRI_17_21), so it covers the evening hours from the first
-    one on -- only the earliest evening hour not yet chosen competes. An
-    hour that doesn't fit whole gets the room left when no chosen hour comes
-    after it (the battery stops at the floor in it, Torsten 2026-12-07: 08
-    at 7.17 kr skipped for the cheaper 09-10); otherwise it would take what
-    the later, dearer hours were chosen for, so it is skipped."""
-    days = [hour for hour in day_hours if day_needs.get(hour, 0.0) > 0]
+    one on, the last of them perhaps in part. The evening is therefore
+    weighed as a whole -- a cheap 17 is worth taking for dearer hours after
+    it (taken one hour at a time, 17 at 2.6 kr kept 18-20 at 3.9-4.3 kr
+    from the battery and gave it to 07-12 at 2.7-3.3 kr)."""
     evenings = sorted(evening_hours)
-    total = sum(day_needs.get(h, 0.0) for h in days) + sum(evening_needs.get(h, 0.0) for h in evenings)
-    if total <= room_kwh:
+    evening_total = sum(evening_needs.get(h, 0.0) for h in evenings)
+    day_total = sum(day_needs.get(h, 0.0) for h in day_hours)
+    if day_total + evening_total <= room_kwh:
         return FittedHours(
             day_hours=list(day_hours),
-            day_kwh=sum(day_needs.get(h, 0.0) for h in day_hours),
+            day_kwh=day_total,
             evening_hours=evenings,
-            evening_kwh=sum(evening_needs.get(h, 0.0) for h in evenings),
+            evening_kwh=evening_total,
         )
-    left = max(room_kwh, 0.0)
-    chosen_day: dict[int, float] = {}
-    chosen_evening: dict[int, float] = {}
-    while left > 0.05:
-        options = list(days)
-        if evenings:
-            options.append(evenings[0])
-        if not options:
-            break
-        hour = max(options, key=lambda h: (prices_tomorrow[h], -h))
-        is_evening = bool(evenings) and hour == evenings[0]
-        need = evening_needs.get(hour, 0.0) if is_evening else day_needs.get(hour, 0.0)
-        chosen_hours = [*chosen_day, *chosen_evening]
-        if need <= left:
-            amount = need
-        elif not any(h > hour for h in chosen_hours):
-            amount = left
-        else:
-            amount = 0.0
-        if is_evening:
-            evenings.pop(0)
-            if amount <= 0:
-                break
-            chosen_evening[hour] = amount
-        else:
-            days.remove(hour)
-            if amount > 0:
-                chosen_day[hour] = amount
-        left -= amount
-        if 0 < amount < need:
-            # The rest of the room went into this hour.
-            break
+    room = max(room_kwh, 0.0)
+    dearest_days = sorted(
+        (hour for hour in day_hours if day_needs.get(hour, 0.0) > 0),
+        key=lambda h: (-prices_tomorrow[h], h),
+    )
+    # The shares worth trying: the evening up to the end of each hour, and
+    # what the dearest daytime hours leave of the room.
+    shares = {0.0, room}
+    used = 0.0
+    for hour in evenings:
+        used += evening_needs.get(hour, 0.0)
+        shares.add(used)
+    used = 0.0
+    for hour in dearest_days:
+        used += day_needs[hour]
+        shares.add(room - used)
+
+    best: tuple[float, dict[int, float], dict[int, float]] | None = None
+    # The largest evening share first, so it wins when two save the same.
+    for share in sorted({min(s, evening_total) for s in shares if 0 <= s <= room}, reverse=True):
+        evening = _fill_evening_hours(evenings, evening_needs, share)
+        day = _fill_day_hours(dearest_days, day_needs, room - share)
+        saved = sum(
+            energy * (prices_tomorrow[hour] - energy_cost)
+            for hour, energy in [*evening.items(), *day.items()]
+        )
+        if best is None or saved > best[0] + 1e-9:
+            best = (saved, day, evening)
+    _saved, chosen_day, chosen_evening = best  # type: ignore[misc]
     return FittedHours(
         day_hours=sorted(chosen_day),
         day_kwh=sum(chosen_day.values()),
         evening_hours=sorted(chosen_evening),
         evening_kwh=sum(chosen_evening.values()),
     )
+
+
+def _fill_evening_hours(hours: list[int], needs: dict[int, float], kwh: float) -> dict[int, float]:
+    """Issue #181: hour -> kWh covered when the evening has kwh -- in time
+    order, as the battery is free to discharge."""
+    filled: dict[int, float] = {}
+    left = kwh
+    for hour in hours:
+        energy = min(needs.get(hour, 0.0), left)
+        if left <= _MIN_FITTED_KWH:
+            break
+        filled[hour] = energy
+        left -= energy
+    return filled
+
+
+def _fill_day_hours(dearest: list[int], needs: dict[int, float], kwh: float) -> dict[int, float]:
+    """Issue #104/#181: hour -> kWh covered when the daytime hours (dearest
+    first) share kwh. An hour that doesn't fit whole gets what is left when
+    no chosen daytime hour comes after it -- the battery stops at the
+    evening's reserve in it (Torsten 2026-12-07: 08 at 7.17 kr skipped for
+    the cheaper 09-10); otherwise it would take what the later, dearer
+    hours were chosen for, so it is skipped."""
+    filled: dict[int, float] = {}
+    left = kwh
+    for hour in dearest:
+        if left <= _MIN_FITTED_KWH:
+            break
+        need = needs[hour]
+        if need > left and any(later > hour for later in filled):
+            continue
+        filled[hour] = min(need, left)
+        left -= filled[hour]
+    return filled
 
 
 def day_hour_needs(
@@ -1842,6 +1879,7 @@ def calculate_battery_charge_decision(
             day_hour_needs(inputs.day_hourly_consumption, inputs.pv_hourly_tomorrow),
             evening_hourly,
             max(ceiling - inputs.battery_min_soc, 0.0) / 100 * inputs.battery_size / inputs.battery_factor,
+            avg_charge_price * inputs.battery_factor,
         )
         day_hours, day_kwh = fitted.day_hours, fitted.day_kwh
         covered_hours, covered_kwh = fitted.evening_hours, fitted.evening_kwh
