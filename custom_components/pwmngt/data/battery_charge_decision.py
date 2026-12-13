@@ -386,6 +386,12 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     "today_covered_date",
     "today_covered_hours",
     "today_day_hours",
+    # Issue #187: the tenants' share of tonight's charge for the battery
+    # card (_tenants_attributes()) -- listed here so a restart keeps them.
+    "tenants_source",
+    "tenants_expected_kwh",
+    "tenants_soc",
+    "tenants_kwh",
     # Average price (kr/kWh) of the cheapest hours picked for grid
     # charging, and of the most expensive evening hours they're compared
     # against. Old: "gns_billigste_timer" / "gns_dyreste_timer".
@@ -689,6 +695,10 @@ _CARRIED_TO_TODAY = frozenset(
         "sale_pv_kwh",
         "sale_profit",
         "start_soc",
+        "tenants_source",
+        "tenants_expected_kwh",
+        "tenants_soc",
+        "tenants_kwh",
         *_MANUAL_ATTRIBUTES,
     }
 )
