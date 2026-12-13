@@ -3253,7 +3253,6 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             battery_factor=pv_properties.battery_factor(self.hass, self._entry),
             battery_sale_factor=pv_properties.battery_sale_factor(self.hass, self._entry),
         )
-        house_inputs = inputs
         tenants_hourly: list[float] | None = None
         tenants_source: str | None = None
         if pv_properties.tenants_cover_on(self.hass, self._entry):
@@ -3356,8 +3355,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         tenants_attributes = self._tenants_attributes(
             status,
             attributes,
-            house_inputs,
-            start_soc_with(house_inputs),
+            inputs,
             tenants_hourly,
             tenants_source,
         )
@@ -3401,19 +3399,24 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self,
         status: str,
         attributes: dict[str, Any],
-        house_inputs: BatteryChargeInputs,
-        house_start_soc_for: Callable[[frozenset[int]], float | None],
+        inputs: BatteryChargeInputs,
         tenants_hourly: list[float] | None,
         tenants_source: str | None,
     ) -> dict[str, Any]:
-        """Issue #187: what the automation's plan charges extra tonight for
-        the tenants, for the battery card -- tenants_soc (points of the
-        charge target) and tenants_kwh, by planning once more for the house
-        alone; tenants_expected_kwh, the tenants' kWh tomorrow the plan
-        counted with, and tenants_source (TENANTS_SOURCE_*). All None while
-        "Cover tenants from battery" is off. A sale and a full charge can
-        change with the tenants too, so this is the charge target's
-        difference, not only the tenants' own hours."""
+        """Issue #187: the tenants' share of tonight's charge, for the
+        battery card -- tenants_kwh, their expected kWh in the hours the
+        plan covers from the battery (day_hours and covered_hours, where
+        battery_hold covers them, tenants_allowed()), and tenants_soc, the
+        same in points of the battery (times battery_factor, as the plan
+        counts it); tenants_expected_kwh, their kWh tomorrow the plan
+        counted with, and tenants_source (TENANTS_SOURCE_*). All None
+        while "Cover tenants from battery" is off; 0 when tonight doesn't
+        charge.
+
+        Not the charge target's difference to a plan for the house alone
+        (Claus 2026-12-13): that plan picks more hours from the cheaper
+        charge and ends near the same target, so the tenants read as 1 %
+        while they take ~14 kWh of the hours the plan covers."""
         result: dict[str, Any] = {
             "tenants_source": tenants_source,
             "tenants_expected_kwh": None,
@@ -3424,22 +3427,18 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             return result
         if tenants_hourly is not None:
             result["tenants_expected_kwh"] = round(sum(tenants_hourly), 1)
-        if tenants_source == TENANTS_SOURCE_LEFT_OUT:
+        if tenants_source == TENANTS_SOURCE_LEFT_OUT or tenants_hourly is None:
             return result
-        try:
-            house_status, house_attributes = plan_with_today_charge(
-                house_inputs, house_start_soc_for
-            )
-        except Exception:  # noqa: BLE001 -- only for the card, never the plan
-            LOGGER.exception("PwMngt: could not plan without the tenants")
-            return result
-        extra = max(
-            0.0,
-            auto_charge_target(status, attributes)
-            - auto_charge_target(house_status, house_attributes),
+        kwh = 0.0
+        if auto_charge_target(status, attributes) > 0:
+            hours = set(attributes.get("day_hours") or []) | set(attributes.get("covered_hours") or [])
+            kwh = sum(tenants_hourly[hour] for hour in hours if 0 <= hour < 24)
+        result["tenants_kwh"] = round(kwh, 1)
+        result["tenants_soc"] = (
+            round(kwh * inputs.battery_factor / inputs.battery_size * 100)
+            if inputs.battery_size > 0
+            else None
         )
-        result["tenants_soc"] = round(extra)
-        result["tenants_kwh"] = round(extra / 100 * house_inputs.battery_size, 1)
         return result
 
     def _apply_sale_revision(
