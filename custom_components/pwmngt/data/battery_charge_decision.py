@@ -555,6 +555,12 @@ _STATUS_NOT_CALCULATED = "not_calculated"
 _STATUS_MANUAL_NO = "no_manual"  # Issue #105.
 _STATUS_YES_TODAY = "yes_today"
 _STATUS_YES_TOMORROW = "yes_tomorrow"
+# Issue #187: today's grid charged plan -- a fact about a charge that has
+# happened, so only midnight replaces it: kept when the charge ends, when
+# the next plan is made, on "manual" and on a postpone (Claus 2026-12-14:
+# a short auto -> manual -> auto at a restart cleared them, and the
+# tenants weren't covered that evening).
+_TODAY_COVERED_KEYS = ("today_covered_date", "today_covered_hours", "today_day_hours")
 # Issue #105: a manual target can still change the night that is running
 # until this hour; the night's charge hours are 0-5.
 _NIGHT_END_HOUR = 6
@@ -564,9 +570,7 @@ _RUNTIME_ATTRIBUTES = (
     "extended_hours",
     "charge_watchdog",
     "last_charge",
-    "today_covered_date",
-    "today_covered_hours",
-    "today_day_hours",
+    *_TODAY_COVERED_KEYS,
 )
 
 # battery_command (select.py) options meaning tonight's grid charge is
@@ -2720,9 +2724,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         else:
             self._attr_native_value = _STATUS_DEFERRED
             self._stop_running_charge()
-        self._attr_extra_state_attributes = {
-            key: None for key in PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES
-        }
+        self._clear_plan()
         self.async_write_ha_state()
         if cancelled:
             # Issue #44 (Node-RED: trigger "Udskydning annulleres", outside
@@ -2741,13 +2743,20 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             return
         if old_state.state == "auto" and new_state.state == "manual":
             self._attr_native_value = _STATUS_NOT_CALCULATED
-            self._attr_extra_state_attributes = {
-                key: None for key in PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES
-            }
+            self._clear_plan()
             self._stop_running_charge()
             self.async_write_ha_state()
         elif old_state.state == "manual" and new_state.state == "auto":
             self._run()
+
+    def _clear_plan(self) -> None:
+        """Clear the plan's attributes -- all but today's covered hours
+        (_TODAY_COVERED_KEYS, issue #187), which only midnight replaces."""
+        previous = self._attr_extra_state_attributes
+        self._attr_extra_state_attributes = {
+            key: previous.get(key) if key in _TODAY_COVERED_KEYS else None
+            for key in PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES
+        }
 
     def _stop_running_charge(self) -> None:
         """Set battery_command to "internal" if a charge_now_* command is
@@ -3023,7 +3032,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         }
         self._attr_extra_state_attributes["last_charge"] = last_charge
         # Issue #187: the charge ended, but the day it was for goes on.
-        for key in ("today_covered_date", "today_covered_hours", "today_day_hours"):
+        for key in _TODAY_COVERED_KEYS:
             self._attr_extra_state_attributes[key] = attributes.get(key)
         self.async_write_ha_state()
 
@@ -3391,9 +3400,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         previous = self._attr_extra_state_attributes
         if previous.get("today_covered_date") == inputs.today:
             # Issue #187: today's covered hours outlive tomorrow's plan.
-            attributes["today_covered_date"] = inputs.today
-            attributes["today_covered_hours"] = previous.get("today_covered_hours")
-            attributes["today_day_hours"] = previous.get("today_day_hours")
+            attributes.update({key: previous.get(key) for key in _TODAY_COVERED_KEYS})
         if previous.get("today_charge_date") == attributes.get("today_charge_date") is not None:
             # Issue #168: a re-plan the same evening keeps the hours already
             # skipped.
