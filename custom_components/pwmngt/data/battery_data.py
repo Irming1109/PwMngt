@@ -74,7 +74,17 @@ Deliberate differences from Node-RED:
   the battery is held above 95 % for the hours it was charged for (the
   day plan, a sale) instead of using it in the morning. Every hold under
   the ceiling still follows the SoC, so it never makes the battery buy.
-  A charge to 95 % or less changes nothing.
+  Claus 2026-12-14: a night charge above
+  battery_nightly_target is what the protection of grid power holds until
+  17:00, at any level (night_charge_target(), _target_floor()) -- only
+  there, so the summer charge curve keeps battery_nightly_target. The
+  night plan's charge_target (72 %) was
+  above the nightly target (64 %), so only the night price protection
+  held the charge, one point under the SoC (the grid cells lag the SoC);
+  the hold the charge ended in (hold_min_soc) discharged down to it, the
+  protection followed the SoC down, and the battery covered the house
+  from 74 to 67 % between 05:26 and 06:29 -- hours the plan left to the
+  grid. Only above 95 % does it lift the ceiling.
 - DIFF (Claus, 27-10-2026): Node-RED's latch "stop forcing once SoC
   reaches min_soc" (it reads last run's forced_charge back) is left out.
   It runs after the "Lad nu" rule there, so during a charge_now_* command
@@ -454,8 +464,8 @@ class BatteryInputs:
     sale_floors: list[float] | None = None
     # The charge decision's charge_target, when it includes a sale.
     sale_target: float | None = None
-    # Issue #155: the charge decision's charge_target while it is
-    # "yes_today" -- above _MIN_SOC_CEILING it is held (high_charge_target()).
+    # Issue #155 (and Claus 2026-12-14): the charge decision's charge_target while it is
+    # "yes_today" -- protected until 17:00 (night_charge_target()).
     night_charge_target: float | None = None
     # Issue #71: prices and needs for plan_pv_release(); None = not known.
     pv_release: "PvReleaseInputs | None" = None
@@ -532,9 +542,10 @@ class BatteryLedger:
     # battery_nightly_target) -- held as target until the last sale hour,
     # effective_target().
     sale_target: float | None = None
-    # Issue #155: today's night charge target when it was above
-    # _MIN_SOC_CEILING -- target and ceiling until 17:00,
-    # effective_target()/min_soc_ceiling().
+    # Issue #155 (and Claus 2026-12-14): today's night charge target (the name is from #155,
+    # kept for restored ledgers) -- protected until 17:00
+    # (night_charge_target()), and above _MIN_SOC_CEILING also target and
+    # ceiling (high_charge_target(), effective_target()/min_soc_ceiling()).
     high_charge_date: str | None = None
     high_charge_target: float | None = None
     # The sale hour whose sale has reached its floor -- it doesn't start
@@ -1146,7 +1157,16 @@ def high_charge_target(ledger: "BatteryLedger", now: datetime) -> float | None:
     was above _MIN_SOC_CEILING, until 17:00 -- else None. A charge to
     100 % (a dark day, #141's full charge, #105's own target or a sale)
     is then held above 95 % for the hours it was charged for, instead of
-    being used in the morning; a charge to 95 % or less changes nothing."""
+    being used in the morning."""
+    night = night_charge_target(ledger, now)
+    return night if night is not None and night > _MIN_SOC_CEILING else None
+
+
+def night_charge_target(ledger: "BatteryLedger", now: datetime) -> float | None:
+    """Claus 2026-12-14: today's night charge target until 17:00, else None --
+    the level the night was charged to for the day plan and the evening,
+    held by the protection of grid power outside the plan's own hours
+    (see module docstring)."""
     if (
         ledger.high_charge_target is None
         or ledger.high_charge_date != now.date().isoformat()
@@ -1314,16 +1334,14 @@ def calculate_battery_data(
         sale_hours = [int(h) for h in inputs.sale_hours]
         sale_floors = [float(v) for v in inputs.sale_floors]
         sale_target = target if sale_hours else None
-    # Issue #155: a night charge above the ceiling, remembered for the day.
+    # Issue #155 (and Claus 2026-12-14): today's night charge target, remembered for the day
+    # (the ledger field keeps its old name, so a restart keeps it).
     high_charge_date = previous.high_charge_date
     high_charge_target_value = previous.high_charge_target
     if high_charge_date != today:
         high_charge_date, high_charge_target_value = None, None
     if inputs.night_charge_target is not None:
-        if inputs.night_charge_target > _MIN_SOC_CEILING:
-            high_charge_date, high_charge_target_value = today, float(inputs.night_charge_target)
-        else:
-            high_charge_date, high_charge_target_value = None, None
+        high_charge_date, high_charge_target_value = today, float(inputs.night_charge_target)
     day_ledger = BatteryLedger(
         sale_date=sale_date,
         sale_hours=sale_hours,
@@ -1559,14 +1577,16 @@ def calculate_battery_data(
     # ---- Protect grid-bought energy until the target end time -----------
     # Holds the battery at the level it has after a night charge (see
     # _target_floor()). Can only raise min_soc. Uses the cells after this
-    # run's rise/fall.
+    # run's rise/fall. Claus 2026-12-14: up to tonight's charge target, when the
+    # night was charged above the target.
+    night_target = night_charge_target(day_ledger, inputs.now)
     target_floor_date, target_floor = _target_floor(
         previous,
         today,
         target_protection_active,
         any(v != 0 for v in cells),
         soc,
-        target,
+        target if night_target is None else max(target, night_target),
         ceiling,
     )
     if target_floor is not None:
