@@ -7,10 +7,12 @@ Tenants use power at fixed times (Claus 2026-12-10: Monday morning,
 Wednesday and Sunday afternoon), so one average for all days would hit
 wrong. Each weekday x hour gets the median of the same weekday and hour
 over the last _PROFILE_WEEKS weeks -- the median, so one holiday or a
-week away doesn't skew it. A slot with fewer than _MIN_WEEKS measured
-weeks uses that hour's average over all days instead, and with fewer
-than _MIN_DAYS measured days the profile isn't used (None). Until then
-the plan uses a preliminary day (calculate_preliminary(), issue #187,
+week away doesn't skew it once there are three. A weekday is used from
+its first whole measured day (Claus 2026-12-14: a measured Monday beats
+an average of other days -- the Mondays are about twice the other days'
+daytime use); a weekday not measured yet uses that hour's average over
+all measured days. Before the first whole day the profile isn't used
+(None) and the plan uses a preliminary day (calculate_preliminary(), issue #187,
 Claus 2026-12-10): each hour's mean of the hours measured so far, the
 mean of all of them for an hour not measured yet -- once at least
 _MIN_PRELIMINARY_HOURS are measured. The profile starts from nothing --
@@ -46,8 +48,8 @@ from ..properties import pv_properties
 LOGGER = logging.getLogger(__name__)
 
 _PROFILE_WEEKS = 6
-_MIN_WEEKS = 3
-_MIN_DAYS = 7
+_MIN_WEEKS = 1
+_MIN_DAYS = 1
 # Issue #187: the preliminary day needs this many measured hours.
 _MIN_PRELIMINARY_HOURS = 3
 # An hour above this is a counter glitch, not tenants (a main fuse of
@@ -64,7 +66,7 @@ WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 @dataclass
 class TenantsProfile:
     """The result of calculate_tenants_profile(). slots[weekday][hour] is
-    the median kWh (None below _MIN_WEEKS weeks), hour_average[hour] the
+    the median kWh (None while that weekday isn't measured), hour_average[hour] the
     mean over all measured days."""
 
     days_measured: int = 0
