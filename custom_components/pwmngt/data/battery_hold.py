@@ -177,8 +177,11 @@ PV - MARGIN_W and moves the power in whole steps (1 Growatt-%) until the
 battery charges 0-1 step, also below 1000 W of PV, as long as PV covers
 the inverter's standby (the night's hard hold is unchanged, #48). One
 point above the limit counts as at the limit too and aims for a
-discharge of 0-1 step, which brings SoC back gently; only from two
-points above does the battery cover the house. Only the power moves, so
+discharge of 0-1 step, which brings SoC back gently -- also without PV
+(Claus 2026-12-14): the night's hard hold imports a whole step for the
+inverter's standby (~50 W on his WIT), so the battery charges ~100 W to a
+point above the limit, and there it now only covers the standby. Only
+from two points above does the battery cover the house. Only the power moves, so
 no EEPROM writes are added.
 
 Straight to the hold (issue #64, Claus 2026-11-10): a grid charge or a
@@ -748,21 +751,24 @@ def _hold_target(
     """The power (W) and status while the hold is active. At the limit
     (and one point above it, issue #189) the power is only the start of
     _limit_loop_target()."""
-    covers_standby = pv_power > standby_w
-    if soc > limit + _LIMIT_BAND_POINTS or (soc > limit and not covers_standby):
+    if soc > limit + _LIMIT_BAND_POINTS:
         # Within the hysteresis: the battery may discharge down to the limit.
         target = max(house_power, pv_power) if soc >= _FULL_SOC else house_power
         return target, STATUS_ABOVE_LIMIT
     if soc < limit:
         # Below the limit: all PV into the battery, the grid covers the house.
         return 0.0, STATUS_CATCHING_UP
-    if not covers_standby:
+    if soc > limit:
+        # One point above (Claus 2026-12-14, also without PV): PV covers the
+        # house as far as it reaches, and the loop lets the battery cover
+        # little more than the inverter's standby -- back to the limit
+        # gently instead of at the house's full power.
+        return max(0.0, min(house_power, pv_power)), STATUS_HOLDING_AT_LIMIT
+    if pv_power <= standby_w:
         # At the limit with (next to) no PV: hard hold.
         return 0.0, STATUS_HARD_HOLD_LOW_PV
-    # At the limit: PV covers the house as far as it reaches, minus a margin
-    # -- one point above, all of PV.
-    margin = _MARGIN_W if soc <= limit else 0.0
-    return max(0.0, min(house_power, pv_power - margin)), STATUS_HOLDING_AT_LIMIT
+    # At the limit: PV covers the house as far as it reaches, minus a margin.
+    return max(0.0, min(house_power, pv_power - _MARGIN_W)), STATUS_HOLDING_AT_LIMIT
 
 
 def _limit_loop_target(
