@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 COMPONENT = ROOT / "custom_components" / "pwmngt"
 MANIFEST = COMPONENT / "manifest.json"
-VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d{2})$")
+VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d{2,})$")
 # Platform files whose entity descriptions are mirrored by hand in www/pwm-cards.js.
 CARD_MIRRORED_FILES = ("select.py", "number.py", "text.py", "sensor.py")
 
@@ -69,7 +69,7 @@ last_version = last_tag.removeprefix("v")
 current, previous = version_tuple(version), version_tuple(last_version)
 info.append(f"version={version} last_tag={last_tag or '-'}")
 if current is None:
-    errors.append(f"manifest.json version '{version}' is not X.Y.ZZ (patch zero-padded to two digits).")
+    errors.append(f"manifest.json version '{version}' is not X.Y.ZZ (patch zero-padded to at least two digits, e.g. 0.5.07 or 0.5.100).")
 elif previous and current <= previous:
     major, minor, patch = previous
     errors.append(f"Version {version} is not newer than {last_tag} - bump it (suggested: {major}.{minor}.{patch + 1:02d}).")
