@@ -220,6 +220,7 @@ from ..select import signal_set_battery_command
 from .battery_charge_decision import (
     auto_detect_tomorrow_prices_entity_id,
     evening_hourly_need,
+    fit_battery_hours,
     worth_charging,
 )
 
@@ -469,6 +470,14 @@ class BatteryInputs:
     night_charge_target: float | None = None
     # Issue #71: prices and needs for plan_pv_release(); None = not known.
     pv_release: "PvReleaseInputs | None" = None
+    # Issue #181 (Claus 2026-12-14), for refit_day_floor(): today's evening
+    # hours the night charge's reserve is for (Battery charge status's
+    # today_covered_hours; None = not known), today's PV forecast per
+    # daytime hour, and the tenants' expected kWh per hour while the
+    # battery covers them (empty otherwise).
+    day_plan_covered_hours: list[int] | None = None
+    pv_today_hourly: dict[int, float] = field(default_factory=dict)
+    tenants_today_hourly: dict[int, float] = field(default_factory=dict)
     # The SoC the battery is discharged to (pv_properties.battery_min_soc(),
     # Node-RED: a fixed 5) -- the lowest min_soc, the charge curve's 09:00
     # start, and "battery empty" for the ledger.
@@ -1117,6 +1126,77 @@ def _float_or_none(value: Any) -> float | None:
         return None
 
 
+def refit_day_floor(
+    hour: int,
+    soc: float,
+    empty_soc: float,
+    reserve: float,
+    day_plan_hours: list[int],
+    covered_hours: list[int] | None,
+    release: PvReleaseInputs | None,
+    pv_today: dict[int, float],
+    tenants: dict[int, float],
+) -> float | None:
+    """Issue #181 (Claus 2026-12-14): the floor (SoC %) of this daytime
+    hour of the night charge's plan once the battery has run short of the
+    plan -- None leaves the plan's own floor.
+
+    The plan keeps `reserve` for the evening hours it covers (17-20) all
+    day, whatever happens to the day: on 2026-12-14 the house used ~7 kWh
+    an hour against the planned ~4, the battery reached the reserve by
+    10:00, and 16 at 4.39 kr then bought from the grid while the reserve
+    waited for 20 at 3.44 kr. When what is left above the minimum no longer
+    covers the remaining daytime hours of the plan and the evening, it is
+    shared out again as the night charge does it (fit_battery_hours(): the
+    evening in time order from 17, the rest to the dearest daytime hours),
+    with today's prices. This hour may then use the battery down to what
+    the chosen hours after it need -- an hour not chosen keeps it all for
+    the dearer hours after it (the floor is SoC, rounded up).
+
+    The evening's need is the plan's own reserve spread over its hours;
+    a daytime hour's is the house's average less today's PV forecast, plus
+    the tenants while the battery covers them. A remaining daytime hour
+    with more PV than the house uses leaves the plan alone: the PV refills
+    the battery, which the plan's own floors already count on (#70/#163)."""
+    if release is None or release.battery_size <= 0 or not covered_hours:
+        return None
+    days = sorted(h for h in day_plan_hours if hour <= h < _DAY_PLAN_END_HOUR)
+    evenings = sorted(h for h in covered_hours if h >= _DAY_PLAN_END_HOUR)
+    prices = release.prices_today
+    if hour not in days or not evenings or any(h not in prices for h in days + evenings):
+        return None
+    to_kwh = release.battery_size / 100 / release.battery_factor
+    evening_total = max(reserve - empty_soc, 0.0) * to_kwh
+    evening_needs = {h: evening_total / len(evenings) for h in evenings}
+    if any(pv_today.get(h, 0.0) > release.day_need.get(h, 0.0) for h in days):
+        return None
+    day_needs = {
+        h: release.day_need.get(h, 0.0) - pv_today.get(h, 0.0) + tenants.get(h, 0.0) for h in days
+    }
+    room = max(soc - empty_soc, 0.0) * to_kwh
+    if room >= evening_total + sum(day_needs.values()):
+        return None
+    fitted = fit_battery_hours(
+        days,
+        evenings,
+        [prices.get(h, 0.0) for h in range(24)],
+        day_needs,
+        evening_needs,
+        room,
+    )
+    # Each chosen daytime hour gets its whole need, but the latest of them
+    # perhaps only what was left (fit_battery_hours()). The hours before
+    # this one are past, so the rest is for the hours after it.
+    chosen = sorted(fitted.day_hours)
+    if hour not in chosen:
+        return float(math.ceil(soc))
+    now_kwh = day_needs[hour]
+    if hour == chosen[-1]:
+        now_kwh = max(fitted.day_kwh - sum(day_needs[h] for h in chosen[:-1]), 0.0)
+    after = fitted.evening_kwh + fitted.day_kwh - now_kwh
+    return empty_soc + math.ceil(after / to_kwh - 1e-9)
+
+
 def _day_hour_kwh(value: Any) -> dict[int, float]:
     """Issue #167: solar_data's hourly list for 06, 07 ... 16 as hour ->
     kWh (missing or unknown hours left out, so they count as no PV)."""
@@ -1654,7 +1734,21 @@ def calculate_battery_data(
     ):
         # Issue #163: the hour's own floor -- higher once the PV has
         # nothing more to refill before the evening.
-        min_soc = max(empty_soc, min(day_plan_floors.get(hour, day_plan_reserve), soc))
+        floor = day_plan_floors.get(hour, day_plan_reserve)
+        refit = refit_day_floor(
+            hour,
+            soc,
+            empty_soc,
+            day_plan_reserve,
+            day_plan_hours,
+            inputs.day_plan_covered_hours,
+            inputs.pv_release,
+            inputs.pv_today_hourly,
+            inputs.tenants_today_hourly,
+        )
+        if refit is not None:
+            floor = refit
+        min_soc = max(empty_soc, min(floor, soc))
         rule = MinSocRule(RULE_DAY_PLAN)
         target_floor_date, target_floor = None, None
         released = True
@@ -2258,6 +2352,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
                 self._read_pv_power(),
             ),
             **self._read_day_plan(soc),
+            **self._read_day_refit(),
             **self._read_sale_plan(),
             night_charge_target=self._read_night_charge_target(),
             pv_release=pv_release_inputs,
@@ -2622,6 +2717,31 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
         if soc is None or soc <= reserve:
             hours = []
         return {"day_plan_hours": hours, "day_plan_reserve": reserve, "day_plan_from_charge": False}
+
+    def _read_day_refit(self) -> dict[str, Any]:
+        """Issue #181: the inputs of refit_day_floor() besides #71's."""
+        today = dt_util.now().strftime("%Y-%m-%d")
+        status = self._attributes_of(pv_properties.battery_charge_status_entity_id)
+        covered = status.get("today_covered_hours")
+        if status.get("today_covered_date") != today or not isinstance(covered, list):
+            covered = None
+        tenants: dict[int, float] = {}
+        if pv_properties.tenants_cover_on(self.hass, self._entry):
+            hourly, _source = pv_properties.tenants_expected_kwh(self.hass, self._entry)
+            for hour, kwh in enumerate(hourly or []):
+                value = _float_or_none(kwh)
+                if value is not None and _DAY_PLAN_FIRST_HOUR <= hour < _DAY_PLAN_END_HOUR:
+                    tenants[hour] = value
+        solar = self._attributes_of(pv_properties.solar_data_entity_id)
+        try:
+            covered_hours = [int(hour) for hour in covered] if covered is not None else None
+        except (TypeError, ValueError):
+            covered_hours = None
+        return {
+            "day_plan_covered_hours": covered_hours,
+            "pv_today_hourly": _day_hour_kwh(solar.get("pv_forecast_hourly_6_17_today")),
+            "tenants_today_hourly": tenants,
+        }
 
     def _read_pv_release(self) -> PvReleaseInputs | None:
         """Issue #71: the inputs of plan_pv_release(), or None while the
