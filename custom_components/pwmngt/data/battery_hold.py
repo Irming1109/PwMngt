@@ -168,6 +168,19 @@ rather than a discharge). The standby is learned from Battery power
 while PV is ~0 and the last write has settled. Only the power moves, so
 no EEPROM writes are added.
 
+At the limit (issue #189, Claus 2026-12-14): Node-RED put out PV -
+MARGIN_W once (0 W below LAV_PV_W = 1000 W) and never looked at the
+battery, so it charged 300-900 W at the limit until SoC was a point
+above it -- then the house emptied it again at full power, every 5-10
+minutes. The hold now follows Battery power at the limit: it starts from
+PV - MARGIN_W and moves the power in whole steps (1 Growatt-%) until the
+battery charges 0-1 step, also below 1000 W of PV, as long as PV covers
+the inverter's standby (the night's hard hold is unchanged, #48). One
+point above the limit counts as at the limit too and aims for a
+discharge of 0-1 step, which brings SoC back gently; only from two
+points above does the battery cover the house. Only the power moves, so
+no EEPROM writes are added.
+
 Straight to the hold (issue #64, Claus 2026-11-10): a grid charge or a
 sale from the battery that ends at or below the limit sets
 "hold_min_soc" itself (stop_command()) instead of "internal" -- the hold
@@ -256,7 +269,16 @@ _BLOCK_SETTLE_SECONDS = 60
 _BLOCK_GAIN = 0.5
 # The correction's range, as a share of PV on top of _BLOCK_LOSS_SHARE.
 _BLOCK_CORRECTION_RANGE = (-_BLOCK_LOSS_SHARE, 0.07)
-_LOW_PV_W = 1000  # LAV_PV_W: below this, a hard hold at 0 W (never discharges).
+# Issue #189 (Claus 2026-12-14): at the limit the hold follows Battery
+# power. It aims for a charge of half a step (whole steps are all the
+# translator writes), and one point above the limit for a discharge of
+# half a step, which brings SoC back gently. Only from two points above
+# does the battery cover the house (STATUS_ABOVE_LIMIT).
+_LIMIT_BAND_POINTS = 1
+# Battery power this far outside the aimed step is left alone: right at
+# half a step from the aim, noise would move the power a step back and
+# forth every minute.
+_LIMIT_NOISE_W = 50.0
 # Issue #48: the inverter's own consumption covered from the grid in a
 # hard hold -- start value and range.
 _STANDBY_START_W = 275.0
@@ -535,6 +557,10 @@ class BatteryHoldState:
     tenants_covering: bool = False
     tenants_high_start: float = 0.0
     tenants_low_start: float = 0.0
+    # Issue #189: the last run's power came from the limit's feedback loop
+    # -- otherwise the loop starts over from its start target. Not restored
+    # (a restart starts it over too).
+    limit_loop: bool = False
 
 
 @dataclass
@@ -612,14 +638,22 @@ def _block_margin(st: BatteryHoldState, inputs: BatteryHoldInputs, feedback: boo
     return max(_MARGIN_W, pv_power * (_BLOCK_LOSS_SHARE + st.block_correction))
 
 
-def _publish_power(st: BatteryHoldState, target: float, inputs: BatteryHoldInputs) -> float:
+def _publish_power(
+    st: BatteryHoldState, target: float, inputs: BatteryHoldInputs, fine: bool = False
+) -> float:
     """Move st.power_w (the published power) towards target, behind the
-    deadband and the cooldown. Returns the rounded target."""
+    deadband and the cooldown. Returns the rounded target.
+
+    fine (issue #189): the limit's feedback loop moves in whole steps and
+    only when Battery power is off its aim, so any step is due (half a
+    step, since the last power written needn't be a whole step)."""
     now = inputs.now
     target = float(round(target))
     # Deadband: quick when the output goes DOWN (towards 0), slower UP.
     if st.power_w is None:
         due = True
+    elif fine:
+        due = abs(target - st.power_w) >= inputs.step_w / 2
     else:
         difference = target - st.power_w
         steps = _DEADBAND_DOWN_STEPS if difference < 0 else _DEADBAND_UP_STEPS
@@ -708,20 +742,58 @@ def _standby_import(st: BatteryHoldState, inputs: BatteryHoldInputs, learn: bool
     return -math.ceil(missing / inputs.step_w) * inputs.step_w
 
 
-def _hold_target(soc: float, limit: float, pv_power: float, house_power: float) -> tuple[float, str]:
-    """The power (W) and status while the hold is active."""
-    if soc > limit:
+def _hold_target(
+    soc: float, limit: float, pv_power: float, house_power: float, standby_w: float
+) -> tuple[float, str]:
+    """The power (W) and status while the hold is active. At the limit
+    (and one point above it, issue #189) the power is only the start of
+    _limit_loop_target()."""
+    covers_standby = pv_power > standby_w
+    if soc > limit + _LIMIT_BAND_POINTS or (soc > limit and not covers_standby):
         # Within the hysteresis: the battery may discharge down to the limit.
         target = max(house_power, pv_power) if soc >= _FULL_SOC else house_power
         return target, STATUS_ABOVE_LIMIT
     if soc < limit:
         # Below the limit: all PV into the battery, the grid covers the house.
         return 0.0, STATUS_CATCHING_UP
-    if pv_power < _LOW_PV_W:
-        # At the limit with little PV: hard hold.
+    if not covers_standby:
+        # At the limit with (next to) no PV: hard hold.
         return 0.0, STATUS_HARD_HOLD_LOW_PV
-    # At the limit: PV covers the house as far as it reaches, minus a margin.
-    return max(0.0, min(house_power, pv_power - _MARGIN_W)), STATUS_HOLDING_AT_LIMIT
+    # At the limit: PV covers the house as far as it reaches, minus a margin
+    # -- one point above, all of PV.
+    margin = _MARGIN_W if soc <= limit else 0.0
+    return max(0.0, min(house_power, pv_power - margin)), STATUS_HOLDING_AT_LIMIT
+
+
+def _limit_loop_target(
+    st: BatteryHoldState, inputs: BatteryHoldInputs, start_target: float, above: bool, in_loop: bool
+) -> float:
+    """Issue #189 (Claus 2026-12-14): the power (W) at the limit, corrected
+    from Battery power. Node-RED set PV - MARGIN_W once (0 W below LAV_PV_W)
+    and never looked at the battery, which then charged 300-900 W until SoC
+    was a point above the limit and the house emptied it again at full
+    power -- every 5-10 minutes.
+
+    The loop starts from start_target (in_loop: the last run's power came
+    from the loop too) and, once the last write has shown in
+    Battery power, moves the power in whole steps (1 Growatt-%, all the
+    translator writes) until the battery charges 0-1 step at the limit, or
+    discharges 0-1 step one point above it (give or take _LIMIT_NOISE_W). A discharge at the limit is
+    corrected after the cooldown alone. Between minus the inverter's standby
+    (an import, as in the night's hard hold, #48) and the house's power."""
+    step = inputs.step_w
+    aim = -step / 2 if above else step / 2  # Charging (W), positive = into the battery.
+    if not in_loop or st.power_w is None or inputs.battery_power is None:
+        target = start_target
+    else:
+        target = round(st.power_w / step) * step
+        charge = -inputs.battery_power
+        low_charge, high_charge = aim - step / 2 - _LIMIT_NOISE_W, aim + step / 2 + _LIMIT_NOISE_W
+        settle = _COOLDOWN_SECONDS if charge < low_charge else _BLOCK_SETTLE_SECONDS
+        if not low_charge <= charge <= high_charge and inputs.now - st.last_write >= settle:
+            target += round((charge - aim) / step) * step
+    low = -math.ceil(st.standby_w / step) * step
+    return min(max(target, low), max(inputs.house_power, 0.0))
 
 
 def tenants_house_floor(
@@ -848,6 +920,8 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     limit, soc, pv_power, house_power = inputs.limit, inputs.soc, inputs.pv_power, inputs.house_power
     now = inputs.now
     st = replace(state)
+    # Issue #189: set again below only when this run's power comes from it.
+    in_limit_loop, st.limit_loop = st.limit_loop, False
 
     if inputs.battery_command == COMMAND_BLOCK_CHARGING:
         # Issue #28: "Bloker ladning" through the same remote control as
@@ -1073,9 +1147,12 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         elif tenants_cover:
             target = _tenants_target(st, inputs, starting=True)
         else:
-            target, hold_status = _hold_target(soc, limit, pv_power, house_power)
+            target, hold_status = _hold_target(soc, limit, pv_power, house_power, st.standby_w)
             if hold_status in _STANDBY_STATUSES:
                 target = _standby_import(st, inputs, learn=False)
+            elif hold_status == STATUS_HOLDING_AT_LIMIT:
+                target = _limit_loop_target(st, inputs, target, soc > limit, in_loop=False)
+                st.limit_loop = True
         return BatteryHoldResult(
             st, COMMAND_HOLD, STATUS_HOLD_STARTED, True, _start_power(st, target, inputs)
         )
@@ -1107,15 +1184,23 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     elif tenants_cover:
         target, status = _tenants_target(st, inputs, starting=started_by_other), STATUS_COVERING_TENANTS
     else:
-        target, hold_status = _hold_target(soc, limit, pv_power, house_power)
+        target, hold_status = _hold_target(soc, limit, pv_power, house_power, st.standby_w)
         if hold_status in _STANDBY_STATUSES:
             target = _standby_import(st, inputs, learn=not started_by_other)
+        elif hold_status == STATUS_HOLDING_AT_LIMIT:
+            target = _limit_loop_target(
+                st, inputs, target, soc > limit, in_loop=in_limit_loop and not started_by_other
+            )
+            st.limit_loop = True
         if soc > limit:
             status = status or hold_status
         else:
             status = hold_status
-    publish = _start_power if started_by_other else _publish_power
-    return BatteryHoldResult(st, None, status, active, publish(st, target, inputs))
+    if started_by_other:
+        power = _start_power(st, target, inputs)
+    else:
+        power = _publish_power(st, target, inputs, fine=st.limit_loop)
+    return BatteryHoldResult(st, None, status, active, power)
 
 
 # ---------------------------------------------------------------------------
