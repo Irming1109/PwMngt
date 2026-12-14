@@ -18,6 +18,13 @@ mean of all of them for an hour not measured yet -- once at least
 _MIN_PRELIMINARY_HOURS are measured. The profile starts from nothing --
 no seed (Claus 2026-12-10).
 
+Level factor (issue #190, Claus 2026-12-14): the median over weeks lags
+behind a rise (the heat pump in a cold spell), so today's and tomorrow's
+expected hours are multiplied by the last LEVEL_DAYS whole days' measured
+kWh over what the profile expects for those same days, within
+LEVEL_FACTOR_RANGE -- as the house's averages (consumption_data.py). With
+one week measured the profile is those days, so the factor is 1.
+
 Long-term statistics rather than state history: they are never purged
 (see helpers/statistics_helper.py).
 
@@ -44,6 +51,7 @@ from homeassistant.util import dt as dt_util
 from ..devices import pv_device_info
 from ..helpers.statistics_helper import fetch_hourly_sums
 from ..properties import pv_properties
+from .consumption_data import LEVEL_DAYS, LEVEL_FACTOR_RANGE
 
 LOGGER = logging.getLogger(__name__)
 
@@ -75,6 +83,8 @@ class TenantsProfile:
     )
     weeks: list[list[int]] = field(default_factory=lambda: [[0] * 24 for _ in WEEKDAYS])
     hour_average: list[float | None] = field(default_factory=lambda: [None] * 24)
+    # Issue #190: what expected_day() multiplies by.
+    level_factor: float = 1.0
 
     def expected_kwh(self, weekday: int, hour: int) -> float | None:
         """The tenants' expected kWh in that local weekday (0 = Monday) and
@@ -90,7 +100,7 @@ class TenantsProfile:
         hours = [self.expected_kwh(day.weekday(), hour) for hour in range(24)]
         if any(value is None for value in hours):
             return None
-        return [round(value, 3) for value in hours]
+        return [round(value * self.level_factor, 3) for value in hours]
 
 
 def hourly_kwh(sums: dict[int, float]) -> dict[datetime, float]:
@@ -135,7 +145,29 @@ def calculate_tenants_profile(hours: dict[datetime, float]) -> TenantsProfile:
     for hour in range(24):
         if all_days[hour]:
             profile.hour_average[hour] = round(statistics.fmean(all_days[hour]), 3)
+    profile.level_factor = tenants_level_factor(profile, days)
     return profile
+
+
+def tenants_level_factor(profile: TenantsProfile, days: dict[date, dict[int, float]]) -> float:
+    """Issue #190: the last LEVEL_DAYS whole days' measured kWh over what
+    the profile (before the factor) expects for them, within
+    LEVEL_FACTOR_RANGE -- 1.0 with fewer than two of them."""
+    recent = sorted(days)[-LEVEL_DAYS:]
+    if len(recent) < 2:
+        return 1.0
+    measured = sum(sum(days[day].values()) for day in recent)
+    expected = 0.0
+    for day in recent:
+        for hour in range(24):
+            value = profile.expected_kwh(day.weekday(), hour)
+            if value is None:
+                return 1.0
+            expected += value
+    if expected <= 0:
+        return 1.0
+    low, high = LEVEL_FACTOR_RANGE
+    return round(min(max(measured / expected, low), high), 2)
 
 
 def calculate_preliminary(hours: dict[datetime, float]) -> list[float] | None:
@@ -222,4 +254,5 @@ class PwMngtTenantsProfileSensor(SensorEntity):
             "profile": dict(zip(WEEKDAYS, profile.slots)),
             "weeks": dict(zip(WEEKDAYS, profile.weeks)),
             "hour_average": profile.hour_average,
+            "level_factor": profile.level_factor,
         }

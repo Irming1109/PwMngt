@@ -83,6 +83,18 @@ Deliberate differences from Node-RED (Claus, 2026-11-03):
   comes out below 1 instead of being counted twice. Only the hours after
   the last change of the battery size are measured (a replaced or
   extended battery), and the old factor is dropped until they are enough.
+- Level factors (issue #190, Claus 2026-12-14): the trimmed mean lags
+  behind a rise -- on 2026-12-14 the house used 22/36/34/32/43/52/60 kWh
+  07-17 over the last seven days and ~75 that day, the plans counted ~4
+  kWh an hour against ~7, and the battery was empty by 10:00. So each
+  _adjusted average the plans read is multiplied by the last
+  LEVEL_DAYS days' mean over the trimmed mean of the period, kept within
+  LEVEL_FACTOR_RANGE -- lopsided, since too little charge costs the day's
+  price for each kWh short, too much only ~10 % loss on cheap night power
+  used the day after. One factor for the day (06-16, the single hours and
+  08-16) and one for the evening and night (17-24 + 00-06, the night
+  figures), as the evening needn't follow the day (it didn't, then).
+  The measured values (without _adjusted) stay as measured.
 - battery_sale_factor (issue #186): kWh of SoC per kWh sold to the grid,
   measured in the hours the battery sold (grid below -0.1 kW, little PV,
   no grid charge): (SoC drop - the house's share at battery_factor) / kWh
@@ -199,6 +211,10 @@ PwM_CONSUMPTION_DATA_ATTRIBUTES: list[str] = [
     "battery_factor_hours",
     "battery_sale_factor",
     "battery_sale_factor_hours",
+    # Issue #190: the level factors the _adjusted averages above are
+    # multiplied by -- the day's (06-16) and the evening/night's.
+    "level_factor_day",
+    "level_factor_night",
     # Diagnostics, not averages: how many days the histories hold, and
     # the newest one (ISO date).
     "history_days",
@@ -247,6 +263,12 @@ _HISTORY_FORMAT = "v8"
 # only with at least _TRIM_MIN_VALUES days, else a plain mean.
 _TRIM_SHARE = 0.10
 _TRIM_MIN_VALUES = 5
+
+# Issue #190: the level factor's recent days, the fewest of them that
+# count, and its range.
+LEVEL_DAYS = 3
+_LEVEL_MIN_DAYS = 2
+LEVEL_FACTOR_RANGE = (0.9, 1.5)
 
 # 00:15 local -- see the module docstring's "When it runs".
 _DAILY_RUN_HOUR = 0
@@ -454,6 +476,70 @@ def calculate_daytime_averages(
             history, "inverter_night", period_days, newest
         ),
     }
+
+
+def level_factor(values: dict[date, float], period_days: int, newest: date) -> float:
+    """Issue #190: the mean of the last LEVEL_DAYS days up to newest over
+    the trimmed mean of the last period_days days (the same days the
+    averages use), within LEVEL_FACTOR_RANGE -- 1.0 while fewer than
+    _LEVEL_MIN_DAYS recent days or _TRIM_MIN_VALUES days in the period are
+    measured, or when the period is no longer than the recent days."""
+    if period_days <= LEVEL_DAYS:
+        return 1.0
+    period_cutoff = newest - timedelta(days=period_days - 1)
+    recent_cutoff = newest - timedelta(days=LEVEL_DAYS - 1)
+    period = [v for day, v in values.items() if period_cutoff <= day <= newest]
+    recent = [v for day, v in values.items() if recent_cutoff <= day <= newest]
+    if len(recent) < _LEVEL_MIN_DAYS or len(period) < _TRIM_MIN_VALUES:
+        return 1.0
+    kept = _trimmed(period)
+    base = sum(kept) / len(kept)
+    if base <= 0:
+        return 1.0
+    low, high = LEVEL_FACTOR_RANGE
+    return round(min(max(sum(recent) / len(recent) / base, low), high), 2)
+
+
+def day_level_values(history: list[dict[str, Any]]) -> dict[date, float]:
+    """Issue #190: each day's 06-16 without the chargers (the sum of its
+    single hours) -- only days with all of them."""
+    values: dict[date, float] = {}
+    for entry in history:
+        hours = [entry.get(f"hour_{hour}_adjusted") for hour in CONSUMPTION_DAY_HOURS]
+        if all(value is not None for value in hours):
+            values[date.fromisoformat(entry["date"])] = sum(hours)
+    return values
+
+
+def night_level_values(history: list[dict[str, Any]]) -> dict[date, float]:
+    """Issue #190: each day's evening and night (17-24 + 00-06) without the
+    chargers."""
+    return {
+        date.fromisoformat(entry["date"]): entry["nighttime_adjusted"]
+        for entry in history
+        if entry.get("nighttime_adjusted") is not None
+    }
+
+
+def apply_level_factors(attributes: dict[str, Any], day: float, night: float) -> None:
+    """Issue #190: multiply the _adjusted averages the plans read by the
+    level factors (in place)."""
+
+    def scaled(value: Any, factor: float) -> Any:
+        return round(value * factor, 2) if isinstance(value, (int, float)) else value
+
+    attributes["daytime_average_adjusted"] = scaled(attributes.get("daytime_average_adjusted"), day)
+    hourly = attributes.get("day_hourly_average_adjusted")
+    if isinstance(hourly, list):
+        attributes["day_hourly_average_adjusted"] = [scaled(value, day) for value in hourly]
+    for key in (
+        "evening_average_adjusted",
+        "late_evening_average_adjusted",
+        "nighttime_average_adjusted",
+    ):
+        attributes[key] = scaled(attributes.get(key), night)
+    attributes["level_factor_day"] = day
+    attributes["level_factor_night"] = night
 
 
 def calculate_evening_average(
@@ -1428,6 +1514,11 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
         )
         attributes["full_day_average"] = calculate_full_day_average(
             self._full_day_history, period_days, newest
+        )
+        apply_level_factors(
+            attributes,
+            level_factor(day_level_values(self._daytime_history), period_days, newest),
+            level_factor(night_level_values(self._daytime_history), period_days, newest),
         )
         attributes["history_days"] = len(self._full_day_history)
         attributes["last_day"] = (
