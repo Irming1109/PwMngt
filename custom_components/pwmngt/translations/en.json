@@ -612,6 +612,77 @@
       "pv_big_shifts_last_60min": {
         "name": "PV big shifts last 60 min",
         "unit_of_measurement": "shifts"
+      },
+      "charger_command": {
+        "name": "Charger command",
+        "state": {
+          "charge": "Charge",
+          "stop": "Stop"
+        },
+        "state_attributes": {
+          "current_a": {
+            "name": "Current"
+          },
+          "phases": {
+            "name": "Phases"
+          },
+          "mode": {
+            "name": "Mode",
+            "state": {
+              "pv": "Solar"
+            }
+          },
+          "reason": {
+            "name": "Reason",
+            "state": {
+              "not_installed": "Not installed",
+              "no_car": "No car connected",
+              "no_demand": "Car needs no charge",
+              "deferred": "Solar charging deferred",
+              "price_above_max": "Spot price above max price",
+              "waiting_for_surplus": "Waiting for surplus",
+              "waiting_for_priority": "Waiting for the prioritized charger",
+              "start_surplus": "Started on surplus",
+              "start_battery_full": "Started, house battery full",
+              "startup": "Starting up at 6 A",
+              "surplus": "Charging on surplus",
+              "unstable_sun": "Waiting, unstable sun",
+              "phase_down": "Switching to 1 phase",
+              "phase_up": "Switching to 3 phases",
+              "phase_retry": "Retrying 3 phases",
+              "phase_switching": "Phase switch in progress",
+              "battery_below_buffer": "House battery below buffer",
+              "pv_share_too_low": "Too little solar power",
+              "charger_offline_hold": "Charger offline, waiting",
+              "charger_offline": "Charger offline",
+              "stopped_recently": "Stopped, waiting 10 min"
+            }
+          },
+          "stage": {
+            "name": "Stage",
+            "state": {
+              "idle": "Idle",
+              "startup": "Startup",
+              "running": "Running",
+              "stopped": "Stopped"
+            }
+          },
+          "km_remaining": {
+            "name": "Km remaining"
+          },
+          "car_phases": {
+            "name": "Car phases"
+          },
+          "phase_attempts": {
+            "name": "Phase attempts"
+          },
+          "last_phases": {
+            "name": "Last phases"
+          },
+          "deferred_until": {
+            "name": "Deferred until"
+          }
+        }
       }
     },
     "switch": {

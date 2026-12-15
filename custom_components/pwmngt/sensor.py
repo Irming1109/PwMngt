@@ -47,7 +47,8 @@ from .const import (
 )
 from .devices import CHARGERS, charger_device_info, hub_device_info, pv_device_info
 from .data.balance_data import PwM_BALANCE_DATA_SENSORS, PwMngtBalanceDataSensor
-from .data.charger_data import charger_data_entities
+from .data.charger_command import ChargerCommandController, PwMngtChargerCommandSensor
+from .data.charger_data import ChargerTracker, charger_data_entities
 from .data.consumption_data import (
     PwM_CONSUMPTION_DATA_SENSORS,
     PwMngtConsumptionDataSensor,
@@ -298,10 +299,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     sell_decision.async_start()
     entry.async_on_unload(sell_decision.async_stop)
 
+    trackers = {charger["id"]: ChargerTracker(hass, entry, charger["id"]) for charger in CHARGERS}
+    # Issue #193: what PwMngt wants each charger to do -- a shadow, never
+    # sent to a charger. See data/charger_command.py.
+    charger_command = ChargerCommandController(hass, entry, trackers)
     for charger in CHARGERS:
         # Issue #192: state, power, current, km, remaining and phases --
         # see data/charger_data.py.
-        sensors.extend(charger_data_entities(hass, entry, charger))
+        sensors.extend(charger_data_entities(entry, charger, trackers[charger["id"]]))
+        sensors.append(PwMngtChargerCommandSensor(entry, charger, charger_command))
         for description in PwM_CHARGER_SENSORS:
             sensors.append(PwMngtChargerSensor(description, entry, charger))
 

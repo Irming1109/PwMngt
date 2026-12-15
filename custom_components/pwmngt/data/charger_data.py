@@ -536,10 +536,10 @@ class PwMngtChargerDataSensor(RestoreEntity, SensorEntity):
 
 
 def charger_data_entities(
-    hass: HomeAssistant, entry: ConfigEntry, charger: dict
+    entry: ConfigEntry, charger: dict, tracker: ChargerTracker
 ) -> list[PwMngtChargerDataSensor]:
-    """The charger's sensors, sharing one ChargerTracker."""
-    tracker = ChargerTracker(hass, entry, charger["id"])
+    """The charger's sensors, sharing one ChargerTracker (also read by the
+    charger command, data/charger_command.py)."""
     return [
         PwMngtChargerDataSensor(description, entry, charger, tracker)
         for description in PwM_CHARGER_DATA_SENSORS

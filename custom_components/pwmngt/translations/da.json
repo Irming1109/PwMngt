@@ -512,6 +512,76 @@
             "name": "Sidste periode"
           }
         }
+      },
+      "charger_command": {
+        "state": {
+          "charge": "Lad",
+          "stop": "Stop"
+        },
+        "state_attributes": {
+          "current_a": {
+            "name": "Strøm"
+          },
+          "phases": {
+            "name": "Faser"
+          },
+          "mode": {
+            "name": "Tilstand",
+            "state": {
+              "pv": "Sol"
+            }
+          },
+          "reason": {
+            "name": "Grund",
+            "state": {
+              "not_installed": "Ikke installeret",
+              "no_car": "Ingen bil tilsluttet",
+              "no_demand": "Bilen skal ikke lades",
+              "deferred": "PV-ladning udskudt",
+              "price_above_max": "Spotpris over max pris",
+              "waiting_for_surplus": "Venter på overskud",
+              "waiting_for_priority": "Venter på den prioriterede lader",
+              "start_surplus": "Startet på overskud",
+              "start_battery_full": "Startet, husbatteriet er fuldt",
+              "startup": "Opstart på 6 A",
+              "surplus": "Lader på overskud",
+              "unstable_sun": "Venter, ustabil sol",
+              "phase_down": "Skifter til 1 fase",
+              "phase_up": "Skifter til 3 faser",
+              "phase_retry": "Prøver 3 faser igen",
+              "phase_switching": "Faseskift i gang",
+              "battery_below_buffer": "Husbatteriet under buffer",
+              "pv_share_too_low": "For lidt solstrøm",
+              "charger_offline_hold": "Lader offline, venter",
+              "charger_offline": "Lader offline",
+              "stopped_recently": "Stoppet, venter 10 min"
+            }
+          },
+          "stage": {
+            "name": "Fase",
+            "state": {
+              "idle": "Inaktiv",
+              "startup": "Opstart",
+              "running": "Fortsæt",
+              "stopped": "Stop"
+            }
+          },
+          "km_remaining": {
+            "name": "Km tilbage"
+          },
+          "car_phases": {
+            "name": "Bilens faser"
+          },
+          "phase_attempts": {
+            "name": "Faseforsøg"
+          },
+          "last_phases": {
+            "name": "Seneste faser"
+          },
+          "deferred_until": {
+            "name": "Udskudt til"
+          }
+        }
       }
     },
     "switch": {

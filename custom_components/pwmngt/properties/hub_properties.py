@@ -213,6 +213,16 @@ def _hourly_prices(state: State | None, day: str) -> dict[int, float]:
     return {hour: sum(values) / len(values) for hour, values in sums.items()}
 
 
+_SPOT_VAT_TRANSLATION_KEY = "spotprice_vat"
+
+
+def spot_price_vat_now(hass: HomeAssistant) -> float | None:
+    """Strømligning's spot price incl. VAT right now (kr/kWh) -- what
+    Node-RED compares a charger's PV max price with (issue #193), not
+    electricity_price() with its surcharge."""
+    return read_float_state(_stromligning_state(hass, _SPOT_VAT_TRANSLATION_KEY))
+
+
 def sale_prices_today(hass: HomeAssistant, today: str) -> dict[int, float]:
     """Issue #72: today's sale price per hour (hour -> kr/kWh) -- what a
     sold kWh actually earns: Strømligning's sale price for surplus

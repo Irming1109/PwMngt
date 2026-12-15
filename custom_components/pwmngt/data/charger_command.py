@@ -1,0 +1,1125 @@
+"""Charger command: what PwMngt wants each charger to do -- a shadow of
+Node-RED's charging control, written to a sensor and never sent to a
+charger (issue #193). Like battery_command at first: it can be compared
+with Node-RED's own decisions before anything acts on it (#195, #199).
+
+Port of Claus's Node-RED charging control on tab "Ladebokse", from
+Claus's export dated 28-10-2026 -- Claus's version is the reference:
+- "Beregn ladestyrke begge ladebokse" in subflow "Ladebokse fortsat
+  ladning" (the running copy -- the one on the tab itself has no output),
+  run at most every 45 s while a charger's command is "Fortsæt".
+- The start triggers ("1 boks ...", "2 bokse, ladeboks X ...", "Ladeboks
+  X, N faser ...") on the 15-minute balance, "Dagtimer 6-20", "Ladeboks X
+  parameter check" and "Parametre".
+- "Skal lade stoppe?" (spot price above the charger's PV max price).
+- Subflows "Start ladeboks X (6A)" (6 A, "opstart" for 10 min) and
+  "Faseskift" (6 A on 1 or 3 phases, "faseskift Ja (aktiv)" for 10 min),
+  and "Ladeboks X stop 10 min" (a stopped charger may start again after
+  10 minutes).
+
+    Node-RED sensor                     PwMngt (PwM Charger1/2)
+    flow "Ladeboks_X" (beslutning)      sensor charger_command
+    select.ladeboks_X_kommando          charger_command: stage
+    select.ladeboks_X_opstart           charger_command: stage "startup"
+    select.ladeboks_X_faser_bestilt     charger_command: phases
+    number.ladeboks_X_antal_faser       sensor charging_phases (measured)
+
+The command is the wanted state, not an event: "charge" with current_a
+and phases, or "stop". Node-RED's beslutning codes map onto it: 0 =
+stop, 1 = unchanged, 5 = phase down to 1 (or stop), 6-16 = current,
+17 = phase up to 3.
+
+Differences from Node-RED (#40, #193):
+- Only solar charging (mode "pv"); manual charges, charge tonight and the
+  daily charge come in #194. A charge PwMngt didn't start is taken over
+  as a solar charge, so the decisions follow the same inputs as Node-RED
+  while it still steers the chargers.
+- Only Node-RED's "Auto" battery share (no "Ladebokse PV styring").
+- The phases used are measured (data/charger_data.py), not ordered; a
+  phase-up that the car doesn't follow is retried, and after 3 attempts
+  the car's measured phases are its ceiling for the session.
+- A phase switch is only for Easee: Node-RED stopped a Wallbox instead.
+- Node-RED bugs not ported (#191): the second charger's minimum power is
+  its own (Node-RED used charger 1's when the battery discharges), and
+  the battery buffer compares with battery_data's min SoC (Node-RED read
+  sensor.sensor.pv_batteri_min_soc, i.e. 0).
+- Mining and the pool heat pump are left out (Node-RED keeps a car
+  charging while they run, and starts the pool with the car).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime, timedelta
+
+from homeassistant.components.logbook import async_log_entry
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
+from homeassistant.util import dt as dt_util
+
+from ..const import (
+    CHARGER_MAX_CURRENT_A,
+    CHARGER_TYPE_NOT_INSTALLED,
+    CONF_ENTITY_MAP,
+    DOMAIN,
+    ENTITY_KEY_BATTERY_POWER,
+    ENTITY_KEY_GRID_POWER,
+    ENTITY_KEY_MAIN_FUSE_LOAD_L1,
+    ENTITY_KEY_MAIN_FUSE_LOAD_L2,
+    ENTITY_KEY_MAIN_FUSE_LOAD_L3,
+    ENTITY_KEY_PV_DIRECT_CONSUMPTION,
+)
+from ..devices import CHARGERS, charger_device_info
+from ..helpers.state_helper import read_float_state
+from ..properties import hub_properties, pv_properties
+from .charger_data import (
+    STATE_ACTIVE_MANUAL,
+    STATE_ACTIVE_SOLAR,
+    STATE_INACTIVE,
+    STATE_NO_CAR,
+    STATE_NO_DEMAND,
+    STATE_PAUSED,
+    ChargerTracker,
+)
+
+COMMAND_CHARGE = "charge"
+COMMAND_STOP = "stop"
+MODE_PV = "pv"
+
+# Stages -- Node-RED's "kommando" and "opstart" selects.
+STAGE_IDLE = "idle"  # Inaktiv: may start
+STAGE_STARTUP = "startup"  # opstart: may go up, but never stops, for STARTUP_FOR
+STAGE_RUNNING = "running"  # Fortsæt
+STAGE_STOPPED = "stopped"  # Stop: no new start for STOP_HOLD
+
+# Reasons -- translated as the "reason" attribute's states.
+REASON_NOT_INSTALLED = "not_installed"
+REASON_NO_CAR = "no_car"
+REASON_NO_DEMAND = "no_demand"
+REASON_DEFERRED = "deferred"
+REASON_PRICE = "price_above_max"
+REASON_WAITING = "waiting_for_surplus"
+REASON_WAITING_PRIORITY = "waiting_for_priority"
+REASON_START_SURPLUS = "start_surplus"
+REASON_START_BATTERY_FULL = "start_battery_full"
+REASON_STARTUP = "startup"
+REASON_SURPLUS = "surplus"
+REASON_UNSTABLE_SUN = "unstable_sun"
+REASON_PHASE_DOWN = "phase_down"
+REASON_PHASE_UP = "phase_up"
+REASON_PHASE_RETRY = "phase_retry"
+REASON_PHASE_SWITCHING = "phase_switching"
+REASON_BUFFER_LOW = "battery_below_buffer"
+REASON_PV_SHARE_LOW = "pv_share_too_low"
+REASON_OFFLINE_HOLD = "charger_offline_hold"
+REASON_OFFLINE = "charger_offline"
+REASON_STOP_HOLD = "stopped_recently"
+REASONS = [
+    REASON_NOT_INSTALLED,
+    REASON_NO_CAR,
+    REASON_NO_DEMAND,
+    REASON_DEFERRED,
+    REASON_PRICE,
+    REASON_WAITING,
+    REASON_WAITING_PRIORITY,
+    REASON_START_SURPLUS,
+    REASON_START_BATTERY_FULL,
+    REASON_STARTUP,
+    REASON_SURPLUS,
+    REASON_UNSTABLE_SUN,
+    REASON_PHASE_DOWN,
+    REASON_PHASE_UP,
+    REASON_PHASE_RETRY,
+    REASON_PHASE_SWITCHING,
+    REASON_BUFFER_LOW,
+    REASON_PV_SHARE_LOW,
+    REASON_OFFLINE_HOLD,
+    REASON_OFFLINE,
+    REASON_STOP_HOLD,
+]
+
+# Start checks run on every balance update (Node-RED's trigger-state on
+# the 15-minute balance, which updates every 10 s); a running charge is
+# adjusted at most every ADJUST_EVERY (Node-RED's "Limit" 1 per 45 s).
+CHECK_INTERVAL = timedelta(seconds=10)
+ADJUST_EVERY = timedelta(seconds=45)
+STARTUP_FOR = timedelta(minutes=10)
+STOP_HOLD = timedelta(minutes=10)
+# "Faseskift": wait for the charge power, then 1 minute before the phases
+# are read -- no decisions for the charger meanwhile.
+PHASE_SWITCH_PAUSE = timedelta(minutes=2)
+# "Faseskift Ja (aktiv)" for 10 min: no new phase-up meanwhile.
+PHASE_SWITCH_LOCK = timedelta(minutes=10)
+# Issue #193: a phase-up the car doesn't follow is tried again after 4
+# minutes, up to 3 times.
+PHASE_RETRY_AFTER = timedelta(minutes=4)
+PHASE_MAX_ATTEMPTS = 3
+# Node-RED waits 6 runs (of 45 s) while a charger is offline.
+OFFLINE_HOLD_RUNS = 6
+# "Dagtimer 6-20".
+DAY_START_HOUR = 6
+DAY_END_HOUR = 20
+# "Parametre": a non-prioritized charger may start after 6 evaluations
+# while the prioritized one has no car / is paused / has no demand.
+PRIORITY_REPEATS = 6
+
+VOLTAGE = 230.0
+MIN_CURRENT_A = 6
+# Node-RED's start thresholds: 1450 / 2900 / 4350 W for 1/2/3 phases.
+START_W_PER_PHASE = 1450.0
+# The ≥ 100 W trigger before "Ladeboks X parameter check".
+START_CHECK_MIN_W = 100.0
+# "Ladeboks X parameter check": the surplus must exceed the minimum
+# power x the minimum PV share x 1.1.
+START_CHECK_MARGIN = 1.1
+# Node-RED's tariff fuse margin.
+FUSE_FACTOR = 0.8
+# Two chargers above the combined maximum: the prioritized and the other
+# charger's current (A) per maximum.
+COMBINED_SPLIT = {16: (10, 6), 20: (14, 6), 25: (16, 9), 30: (16, 14)}
+# Node-RED's "Auto" battery share while the battery charges: (lowest SoC,
+# highest SoC, W kept for the battery).
+BATTERY_SHARE = ((2, 50, 1500.0), (50, 80, 1000.0), (80, 98, 500.0))
+# Charging/discharging thresholds on the battery power (W, + = discharge).
+BATTERY_CHARGING_W = -50.0
+BATTERY_DISCHARGING_W = 1.0
+# Two chargers: hold the prioritized charger's current when the inverter
+# has less headroom than this (W), and lower it by 1 A below the second.
+HEADROOM_HOLD_W = 800.0
+HEADROOM_LOWER_W = 200.0
+# A big PV shift count makes Node-RED wait 60 / shifts minutes before a
+# charge goes down to 1 phase or stops.
+UNSTABLE_SUN_SHIFTS = 3
+
+_DEFER_INACTIVE = "Inactive"
+_DEFER_4_HOURS = "4 hours"
+_DEFER_TOMORROW = "Until tomorrow"
+_DEFER_HOURS = 4
+_CHARGE_ALWAYS = "Charge always"
+_BUFFER_NOT_INSTALLED = "Not installed"
+_PHASE_SWITCH_YES = "Yes"
+_EASEE = "Easee"
+_ACTIVE_STATES = (STATE_ACTIVE_SOLAR, STATE_ACTIVE_MANUAL)
+_IDLE_STATES = (STATE_INACTIVE, STATE_PAUSED)
+_PRIORITY_FREE_STATES = (STATE_NO_CAR, STATE_PAUSED, STATE_INACTIVE)
+
+
+# ---------------------------------------------------------------------------
+# Inputs and state.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ChargerInputs:
+    """One charger's readings and settings."""
+
+    charger_id: str
+    installed: bool
+    charger_type: str | None
+    state: str | None
+    power_w: float | None
+    current_a: float | None
+    measured_phases: int | None
+    session_phases: int | None
+    km_remaining: int | None
+    phase_switch: bool
+    pv_max_price: float | None  # None: "Charge always"
+    deferred_until: datetime | None
+
+
+@dataclass
+class SharedInputs:
+    """Readings and settings shared by the chargers."""
+
+    now: datetime
+    balance_30_sec: float | None
+    balance_15_min: float | None
+    balance_15_min_with_chargers: float | None
+    battery_soc: float | None
+    battery_power_w: float | None  # + = discharging
+    grid_import_w: float
+    battery_min_soc: float
+    pv_big_shifts: float
+    inverter_max_w: float | None
+    pv_direct_w: float
+    spot_price_vat: float | None
+    fuse_limit_a: float | None
+    fuse_loads_a: tuple[float, float, float]
+    start_soc: float
+    continue_soc: float
+    min_pv_share: float
+    priority: str
+    max_combined_a: int
+
+
+@dataclass
+class ChargerControl:
+    """What PwMngt has decided for one charger -- kept between runs."""
+
+    command: str = COMMAND_STOP
+    current_a: int = 0
+    phases: int | None = None
+    mode: str | None = None
+    reason: str = REASON_NO_CAR
+    stage: str = STAGE_IDLE
+    stage_since: datetime | None = None
+    last_phases: int = 3
+    priority_repeats: int = 0
+    offline_runs: int = 0
+    phase_switch_until: datetime | None = None
+    phase_lock_until: datetime | None = None
+    phase_attempts: int = 0
+    phase_attempt_at: datetime | None = None
+    car_phases: int | None = None
+    wait_since: datetime | None = None
+    last_adjust: datetime | None = None
+
+
+def control_to_dict(control: ChargerControl) -> dict:
+    """ChargerControl as JSON-safe data, kept over a restart."""
+    return {
+        key: value.isoformat() if isinstance(value, datetime) else value
+        for key, value in asdict(control).items()
+    }
+
+
+def control_from_dict(data: dict) -> ChargerControl:
+    """The ChargerControl from before a restart. The timers are kept as
+    times, so a startup or a stop hold still ends 10 minutes after it
+    began, however long Home Assistant was down."""
+    control = ChargerControl()
+    for item in fields(ChargerControl):
+        if item.name not in data:
+            continue
+        value = data[item.name]
+        if isinstance(getattr(control, item.name), datetime) or item.name.endswith(("_since", "_until", "_at", "last_adjust")):
+            value = dt_util.parse_datetime(value) if isinstance(value, str) else None
+        setattr(control, item.name, value)
+    return control
+
+
+@dataclass
+class Event_:
+    """A logbook event from a run."""
+
+    charger_id: str
+    message: str
+
+
+@dataclass
+class RunResult:
+    controls: dict[str, ChargerControl]
+    events: list[Event_] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Pure calculations.
+# ---------------------------------------------------------------------------
+
+
+def js_round(value: float) -> int:
+    """JavaScript's toFixed(0) as Node-RED used it (half rounds up)."""
+    return int(math.floor(value + 0.5))
+
+
+def calc_phases(charger: ChargerInputs, control: ChargerControl) -> int:
+    """The phases to calculate with: measured, else the session's
+    highest, else the ordered, else the charger's last."""
+    return (
+        charger.measured_phases
+        or charger.session_phases
+        or control.phases
+        or control.last_phases
+    )
+
+
+def can_switch_phases(charger: ChargerInputs) -> bool:
+    """Node-RED only switches phases on an Easee."""
+    return charger.phase_switch and charger.charger_type == _EASEE
+
+
+def minimum_power_w(charger: ChargerInputs, control: ChargerControl) -> float:
+    """6 A on one phase with a phase switch, else on the car's phases."""
+    phases = 1 if can_switch_phases(charger) else calc_phases(charger, control)
+    return phases * MIN_CURRENT_A * VOLTAGE
+
+
+def price_ok(charger: ChargerInputs, shared: SharedInputs) -> bool:
+    if charger.pv_max_price is None:
+        return True
+    if shared.spot_price_vat is None:
+        return False
+    return shared.spot_price_vat <= charger.pv_max_price
+
+
+def battery_reserve_w(soc: float) -> float | None:
+    """Node-RED's "Auto" share for the battery while it charges."""
+    first_low = BATTERY_SHARE[0][0]
+    for low, high, reserve in BATTERY_SHARE:
+        above_low = soc >= low if low == first_low else soc > low
+        if above_low and soc <= high:
+            return reserve
+    return None
+
+
+def pv_share_ok(balance_30_sec: float, charging_w: float, min_share: float) -> bool:
+    """The grid's share of the charge is within 100 - min share."""
+    if balance_30_sec >= 0:
+        return True
+    if charging_w <= 0:
+        return False
+    return 100 - (-balance_30_sec / charging_w) * 100 > min_share
+
+
+def fuse_limit(
+    new_a: float, current_a: float, shared: SharedInputs, reduce: bool = True
+) -> float:
+    """Node-RED's tariff fuse check on all three phases: the new current
+    is lowered when it would take a phase above fuse x 0.8, and further
+    by how much a phase already is above it."""
+    if shared.fuse_limit_a is None:
+        return new_a
+    limit = shared.fuse_limit_a
+    for load in shared.fuse_loads_a:
+        total = new_a - current_a + load
+        if total > limit:
+            new_a -= total - limit
+        if reduce and load > limit:
+            new_a -= load - limit
+    return new_a
+
+
+def single_current(
+    charger: ChargerInputs, control: ChargerControl, shared: SharedInputs
+) -> tuple[int, bool]:
+    """New current (A) for the only active charger -- Node-RED's first
+    branch. Returns (current, PV share ok); 5 = wants to stop / go down,
+    17 = wants more phases."""
+    phases = calc_phases(charger, control)
+    set_a = charger.current_a or 0
+    computed_w = set_a * phases * VOLTAGE
+    measured_w = charger.power_w or 0
+    charging_w = min(measured_w, computed_w)
+    balance30 = shared.balance_30_sec or 0
+    balance = balance30 + charging_w
+    if shared.inverter_max_w is not None and balance >= shared.inverter_max_w:
+        balance = shared.inverter_max_w
+    share_ok = pv_share_ok(balance30, charging_w, shared.min_pv_share)
+
+    battery = shared.battery_power_w or 0
+    soc = shared.battery_soc or 0
+    if battery < BATTERY_CHARGING_W:
+        reserve = battery_reserve_w(soc)
+        if reserve is not None:
+            if set_a != MIN_CURRENT_A or balance30 >= reserve:
+                balance -= reserve
+            elif 0 <= balance30 < reserve:
+                balance = charging_w
+    elif battery >= BATTERY_DISCHARGING_W:
+        balance -= shared.grid_import_w
+        minimum = minimum_power_w(charger, control)
+        if balance <= minimum and balance30 >= 0:
+            balance = minimum
+
+    new_a: float = js_round(balance / (phases * VOLTAGE))
+    if balance30 >= 0 and new_a < MIN_CURRENT_A:
+        new_a = MIN_CURRENT_A
+    new_a = fuse_limit(new_a, set_a, shared)
+    return _clamp_request(new_a), share_ok
+
+
+def pair_currents(
+    prio: tuple[ChargerInputs, ChargerControl],
+    other: tuple[ChargerInputs, ChargerControl],
+    shared: SharedInputs,
+) -> tuple[int, int, bool]:
+    """New currents (A) when both chargers are active -- Node-RED's second
+    branch: the prioritized charger gets what is left after the other's
+    minimum, the other the rest."""
+    p, p_ctl = prio
+    o, o_ctl = other
+    p_phases = calc_phases(p, p_ctl)
+    o_phases = calc_phases(o, o_ctl)
+    p_set = p.current_a or 0
+    o_set = o.current_a or 0
+    balance30 = shared.balance_30_sec or 0
+    measured = (p.power_w or 0) + (o.power_w or 0)
+    balance = balance30 + measured
+    if shared.inverter_max_w is not None:
+        if measured > shared.inverter_max_w or balance >= shared.inverter_max_w:
+            balance = shared.inverter_max_w
+    computed = p_set * p_phases * VOLTAGE + o_set * o_phases * VOLTAGE
+    share_ok = pv_share_ok(balance30, computed, shared.min_pv_share)
+
+    p_new: float = js_round((balance - minimum_power_w(o, o_ctl)) / (p_phases * VOLTAGE))
+    if shared.inverter_max_w is not None:
+        headroom = shared.inverter_max_w - shared.pv_direct_w
+        if headroom < HEADROOM_HOLD_W and p_new > p_set:
+            p_new = p_set
+        if headroom < HEADROOM_LOWER_W and p_new >= MIN_CURRENT_A + 1:
+            p_new -= 1
+    if p_new < MIN_CURRENT_A and balance / (p_phases * VOLTAGE) >= MIN_CURRENT_A:
+        p_new = js_round(balance / (p_phases * VOLTAGE))
+    p_new = _clamp_pair(p_new, prioritized=True)
+    o_new: float = _clamp_pair(
+        js_round((balance - p_new * p_phases * VOLTAGE) / (o_phases * VOLTAGE)),
+        prioritized=False,
+    )
+
+    if p_new >= MIN_CURRENT_A and o_new >= MIN_CURRENT_A and p_new + o_new > shared.max_combined_a:
+        split = COMBINED_SPLIT.get(shared.max_combined_a)
+        if split is not None:
+            p_new, o_new = split
+
+    p_new = fuse_limit(p_new, p_set, shared)
+    o_new = fuse_limit(o_new, o_set, shared, reduce=False)
+    return int(p_new), int(o_new), share_ok
+
+
+def _clamp_request(new_a: float) -> int:
+    """Below 6 A -> 5 (stop or phase down), 18 or more -> 17 (phase up)."""
+    if new_a < MIN_CURRENT_A:
+        return MIN_CURRENT_A - 1
+    if new_a >= CHARGER_MAX_CURRENT_A + 2:
+        return CHARGER_MAX_CURRENT_A + 1
+    return int(new_a)
+
+
+def _clamp_pair(new_a: float, prioritized: bool) -> int:
+    if new_a >= CHARGER_MAX_CURRENT_A + 2:
+        return CHARGER_MAX_CURRENT_A + 1
+    if new_a < MIN_CURRENT_A:
+        return MIN_CURRENT_A - 1
+    if prioritized and new_a == CHARGER_MAX_CURRENT_A + 1:
+        return CHARGER_MAX_CURRENT_A
+    return int(new_a)
+
+
+def buffer_ok(shared: SharedInputs) -> bool:
+    """The house battery is at the continue buffer and above its min SoC."""
+    soc = shared.battery_soc or 0
+    return soc >= shared.continue_soc and soc > shared.battery_min_soc
+
+
+def start_threshold_w(charger: ChargerInputs, control: ChargerControl) -> float:
+    phases = 1 if can_switch_phases(charger) else calc_phases(charger, control)
+    return phases * START_W_PER_PHASE
+
+
+def start_reason(
+    charger: ChargerInputs,
+    control: ChargerControl,
+    other: tuple[ChargerInputs, ChargerControl] | None,
+    shared: SharedInputs,
+) -> str | None:
+    """REASON_START_* when the charger may start a solar charge, else
+    None -- with control.priority_repeats counted up while the priority
+    keeps it waiting (set reason via waiting_reason())."""
+    if not price_ok(charger, shared):
+        return None
+    threshold = start_threshold_w(charger, control)
+    balance15 = shared.balance_15_min or 0
+    with_chargers = shared.balance_15_min_with_chargers or 0
+    prioritized = shared.priority == charger.charger_id
+
+    # Path 1: the per-phase triggers -> "Parametre" (no battery check, any
+    # time of day).
+    if other is None:
+        if balance15 >= threshold:
+            return REASON_START_SURPLUS
+    else:
+        o, o_ctl = other
+        other_starting = o_ctl.stage == STAGE_STARTUP
+        if balance15 >= threshold:
+            if prioritized:
+                return REASON_START_SURPLUS
+            if o.state in _ACTIVE_STATES and not other_starting:
+                return REASON_START_SURPLUS
+            control.priority_repeats += 1
+            if control.priority_repeats >= PRIORITY_REPEATS and (
+                o.state in _PRIORITY_FREE_STATES
+                or (o.state == STATE_NO_DEMAND and not other_starting)
+            ):
+                return REASON_START_SURPLUS
+        if (
+            prioritized
+            and o.state == STATE_ACTIVE_SOLAR
+            and not other_starting
+            and with_chargers >= threshold
+        ):
+            return REASON_START_SURPLUS
+
+    # Path 2: >= 100 W in 06-20 -> "Ladeboks X parameter check".
+    if DAY_START_HOUR <= shared.now.hour < DAY_END_HOUR:
+        surplus = balance15 if other is None else with_chargers
+        if surplus >= START_CHECK_MIN_W:
+            minimum = minimum_power_w(charger, control)
+            needed = shared.min_pv_share / 100 * minimum * START_CHECK_MARGIN
+            if (shared.battery_soc or 0) >= shared.start_soc and surplus >= needed:
+                return REASON_START_BATTERY_FULL
+            if other is not None:
+                o, o_ctl = other
+                if (
+                    o_ctl.command == COMMAND_CHARGE
+                    and o_ctl.stage == STAGE_RUNNING
+                    and surplus > minimum + minimum_power_w(o, o_ctl)
+                ):
+                    return REASON_START_SURPLUS
+    return None
+
+
+def after_request(
+    request: int,
+    charger: ChargerInputs,
+    control: ChargerControl,
+    shared: SharedInputs,
+    share_ok: bool,
+) -> tuple[int, str]:
+    """Node-RED's handling of 5 (stop / phase down) and 17 (phase up) --
+    returns (decision, reason): 0 stop, 5 phase down, 17 phase up, else
+    the current."""
+    now = shared.now
+    phases = calc_phases(charger, control)
+    set_a = charger.current_a or 0
+    if request > MIN_CURRENT_A - 1:
+        control.wait_since = None
+    if request == MIN_CURRENT_A - 1:
+        if shared.pv_big_shifts >= UNSTABLE_SUN_SHIFTS:
+            wait = timedelta(minutes=60 / shared.pv_big_shifts)
+            if control.wait_since is None:
+                control.wait_since = now
+            if now - control.wait_since < wait:
+                return MIN_CURRENT_A, REASON_UNSTABLE_SUN
+        control.wait_since = None
+        if set_a != MIN_CURRENT_A:
+            return MIN_CURRENT_A, REASON_SURPLUS
+        if can_switch_phases(charger) and phases != 1:
+            return MIN_CURRENT_A - 1, REASON_PHASE_DOWN
+        if control.stage == STAGE_STARTUP:
+            return MIN_CURRENT_A, REASON_STARTUP
+        if buffer_ok(shared) and share_ok:
+            return MIN_CURRENT_A, REASON_SURPLUS
+        return 0, REASON_PV_SHARE_LOW if buffer_ok(shared) else REASON_BUFFER_LOW
+    if request == CHARGER_MAX_CURRENT_A + 1:
+        locked = control.phase_lock_until is not None and now < control.phase_lock_until
+        ceiling_reached = control.car_phases is not None and control.car_phases <= phases
+        if (
+            phases == 1
+            and control.phases != 3
+            and can_switch_phases(charger)
+            and not locked
+            and not ceiling_reached
+        ):
+            return request, REASON_PHASE_UP
+        return CHARGER_MAX_CURRENT_A, REASON_SURPLUS
+    return request, REASON_SURPLUS
+
+
+# ---------------------------------------------------------------------------
+# One run for all chargers.
+# ---------------------------------------------------------------------------
+
+
+def run(
+    chargers: dict[str, ChargerInputs],
+    controls: dict[str, ChargerControl],
+    shared: SharedInputs,
+) -> RunResult:
+    """Decide every charger's command from the readings and the previous
+    decisions."""
+    now = shared.now
+    result = RunResult({cid: replace(ctl) for cid, ctl in controls.items()})
+    ctl = result.controls
+    events = result.events
+    installed = [cid for cid, c in chargers.items() if c.installed]
+
+    def log(cid: str, message: str) -> None:
+        events.append(Event_(cid, message))
+
+    def stop(cid: str, reason: str, stage: str = STAGE_STOPPED) -> None:
+        control = ctl[cid]
+        if control.command == COMMAND_CHARGE:
+            log(cid, f"stop ({reason})")
+        control.command = COMMAND_STOP
+        control.current_a = 0
+        control.mode = None
+        control.reason = reason
+        control.wait_since = None
+        if control.stage != stage:
+            control.stage = stage
+            control.stage_since = now
+
+    # Pass 1: no car, not installed, deferral, price, stop hold, phase
+    # attempts.
+    active: list[str] = []
+    for cid, charger in chargers.items():
+        control = ctl[cid]
+        if not charger.installed:
+            stop(cid, REASON_NOT_INSTALLED, STAGE_IDLE)
+            continue
+        if charger.state == STATE_NO_CAR:
+            if control.command == COMMAND_CHARGE or control.stage != STAGE_IDLE:
+                stop(cid, REASON_NO_CAR, STAGE_IDLE)
+            control.reason = REASON_NO_CAR
+            control.phases = None
+            control.car_phases = None
+            control.phase_attempts = 0
+            control.phase_attempt_at = None
+            control.priority_repeats = 0
+            continue
+        if charger.measured_phases:
+            control.last_phases = charger.measured_phases
+        if control.stage == STAGE_STOPPED and control.stage_since and now - control.stage_since >= STOP_HOLD:
+            control.stage = STAGE_IDLE
+            control.stage_since = now
+        if control.stage == STAGE_STARTUP and control.stage_since and now - control.stage_since >= STARTUP_FOR:
+            control.stage = STAGE_RUNNING
+            control.stage_since = now
+
+        if charger.deferred_until is not None and now < charger.deferred_until:
+            stop(cid, REASON_DEFERRED, STAGE_IDLE)
+            continue
+
+        charging = control.command == COMMAND_CHARGE
+        if not charging and control.stage == STAGE_IDLE and charger.state in _ACTIVE_STATES:
+            # Issue #193: a charge PwMngt didn't start (Node-RED's, while it
+            # still steers) is followed as a solar charge.
+            control.command = COMMAND_CHARGE
+            control.mode = MODE_PV
+            control.current_a = int(charger.current_a or MIN_CURRENT_A)
+            control.phases = calc_phases(charger, control)
+            control.stage = STAGE_RUNNING
+            control.stage_since = now
+            control.reason = REASON_SURPLUS
+            charging = True
+        if charging and not price_ok(charger, shared):
+            stop(cid, REASON_PRICE)
+            continue
+        if charging:
+            _check_phase_attempts(cid, charger, control, now, log)
+            active.append(cid)
+        elif control.stage == STAGE_STOPPED:
+            control.reason = REASON_STOP_HOLD
+
+    # Pass 2: adjust the running charges (at most every ADJUST_EVERY).
+    adjustable = []
+    for cid in active:
+        charger, control = chargers[cid], ctl[cid]
+        if control.phase_switch_until is not None and now < control.phase_switch_until:
+            control.reason = REASON_PHASE_SWITCHING
+            continue
+        if charger.state not in _ACTIVE_STATES and charger.state not in _IDLE_STATES and charger.state != STATE_NO_DEMAND:
+            # Offline ("Unknown"): hold, then stop.
+            control.offline_runs += 1
+            if control.offline_runs <= OFFLINE_HOLD_RUNS:
+                control.reason = REASON_OFFLINE_HOLD
+                continue
+            stop(cid, REASON_OFFLINE)
+            continue
+        control.offline_runs = 0
+        if control.last_adjust is not None and now - control.last_adjust < ADJUST_EVERY:
+            continue
+        adjustable.append(cid)
+
+    requests: dict[str, tuple[int, bool]] = {}
+    running = [cid for cid in active if ctl[cid].command == COMMAND_CHARGE]
+    if len(running) == 2 and len(adjustable) >= 1:
+        prio_id = shared.priority if shared.priority in running else running[0]
+        other_id = next(cid for cid in running if cid != prio_id)
+        p_a, o_a, share = pair_currents(
+            (chargers[prio_id], ctl[prio_id]), (chargers[other_id], ctl[other_id]), shared
+        )
+        requests[prio_id] = (p_a, share)
+        requests[other_id] = (o_a, share)
+    else:
+        for cid in adjustable:
+            requests[cid] = single_current(chargers[cid], ctl[cid], shared)
+
+    for cid in adjustable:
+        if cid not in requests:
+            continue
+        charger, control = chargers[cid], ctl[cid]
+        request, share = requests[cid]
+        decision, reason = after_request(request, charger, control, shared, share)
+        control.last_adjust = now
+        if decision == 0:
+            stop(cid, reason)
+            continue
+        if decision == MIN_CURRENT_A - 1:
+            if charger.charger_type != _EASEE:
+                stop(cid, reason)
+                continue
+            _order_phases(cid, control, 1, now, log, REASON_PHASE_DOWN)
+            continue
+        if decision == CHARGER_MAX_CURRENT_A + 1:
+            _order_phases(cid, control, 3, now, log, REASON_PHASE_UP)
+            control.phase_attempts += 1
+            control.phase_attempt_at = now
+            continue
+        control.current_a = int(min(decision, CHARGER_MAX_CURRENT_A))
+        control.reason = REASON_STARTUP if control.stage == STAGE_STARTUP and decision == MIN_CURRENT_A else reason
+        if control.phases is None:
+            control.phases = calc_phases(charger, control)
+
+    # Pass 3: starts.
+    for cid, charger in chargers.items():
+        control = ctl[cid]
+        if (
+            not charger.installed
+            or control.command == COMMAND_CHARGE
+            or charger.state not in _IDLE_STATES
+            or (charger.deferred_until is not None and now < charger.deferred_until)
+        ):
+            if charger.installed and charger.state == STATE_NO_DEMAND and control.command != COMMAND_CHARGE:
+                control.reason = REASON_NO_DEMAND
+            continue
+        if control.stage != STAGE_IDLE:
+            continue
+        other_ids = [o for o in installed if o != cid]
+        other = (chargers[other_ids[0]], ctl[other_ids[0]]) if other_ids else None
+        reason = start_reason(charger, control, other, shared)
+        if reason is None:
+            if not price_ok(charger, shared):
+                control.reason = REASON_PRICE
+            elif control.priority_repeats:
+                control.reason = REASON_WAITING_PRIORITY
+            else:
+                control.reason = REASON_WAITING
+            continue
+        control.priority_repeats = 0
+        control.command = COMMAND_CHARGE
+        control.mode = MODE_PV
+        control.current_a = MIN_CURRENT_A
+        control.phases = 1 if can_switch_phases(charger) else calc_phases(charger, control)
+        control.stage = STAGE_STARTUP
+        control.stage_since = now
+        control.reason = reason
+        control.last_adjust = now
+        log(cid, f"start pv ({reason}), {control.phases} phase(s)")
+    return result
+
+
+def _order_phases(
+    cid: str,
+    control: ChargerControl,
+    phases: int,
+    now: datetime,
+    log: Callable[[str, str], None],
+    reason: str,
+) -> None:
+    """Node-RED's "Faseskift": 6 A on the new phases, a pause while the
+    charger switches, and no new phase-up for PHASE_SWITCH_LOCK."""
+    control.phases = phases
+    control.current_a = MIN_CURRENT_A
+    control.reason = reason
+    control.phase_switch_until = now + PHASE_SWITCH_PAUSE
+    control.phase_lock_until = now + PHASE_SWITCH_LOCK
+    log(cid, f"phase switch to {phases} phase(s)")
+
+
+def _check_phase_attempts(
+    cid: str,
+    charger: ChargerInputs,
+    control: ChargerControl,
+    now: datetime,
+    log: Callable[[str, str], None],
+) -> None:
+    """Issue #193: 3 phases ordered, but the car draws fewer after
+    PHASE_RETRY_AFTER: a car that drew more earlier this session failed
+    to switch -- try again; else up to PHASE_MAX_ATTEMPTS tries, then the
+    measured phases are the car's ceiling for the session."""
+    if (
+        control.phases != 3
+        or control.phase_attempt_at is None
+        or charger.measured_phases is None
+        or charger.measured_phases >= 3
+        or now - control.phase_attempt_at < PHASE_RETRY_AFTER
+    ):
+        return
+    measured = charger.measured_phases
+    if (charger.session_phases or 0) > measured or control.phase_attempts < PHASE_MAX_ATTEMPTS:
+        log(cid, f"phase switch to 3 failed ({measured} phase(s)), trying again")
+        _order_phases(cid, control, 3, now, log, REASON_PHASE_RETRY)
+        if (charger.session_phases or 0) <= measured:
+            control.phase_attempts += 1
+        control.phase_attempt_at = now
+        return
+    control.car_phases = measured
+    control.phases = measured
+    control.phase_attempt_at = None
+    log(cid, f"car charges on {measured} phase(s) only")
+
+
+# ---------------------------------------------------------------------------
+# Home Assistant wiring.
+# ---------------------------------------------------------------------------
+
+
+class ChargerCommandController:
+    """Reads the chargers and the shared inputs every CHECK_INTERVAL, runs
+    the decision and tells the command sensors."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, trackers: dict[str, ChargerTracker]
+    ) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.trackers = trackers
+        self.controls: dict[str, ChargerControl] = {c["id"]: ChargerControl() for c in CHARGERS}
+        self.deferred_until: dict[str, datetime | None] = {c["id"]: None for c in CHARGERS}
+        # The defer select's option at the previous run -- a change starts
+        # or ends a deferral. Read each run rather than subscribed: the
+        # select platform is set up after the sensors.
+        self._defer_options: dict[str, str | None] = {}
+        self._listeners: dict[str, Callable[[], None]] = {}
+        self._names: dict[str, str] = {}
+        self._unsubs: list[CALLBACK_TYPE] = []
+
+    @callback
+    def async_register(self, charger_id: str, name: str, listener: Callable[[], None]) -> CALLBACK_TYPE:
+        self._listeners[charger_id] = listener
+        self._names[charger_id] = name
+        if not self._unsubs:
+            self._unsubs.append(async_track_time_interval(self.hass, self._async_run, CHECK_INTERVAL))
+
+        @callback
+        def _remove() -> None:
+            self._listeners.pop(charger_id, None)
+            if not self._listeners:
+                for unsub in self._unsubs:
+                    unsub()
+                self._unsubs.clear()
+
+        return _remove
+
+    @callback
+    def restore(self, charger_id: str, data: dict) -> None:
+        """Everything decided before a restart -- the command, the stage
+        and its start time (a startup still ends 10 min after it began),
+        the phase attempts and the deferral."""
+        control = data.get("control")
+        if isinstance(control, dict):
+            self.controls[charger_id] = control_from_dict(control)
+        until = data.get("deferred_until")
+        self.deferred_until[charger_id] = dt_util.parse_datetime(until) if until else None
+
+    def stored_data(self, charger_id: str) -> dict:
+        until = self.deferred_until.get(charger_id)
+        return {
+            "control": control_to_dict(self.controls[charger_id]),
+            "deferred_until": until.isoformat() if until else None,
+        }
+
+    def _update_deferrals(self, now: datetime) -> None:
+        """A changed "Defer surplus charging" option starts or ends a
+        deferral: "4 hours" from now, "Until tomorrow" until midnight."""
+        for charger in CHARGERS:
+            charger_id = charger["id"]
+            option = self._state(self._charger_entity_id("select", charger_id, "defer_surplus_charging"))
+            previous = self._defer_options.get(charger_id, option)
+            self._defer_options[charger_id] = option
+            if option == previous:
+                continue
+            if option == _DEFER_4_HOURS:
+                self.deferred_until[charger_id] = now + timedelta(hours=_DEFER_HOURS)
+            elif option == _DEFER_TOMORROW:
+                self.deferred_until[charger_id] = dt_util.start_of_local_day(now + timedelta(days=1))
+            else:
+                self.deferred_until[charger_id] = None
+
+    async def _async_run(self, _now: datetime | None = None) -> None:
+        shared = self._shared_inputs()
+        self._update_deferrals(shared.now)
+        chargers = {c["id"]: self._charger_inputs(c["id"]) for c in CHARGERS}
+        await self._async_end_deferrals(shared.now)
+        result = run(chargers, self.controls, shared)
+        self.controls = result.controls
+        for event in result.events:
+            self._log(event)
+        for listener in list(self._listeners.values()):
+            listener()
+
+    async def _async_end_deferrals(self, now: datetime) -> None:
+        """"4 hours" and "Until tomorrow" go back to "Inactive" when the
+        time is up (Node-RED's "Udskydning af PV")."""
+        for charger_id, until in list(self.deferred_until.items()):
+            if until is None or now < until:
+                continue
+            self.deferred_until[charger_id] = None
+            entity_id = self._charger_entity_id("select", charger_id, "defer_surplus_charging")
+            if entity_id:
+                await self.hass.services.async_call(
+                    "select", "select_option", {"entity_id": entity_id, "option": _DEFER_INACTIVE}
+                )
+
+    def _log(self, event: Event_) -> None:
+        name = self._names.get(event.charger_id, event.charger_id)
+        entity_id = self._own_entity_id(event.charger_id)
+        async_log_entry(self.hass, name, event.message, domain=DOMAIN, entity_id=entity_id)
+
+    # -- reading -----------------------------------------------------------
+
+    def _charger_inputs(self, charger_id: str) -> ChargerInputs:
+        data = self.trackers[charger_id].data
+        charger_type = self._option("select", f"{charger_id}_type")
+        installed = charger_type not in (None, CHARGER_TYPE_NOT_INSTALLED, STATE_UNKNOWN, STATE_UNAVAILABLE)
+        price = self._option("select", f"{charger_id}_pv_max_price")
+        session = data.phase_session
+        return ChargerInputs(
+            charger_id=charger_id,
+            installed=installed,
+            charger_type=charger_type,
+            state=data.state,
+            power_w=data.power_w,
+            current_a=data.current_a,
+            measured_phases=session.phases,
+            session_phases=session.car_phases,
+            km_remaining=data.remaining,
+            phase_switch=self._option("select", f"{charger_id}_phase_switch") == _PHASE_SWITCH_YES,
+            pv_max_price=None if price in (None, _CHARGE_ALWAYS) else _float(price),
+            deferred_until=self.deferred_until.get(charger_id),
+        )
+
+    def _shared_inputs(self) -> SharedInputs:
+        hass, entry = self.hass, self.entry
+        balance = self._balance_attributes()
+        entity_map = entry.options.get(CONF_ENTITY_MAP, {})
+        fuse = _float(self._state(hub_properties.tariff_fuse_size_entity_id(hass, entry)))
+        inverter_kw = _float(self._state(pv_properties.inverter_max_ac_kw_entity_id(hass, entry)))
+        grid = self._map_power(ENTITY_KEY_GRID_POWER)
+        priority = self._option("select", "charger_priority") or "Charger1"
+        return SharedInputs(
+            now=dt_util.now(),
+            balance_30_sec=_float(balance.get("balance_30_sec")),
+            balance_15_min=_float(balance.get("balance_15_min_corrected")),
+            balance_15_min_with_chargers=_float(balance.get("balance_15_min_corrected_with_chargers")),
+            battery_soc=_float(self._state(pv_properties.battery_soc_entity_id(hass, entry))),
+            battery_power_w=self._map_power(ENTITY_KEY_BATTERY_POWER),
+            grid_import_w=max(grid or 0.0, 0.0),
+            battery_min_soc=_float(self._state(pv_properties.battery_data_entity_id(hass, entry))) or 0.0,
+            pv_big_shifts=_float(self._state(pv_properties.pv_big_shifts_entity_id(hass, entry))) or 0.0,
+            inverter_max_w=inverter_kw * 1000 if inverter_kw is not None else None,
+            pv_direct_w=_float(self._state(entity_map.get(ENTITY_KEY_PV_DIRECT_CONSUMPTION))) or 0.0,
+            spot_price_vat=hub_properties.spot_price_vat_now(hass),
+            fuse_limit_a=fuse * FUSE_FACTOR if fuse is not None else None,
+            fuse_loads_a=tuple(
+                _float(self._state(entity_map.get(key))) or 0.0
+                for key in (ENTITY_KEY_MAIN_FUSE_LOAD_L1, ENTITY_KEY_MAIN_FUSE_LOAD_L2, ENTITY_KEY_MAIN_FUSE_LOAD_L3)
+            ),
+            start_soc=_buffer(self._option("select", "buffer_maximum_soc")),
+            continue_soc=_buffer(self._option("select", "buffer_minimum_soc")),
+            min_pv_share=_float(self._option("select", "minimum_solar_power_to_charge")) or 90.0,
+            priority=priority.lower(),
+            max_combined_a=int(_float(self._option("select", "chargers_max_load_combined")) or 16),
+        )
+
+    def _balance_attributes(self) -> dict:
+        entity_id = er.async_get(self.hass).async_get_entity_id(
+            "sensor", DOMAIN, f"{self.entry.entry_id}_balance_data"
+        )
+        state = self.hass.states.get(entity_id) if entity_id else None
+        return dict(state.attributes) if state is not None else {}
+
+    def _map_power(self, key: str) -> float | None:
+        entity_id = self.entry.options.get(CONF_ENTITY_MAP, {}).get(key)
+        value = _float(self._state(entity_id))
+        if value is None:
+            return None
+        return value * pv_properties.power_sign(self.entry, key)
+
+    def _state(self, entity_id: str | None) -> str | None:
+        state = self.hass.states.get(entity_id) if entity_id else None
+        return state.state if state is not None else None
+
+    def _option(self, domain: str, suffix: str) -> str | None:
+        entity_id = er.async_get(self.hass).async_get_entity_id(domain, DOMAIN, f"{self.entry.entry_id}_{suffix}")
+        return self._state(entity_id)
+
+    def _charger_entity_id(self, domain: str, charger_id: str, key: str) -> str | None:
+        return er.async_get(self.hass).async_get_entity_id(
+            domain, DOMAIN, f"{self.entry.entry_id}_{charger_id}_{key}"
+        )
+
+    def _own_entity_id(self, charger_id: str) -> str | None:
+        return self._charger_entity_id("sensor", charger_id, "charger_command")
+
+
+def _float(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _buffer(option: str | None) -> float:
+    """A buffer select: "Not installed" (or nothing) means no buffer."""
+    if option in (None, _BUFFER_NOT_INSTALLED):
+        return 0.0
+    return _float(option) or 0.0
+
+
+class _StoredControl(ExtraStoredData):
+    def __init__(self, data: dict) -> None:
+        self._data = data
+
+    def as_dict(self) -> dict:
+        return self._data
+
+
+class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
+    """Issue #193: the charger command -- written here only, never sent to
+    a charger (#199 will)."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_translation_key = "charger_command"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [COMMAND_CHARGE, COMMAND_STOP]
+    _attr_icon = "mdi:ev-station"
+
+    def __init__(self, entry: ConfigEntry, charger: dict, controller: ChargerCommandController) -> None:
+        self._attr_unique_id = f"{entry.entry_id}_{charger['id']}_charger_command"
+        self._attr_device_info = charger_device_info(entry, charger)
+        self._charger = charger
+        self._controller = controller
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_data = await self.async_get_last_extra_data()
+        if last_data is not None:
+            self._controller.restore(self._charger["id"], last_data.as_dict())
+        self.async_on_remove(
+            self._controller.async_register(self._charger["id"], self._charger["name"], self._handle_update)
+        )
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData:
+        """The whole decision, kept over a restart (not shown)."""
+        return _StoredControl(self._controller.stored_data(self._charger["id"]))
+
+    @callback
+    def _handle_update(self) -> None:
+        control = self._controller.controls[self._charger["id"]]
+        data = self._controller.trackers[self._charger["id"]].data
+        until = self._controller.deferred_until.get(self._charger["id"])
+        self._attr_native_value = control.command
+        self._attr_extra_state_attributes = {
+            "current_a": control.current_a,
+            "phases": control.phases,
+            "mode": control.mode,
+            "reason": control.reason,
+            "stage": control.stage,
+            "km_remaining": data.remaining,
+            "car_phases": control.car_phases,
+            "phase_attempts": control.phase_attempts,
+            "last_phases": control.last_phases,
+            "deferred_until": until.isoformat() if until else None,
+        }
+        self.async_write_ha_state()
