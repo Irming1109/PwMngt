@@ -564,6 +564,11 @@ class BatteryHoldState:
     # -- otherwise the loop starts over from its start target. Not restored
     # (a restart starts it over too).
     limit_loop: bool = False
+    # Issue #189 (Claus 2026-12-15): the SoC came down from above the
+    # band (above_limit) and hasn't reached the limit since -- one point
+    # above, the battery then covers the house down to the limit instead
+    # of the gentle discharge meant for a rise from the limit.
+    from_above: bool = False
 
 
 @dataclass
@@ -746,12 +751,18 @@ def _standby_import(st: BatteryHoldState, inputs: BatteryHoldInputs, learn: bool
 
 
 def _hold_target(
-    soc: float, limit: float, pv_power: float, house_power: float, standby_w: float
+    soc: float,
+    limit: float,
+    pv_power: float,
+    house_power: float,
+    standby_w: float,
+    from_above: bool = False,
 ) -> tuple[float, str]:
     """The power (W) and status while the hold is active. At the limit
     (and one point above it, issue #189) the power is only the start of
-    _limit_loop_target()."""
-    if soc > limit + _LIMIT_BAND_POINTS:
+    _limit_loop_target(). from_above: one point above counts as above the
+    band (see BatteryHoldState.from_above)."""
+    if soc > limit + _LIMIT_BAND_POINTS or (from_above and soc > limit):
         # Within the hysteresis: the battery may discharge down to the limit.
         target = max(house_power, pv_power) if soc >= _FULL_SOC else house_power
         return target, STATUS_ABOVE_LIMIT
@@ -928,6 +939,11 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     st = replace(state)
     # Issue #189: set again below only when this run's power comes from it.
     in_limit_loop, st.limit_loop = st.limit_loop, False
+    if soc is not None and limit is not None:
+        if soc > limit + _LIMIT_BAND_POINTS:
+            st.from_above = True
+        elif soc <= limit:
+            st.from_above = False
 
     if inputs.battery_command == COMMAND_BLOCK_CHARGING:
         # Issue #28: "Bloker ladning" through the same remote control as
@@ -1153,7 +1169,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         elif tenants_cover:
             target = _tenants_target(st, inputs, starting=True)
         else:
-            target, hold_status = _hold_target(soc, limit, pv_power, house_power, st.standby_w)
+            target, hold_status = _hold_target(soc, limit, pv_power, house_power, st.standby_w, st.from_above)
             if hold_status in _STANDBY_STATUSES:
                 target = _standby_import(st, inputs, learn=False)
             elif hold_status == STATUS_HOLDING_AT_LIMIT:
@@ -1191,7 +1207,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     elif tenants_cover:
         target, status = _tenants_target(st, inputs, starting=started_by_other), STATUS_COVERING_TENANTS
     else:
-        target, hold_status = _hold_target(soc, limit, pv_power, house_power, st.standby_w)
+        target, hold_status = _hold_target(soc, limit, pv_power, house_power, st.standby_w, st.from_above)
         if hold_status in _STANDBY_STATUSES:
             target = _standby_import(st, inputs, learn=not started_by_other)
             # Issue #189 (Claus 2026-12-15): whole steps, so half a step is
@@ -1252,6 +1268,7 @@ class PwMngtBatteryHoldStoredData(ExtraStoredData):
                 tenants_covering=bool(restored.get("tenants_covering", False)),
                 tenants_high_start=float(restored.get("tenants_high_start") or 0.0),
                 tenants_low_start=float(restored.get("tenants_low_start") or 0.0),
+                from_above=bool(restored.get("from_above", False)),
             )
         )
 
