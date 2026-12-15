@@ -1185,6 +1185,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         return BatteryHoldResult(st, None, status or STATUS_NORMAL_OPERATION, active, None)
 
     # The power while the hold is active.
+    fine = False
     if car_cover:
         target, status = _car_target(st, inputs, starting=started_by_other)
     elif tenants_cover:
@@ -1193,6 +1194,11 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         target, hold_status = _hold_target(soc, limit, pv_power, house_power, st.standby_w)
         if hold_status in _STANDBY_STATUSES:
             target = _standby_import(st, inputs, learn=not started_by_other)
+            # Issue #189 (Claus 2026-12-15): whole steps, so half a step is
+            # due -- the normal 2-step deadband up kept the start's 2-step
+            # import (275 W rounded up) after the standby learned down to 1
+            # step, and the battery charged ~200 W all morning.
+            fine = True
         elif hold_status == STATUS_HOLDING_AT_LIMIT:
             target = _limit_loop_target(
                 st, inputs, target, soc > limit, in_loop=in_limit_loop and not started_by_other
@@ -1205,7 +1211,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     if started_by_other:
         power = _start_power(st, target, inputs)
     else:
-        power = _publish_power(st, target, inputs, fine=st.limit_loop)
+        power = _publish_power(st, target, inputs, fine=st.limit_loop or fine)
     return BatteryHoldResult(st, None, status, active, power)
 
 
