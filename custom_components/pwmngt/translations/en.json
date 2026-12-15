@@ -377,6 +377,10 @@
     "growatt_vpp_not_following": {
       "title": "The Growatt doesn't follow the battery command",
       "description": "The battery command is \"{command}\", but the inverter's VPP Control State is still \"{state}\" -- also after PwMngt sent the command again 2 times.\n\nCheck the inverter and growatt_modbus (connection, the inverter's own event log), and whether something else (Node-RED, the Growatt app, another automation) controls the inverter's remote control. This warning clears itself when the inverter follows the command again."
+    },
+    "charger_phase_current_disabled": {
+      "title": "PwMngt: {charger} has its per-phase current sensor disabled",
+      "description": "The sensor **{entity_id}** on the charger behind {charger} is disabled. It shows the current on each phase, which PwMngt uses to see how many phases a car charges on (1, 2 or 3). Without it, the phases are only estimated from the charging power, which can mistake a car that slows down near full for a 1-phase car.\n\nTo fix: Settings -> Devices & services -> Entities -> find **{entity_id}** -> Enable. This warning clears itself once the sensor is enabled."
     }
   },
   "entity": {

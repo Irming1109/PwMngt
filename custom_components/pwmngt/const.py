@@ -28,7 +28,7 @@ DEPENDENCY_STROMLIGNING = "stromligning"
 # _installed_charger_type_options()) down to the brand(s) actually
 # configured in this Home Assistant, so the user can't pick a brand he
 # doesn't have. The select entity itself (select.<id>_type, see
-# PwM_CONFIG_SELECTS in select.py) is unaffected and keeps offering both.
+# PwM_EV_CONFIG_SELECTS in select.py) is unaffected and keeps offering both.
 # ---------------------------------------------------------------------------
 
 CHARGER_TYPE_INTEGRATION_DOMAINS: dict[str, str] = {
@@ -37,7 +37,7 @@ CHARGER_TYPE_INTEGRATION_DOMAINS: dict[str, str] = {
 }
 
 # The charger "<id>_type" select's "no charger here" option (select.py,
-# PwM_CONFIG_SELECTS). Named so config_flow.py can skip per-charger fields
+# PwM_EV_CONFIG_SELECTS). Named so config_flow.py can skip per-charger fields
 # that only make sense for an installed charger, without repeating the
 # literal string.
 CHARGER_TYPE_NOT_INSTALLED = "Not installed"
@@ -88,6 +88,40 @@ CHARGER_POWER_TRANSLATION_KEYS: dict[str, str] = {
     "easee": "power",
     "wallbox": "charging_power",
 }
+
+# Issue #192: the charger's own entities data/charger_data.py reads, by
+# role -- found on the charger's device on (platform, translation_key),
+# never the entity_id. Read live on Claus's Easee and Kasper's Wallbox
+# (2026-12-15). Easee's "current" sensor carries the current per phase as
+# the attributes state_inCurrentT3/T4/T5 (L1-L3); it is disabled by
+# default on some chargers. Wallbox has no per-phase current.
+CHARGER_ROLE_STATUS = "status"
+CHARGER_ROLE_POWER = "power"
+CHARGER_ROLE_SESSION_ENERGY = "session_energy"
+CHARGER_ROLE_SET_CURRENT = "set_current"
+CHARGER_ROLE_PHASE_CURRENT = "phase_current"
+CHARGER_ROLE_ENABLED = "enabled"
+CHARGER_ENTITY_TRANSLATION_KEYS: dict[str, dict[str, tuple[str, str]]] = {
+    "easee": {
+        CHARGER_ROLE_STATUS: ("sensor", "easee_status"),
+        CHARGER_ROLE_POWER: ("sensor", "power"),
+        CHARGER_ROLE_SESSION_ENERGY: ("sensor", "session_energy"),
+        CHARGER_ROLE_SET_CURRENT: ("sensor", "dynamic_circuit_limit"),
+        CHARGER_ROLE_PHASE_CURRENT: ("sensor", "current"),
+        CHARGER_ROLE_ENABLED: ("switch", "is_enabled"),
+    },
+    "wallbox": {
+        CHARGER_ROLE_STATUS: ("sensor", "status_description"),
+        CHARGER_ROLE_POWER: ("sensor", "charging_power"),
+        CHARGER_ROLE_SESSION_ENERGY: ("sensor", "added_energy"),
+        CHARGER_ROLE_SET_CURRENT: ("sensor", "max_charging_current"),
+    },
+}
+# Easee's per-phase current attributes on its "current" sensor, L1-L3.
+EASEE_PHASE_CURRENT_ATTRIBUTES = ("state_inCurrentT3", "state_inCurrentT4", "state_inCurrentT5")
+# Issue #192: the most current (A) PwMngt ever asks a charger for -- the
+# Danish maximum, whatever the charger reports (Claus 2026-12-15).
+CHARGER_MAX_CURRENT_A = 16
 
 # ---------------------------------------------------------------------------
 # Inverter brand integrations. Same idea as CHARGER_TYPE_INTEGRATION_DOMAINS

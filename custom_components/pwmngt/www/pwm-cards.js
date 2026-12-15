@@ -148,12 +148,12 @@ function pwmNavigate(path) {
  * Shared behaviour for all PwMngt config cards. A subclass sets
  * this.cardTitle and this.fields inside its own setConfig(), then calls
  * super.setConfig(config). Setting this.settingsDevice ("hub" | "pv" |
- * "charger1" | ...) adds a link at the bottom to that device's page in HA,
+ * "ev" | "charger1" | ...) adds a link at the bottom to that device's page in HA,
  * which lists all its settings, also the ones not on the card (#143).
  *
  * Each entry in `fields` looks like:
  *   {
- *     device: "hub" | "pv" | "charger1" | ...,   // which PwMngt device
+ *     device: "hub" | "pv" | "ev" | "charger1" | ...,   // which PwMngt device
  *     key: "charger1_type",                      // Python description key
  *     label: "Charger1 type",
  *     icon: "mdi:ev-station",
@@ -245,7 +245,9 @@ function pwmFindDeviceId(hass, deviceRef) {
         ? !device.via_device_id
         : deviceRef === "pv"
           ? String(identifier).endsWith("_pv")
-          : identifier === deviceRef;
+          : deviceRef === "ev"
+            ? String(identifier).endsWith("_ev")
+            : identifier === deviceRef;
     if (matches) return device.id;
   }
   return undefined;
@@ -826,7 +828,6 @@ class PwMChargerCard extends PwMngtBaseCard {
         "mdi:gauge"
       ),
       chargerField(charger, "select", "daily_charge_limit", "Daily charge limit", "mdi:battery-clock"),
-      chargerField(charger, "select", "minimum_range", "Minimum range", "mdi:map-marker-distance"),
       chargerField(charger, "select", "charge_period", "Charge period", "mdi:calendar-clock"),
       chargerField(
         charger,
@@ -836,6 +837,8 @@ class PwMChargerCard extends PwMngtBaseCard {
         "mdi:solar-power"
       ),
       chargerField(charger, "select", "charger_max_load", "Charger max load", "mdi:current-ac"),
+      chargerField(charger, "select", "pv_max_price", "Solar charging max price", "mdi:cash-lock"),
+      chargerField(charger, "select", "phase_switch", "Phase switch", "mdi:swap-horizontal"),
       // Not charger-specific -- this is the shared PwM PV device's battery
       // SoC sensor (see PwM_PV_MIRROR_SENSORS in sensor.py), shown here
       // read-only since it's informational context for charging decisions,
@@ -853,7 +856,7 @@ class PwMChargerCard extends PwMngtBaseCard {
         "charger_identification",
         "Charger identification (Easee serial number)",
         "mdi:identifier",
-        { hideUnless: { device: "hub", key: `${charger}_type`, equals: "Easee" } }
+        { hideUnless: { device: "ev", key: `${charger}_type`, equals: "Easee" } }
       ),
     ];
     super.setConfig(config);
@@ -951,44 +954,39 @@ pwmDefine("pwm-charger-card-editor", PwMChargerCardEditor);
 class PwMHubCard extends PwMngtBaseCard {
   setConfig(config) {
     this.cardTitle = (config && config.title) || "Power Management Configuration";
-    this.settingsDevice = "hub";
+    // Issue #192: the EV settings shared by all chargers live on PwM EV.
+    this.settingsDevice = "ev";
     this.fields = [
-      { device: "hub", key: "charger1_type", label: "Charger1 type", icon: "mdi:ev-station", type: "select" },
-      { device: "hub", key: "charger2_type", label: "Charger2 type", icon: "mdi:ev-station", type: "select" },
+      { device: "ev", key: "charger1_type", label: "Charger1 type", icon: "mdi:ev-station", type: "select" },
+      { device: "ev", key: "charger2_type", label: "Charger2 type", icon: "mdi:ev-station", type: "select" },
       {
-        device: "hub", key: "charger_priority",
+        device: "ev", key: "charger_priority",
         label: "Charger priority",
         icon: "mdi:sort-numeric-ascending",
         type: "select",
       },
       {
-        device: "hub", key: "minimum_solar_power_to_charge",
+        device: "ev", key: "minimum_solar_power_to_charge",
         label: "Minimum solar power to charge (%)",
         icon: "mdi:solar-power",
         type: "select",
       },
       {
-        device: "hub", key: "buffer_minimum_soc",
+        device: "ev", key: "buffer_minimum_soc",
         label: "Buffer minimum SoC",
         icon: "mdi:battery-arrow-down",
         type: "select",
       },
       {
-        device: "hub", key: "buffer_maximum_soc",
+        device: "ev", key: "buffer_maximum_soc",
         label: "Buffer maximum SoC",
         icon: "mdi:battery-arrow-up",
         type: "select",
       },
       {
-        device: "hub", key: "chargers_max_load_combined",
+        device: "ev", key: "chargers_max_load_combined",
         label: "Chargers max load (Combined)",
         icon: "mdi:fuse",
-        type: "select",
-      },
-      {
-        device: "hub", key: "battery_reserve_car_charging",
-        label: "Battery reserve car charging",
-        icon: "mdi:solar-power-variant",
         type: "select",
       },
     ];

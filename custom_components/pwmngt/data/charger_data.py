@@ -1,0 +1,546 @@
+"""Charger data: each charger's state, power, current, km charged and
+remaining, plus the phases the car charges on (issue #192).
+
+Port of Claus's Node-RED function "Ladebokse Tilstande og data" (tab
+"Ladebokse", run every 10 s by the inject "Opdater 10. sek"), from Claus's
+export dated 28-10-2026 -- Claus's version is the reference.
+
+    Node-RED sensor                     PwMngt (PwM Charger1/2)
+    select.ladeboks_1_tilstand          sensor state
+    sensor.ladeboks_1_effekt            sensor power
+    sensor.ladeboks_1_ampere            sensor current
+    sensor.ladeboks_1_km                sensor km_charged
+    sensor.ladeboks_1_mangler           sensor remaining
+    number.ladeboks_1_antal_faser       sensor charging_phases (measured)
+
+Differences from Node-RED (#40):
+- The charger's entities are found on its device on (platform,
+  translation_key) (CHARGER_ENTITY_TRANSLATION_KEYS), not from a serial
+  number or a hardcoded Wallbox entity_id.
+- "Auto fra bil" (km per kWh from the car) never worked -- it read its own
+  select again and ended at 5 km/kWh -- and is left out until a car
+  integration can supply it.
+- "Remaining" is the daily charge limit minus the km charged this session.
+  Node-RED's top-up ("efterfyld") and charge period also cleared it --
+  that comes with the daily charge in issue #194.
+- A charge is "Active - solar" until PwMngt has manual charges of its own
+  (#194); Node-RED told them apart by its "PV ladning aktiv" select.
+- Node-RED's "Ready"/"awaiting_start" also looked at its own command
+  ("Start", "Faseskift"), which PwMngt doesn't have yet (#193).
+
+New -- the phases a car charges on, measured per session, since cars move
+between chargers and charge on 1, 2 or 3 phases (#192): from the current
+per phase when the charger has it (Easee's "current" sensor), else from
+power / (230 V x the charger's current), counted only while the car draws
+80-110 % of a whole number of phases -- a car slowing down near full must
+not look like a 1-phase car. A reading counts once it has held for a
+minute; the session's highest is the car's ceiling, kept until the car is
+unplugged.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
+
+from ..const import (
+    CHARGER_ROLE_ENABLED,
+    CHARGER_ROLE_PHASE_CURRENT,
+    CHARGER_ROLE_POWER,
+    CHARGER_ROLE_SESSION_ENERGY,
+    CHARGER_ROLE_SET_CURRENT,
+    CHARGER_ROLE_STATUS,
+    CHARGER_TYPE_NOT_INSTALLED,
+    DOMAIN,
+    EASEE_PHASE_CURRENT_ATTRIBUTES,
+)
+from ..devices import charger_device_info
+from ..helpers.state_helper import read_float_state
+from ..properties import charger_properties
+
+# Node-RED's inject "Opdater 10. sek".
+UPDATE_INTERVAL = timedelta(seconds=10)
+# Node-RED holds the last state for 18 runs of a Wallbox "Disconnected"
+# (a short drop-out of its cloud), i.e. 18 x 10 s.
+DISCONNECTED_HOLD = timedelta(seconds=180)
+# Node-RED: a "Paused" charger drawing this much (W) is charging manually.
+PAUSED_ACTIVE_W = 100.0
+
+STATE_NO_CAR = "No car connected"
+STATE_INACTIVE = "Inactive"
+STATE_PAUSED = "Paused"
+STATE_ACTIVE_SOLAR = "Active - solar"
+STATE_ACTIVE_MANUAL = "Active - manual"
+STATE_NO_DEMAND = "No demand"
+STATE_UNKNOWN = "Unknown"
+STATES = [
+    STATE_NO_CAR,
+    STATE_INACTIVE,
+    STATE_PAUSED,
+    STATE_ACTIVE_SOLAR,
+    STATE_ACTIVE_MANUAL,
+    STATE_NO_DEMAND,
+    STATE_UNKNOWN,
+]
+
+# Daily charge limit "Full" in km (Node-RED: mangler = 1000).
+DAILY_FULL_KM = 1000
+_DAILY_NONE = "None"
+_DAILY_FULL = "Full"
+
+VOLTAGE = 230.0
+# A phase carrying at least this much (A) is charging.
+PHASE_ACTIVE_MIN_A = 2.0
+# Power-based reading: the car must draw 80-110 % of n phases x the
+# charger's current to count as n phases.
+PHASE_RATIO_MIN = 0.8
+PHASE_RATIO_MAX = 1.1
+# A charger drawing at least this much (W) is charging -- the same limit
+# as the battery lock (charger_properties.CAR_CHARGING_MIN_W).
+CHARGING_MIN_W = charger_properties.CAR_CHARGING_MIN_W
+# How long a phase reading must hold before it counts.
+PHASE_STABLE_FOR = timedelta(minutes=1)
+
+PHASE_SOURCE_CURRENT = "phase_current"
+PHASE_SOURCE_POWER = "power"
+
+# Status strings Node-RED's mapStatusToState() knows, Easee and Wallbox.
+_STATUS_HOLD = "Disconnected"
+_STATUS_NO_CAR = ("disconnected", "Ready", "Locked")
+_STATUS_INACTIVE = ("Locked, car connected",)
+_STATUS_PAUSED = ("Paused",)
+_STATUS_CHARGING = ("charging", "Charging")
+_STATUS_NO_DEMAND = ("completed", "Waiting for car demand")
+_STATUS_AWAITING = ("awaiting_start", "ready to charge", "Ready to charge", "ready_to_charge")
+# A charger whose session energy is 0 in these states (Node-RED's
+# "forbrug"): Easee "disconnected", Wallbox "Locked, car connected",
+# "Ready" and "Locked".
+_STATUS_NO_SESSION = ("disconnected", "Locked, car connected", "Ready", "Locked")
+
+
+# ---------------------------------------------------------------------------
+# Pure calculations -- no Home Assistant state touched.
+# ---------------------------------------------------------------------------
+
+
+def map_status(
+    status: str | None,
+    enabled: str | None,
+    power_w: float | None,
+    previous: str | None,
+    held_for: timedelta | None,
+    manual: bool = False,
+) -> str:
+    """The charger's state from its own status -- Node-RED's
+    mapStatusToState() plus its "Pause with >= 100 W is a manual charge".
+
+    held_for: how long the status has been Wallbox's "Disconnected" (a
+    cloud drop-out), during which the previous state is kept."""
+    if status == _STATUS_HOLD:
+        if previous is not None and held_for is not None and held_for < DISCONNECTED_HOLD:
+            return previous
+        return STATE_UNKNOWN
+    if status in _STATUS_NO_CAR:
+        state = STATE_NO_CAR
+    elif status in _STATUS_INACTIVE:
+        state = STATE_INACTIVE
+    elif status in _STATUS_PAUSED:
+        state = STATE_PAUSED
+    elif status in _STATUS_CHARGING:
+        state = STATE_ACTIVE_MANUAL if manual else STATE_ACTIVE_SOLAR
+    elif status in _STATUS_NO_DEMAND:
+        state = STATE_NO_DEMAND
+    elif status in _STATUS_AWAITING:
+        state = STATE_PAUSED if enabled == "on" else STATE_INACTIVE
+    else:
+        state = STATE_UNKNOWN
+    if state == STATE_PAUSED and power_w is not None and power_w >= PAUSED_ACTIVE_W:
+        state = STATE_ACTIVE_MANUAL
+    return state
+
+
+def session_kwh(status: str | None, energy_kwh: float | None) -> float | None:
+    """The energy this charging session has added (Node-RED's "forbrug") --
+    0 while the charger shows no session."""
+    if status in _STATUS_NO_SESSION:
+        return 0.0
+    return energy_kwh
+
+
+def km_charged(energy_kwh: float | None, km_per_kwh: float | None) -> int | None:
+    """km charged this session: energy x km per kWh."""
+    if energy_kwh is None or km_per_kwh is None:
+        return None
+    return round(energy_kwh * km_per_kwh)
+
+
+def remaining_km(daily_limit: str | None, km: int | None) -> int:
+    """km left to the daily charge limit (Node-RED's "mangler"): 0 for
+    "None", DAILY_FULL_KM for "Full", else the limit minus km, never below
+    0."""
+    if daily_limit in (None, _DAILY_NONE):
+        return 0
+    if daily_limit == _DAILY_FULL:
+        return DAILY_FULL_KM
+    try:
+        limit = float(daily_limit)
+    except ValueError:
+        return 0
+    return max(0, round(limit - (km or 0)))
+
+
+def phases_from_current(phase_currents: list[float]) -> int | None:
+    """Phases carrying at least PHASE_ACTIVE_MIN_A, or None for none."""
+    count = sum(1 for current in phase_currents if current >= PHASE_ACTIVE_MIN_A)
+    return count or None
+
+
+def phases_from_power(power_w: float | None, set_current_a: float | None) -> int | None:
+    """Phases from power / (230 V x the charger's current): n when the car
+    draws PHASE_RATIO_MIN-PHASE_RATIO_MAX of n phases, else None (e.g. a
+    car slowing down near full)."""
+    if power_w is None or not set_current_a or power_w < CHARGING_MIN_W:
+        return None
+    ratio = power_w / (VOLTAGE * set_current_a)
+    for phases in (1, 2, 3):
+        if phases * PHASE_RATIO_MIN <= ratio <= phases * PHASE_RATIO_MAX:
+            return phases
+    return None
+
+
+@dataclass
+class PhaseSession:
+    """The phases measured during one car's session at a charger."""
+
+    phases: int | None = None
+    car_phases: int | None = None
+    source: str | None = None
+    candidate: int | None = None
+    candidate_since: datetime | None = None
+
+    def update(self, reading: int | None, source: str | None, now: datetime) -> None:
+        """Take a new reading: it counts as phases once it has held for
+        PHASE_STABLE_FOR; the session's highest is car_phases."""
+        if reading is None:
+            self.phases = None
+            self.candidate = None
+            self.candidate_since = None
+            return
+        if reading != self.candidate:
+            self.candidate = reading
+            self.candidate_since = now
+        if now - self.candidate_since >= PHASE_STABLE_FOR:
+            self.phases = reading
+            self.source = source
+            self.car_phases = max(self.car_phases or 0, reading)
+
+
+@dataclass
+class ChargerData:
+    """One charger's figures, for its sensors."""
+
+    state: str | None = None
+    power_w: float | None = None
+    current_a: float | None = None
+    km: int | None = None
+    remaining: int | None = None
+    session_kwh: float | None = None
+    phase_session: PhaseSession = field(default_factory=PhaseSession)
+
+
+# ---------------------------------------------------------------------------
+# Home Assistant wiring.
+# ---------------------------------------------------------------------------
+
+
+class ChargerTracker:
+    """Reads one charger every UPDATE_INTERVAL and tells its sensors."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.charger_id = charger_id
+        self.data = ChargerData()
+        self._listeners: list[Callable[[], None]] = []
+        self._hold_since: datetime | None = None
+        self._unsub: CALLBACK_TYPE | None = None
+
+    @callback
+    def async_add_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
+        """Call listener after every update; starts the tracker with the
+        first listener. Returns the remove callback."""
+        self._listeners.append(listener)
+        if self._unsub is None:
+            self._unsub = async_track_time_interval(self.hass, self._async_update, UPDATE_INTERVAL)
+            self.hass.async_create_task(self._async_update())
+
+        @callback
+        def _remove() -> None:
+            self._listeners.remove(listener)
+            if not self._listeners and self._unsub is not None:
+                self._unsub()
+                self._unsub = None
+
+        return _remove
+
+    @callback
+    def restore_car_phases(self, car_phases: int | None) -> None:
+        """The car's ceiling from before a restart -- kept if the car is
+        still plugged in (the next update clears it otherwise)."""
+        if car_phases in (1, 2, 3) and self.data.phase_session.car_phases is None:
+            self.data.phase_session.car_phases = car_phases
+
+    async def _async_update(self, _now: datetime | None = None) -> None:
+        self._update()
+        for listener in list(self._listeners):
+            listener()
+
+    def _update(self) -> None:
+        hass = self.hass
+        data = self.data
+        charger_type = charger_properties.charger_type(hass, self.entry, self.charger_id)
+        if charger_type in (None, CHARGER_TYPE_NOT_INSTALLED):
+            self.data = ChargerData()
+            return
+        entities = charger_properties.charger_entities(hass, self.entry, self.charger_id)
+        ids = entities.entity_ids
+        now = dt_util.utcnow()
+
+        status_state = hass.states.get(ids.get(CHARGER_ROLE_STATUS, ""))
+        status = status_state.state if status_state is not None else None
+        enabled_state = hass.states.get(ids.get(CHARGER_ROLE_ENABLED, ""))
+        power_w = _power_w(hass.states.get(ids.get(CHARGER_ROLE_POWER, "")))
+        if power_w is None and CHARGER_ROLE_POWER not in ids:
+            # Charger type "Other" (issue #89): the meter's own power sensor.
+            power_w = _power_w(_other_power_state(hass, self.entry, self.charger_id))
+        current_a = read_float_state(hass.states.get(ids.get(CHARGER_ROLE_SET_CURRENT, "")))
+
+        if status == _STATUS_HOLD:
+            self._hold_since = self._hold_since or now
+        else:
+            self._hold_since = None
+        held_for = now - self._hold_since if self._hold_since is not None else None
+        data.state = (
+            map_status(
+                status,
+                enabled_state.state if enabled_state is not None else None,
+                power_w,
+                data.state,
+                held_for,
+            )
+            if status_state is not None
+            else None
+        )
+        data.power_w = power_w
+        data.current_a = current_a
+
+        energy = _energy_kwh(hass.states.get(ids.get(CHARGER_ROLE_SESSION_ENERGY, "")))
+        data.session_kwh = session_kwh(status, energy) if status_state is not None else None
+        data.km = km_charged(data.session_kwh, self._select_float("driving_distance_km_per_kwh"))
+        data.remaining = remaining_km(self._select_option("daily_charge_limit"), data.km)
+
+        if data.state == STATE_NO_CAR:
+            data.phase_session = PhaseSession()
+            return
+        reading, source = self._phase_reading(ids, power_w, current_a)
+        data.phase_session.update(reading, source, now)
+
+    def _phase_reading(
+        self, ids: dict[str, str], power_w: float | None, current_a: float | None
+    ) -> tuple[int | None, str | None]:
+        """The phases the car draws right now, and from what."""
+        if power_w is None or power_w < CHARGING_MIN_W:
+            return None, None
+        current_state = self.hass.states.get(ids.get(CHARGER_ROLE_PHASE_CURRENT, ""))
+        if current_state is not None and current_state.state not in ("unknown", "unavailable"):
+            currents = [
+                _float(current_state.attributes.get(name)) for name in EASEE_PHASE_CURRENT_ATTRIBUTES
+            ]
+            if all(value is not None for value in currents):
+                return phases_from_current(currents), PHASE_SOURCE_CURRENT
+        return phases_from_power(power_w, current_a), PHASE_SOURCE_POWER
+
+    def _select_option(self, key: str) -> str | None:
+        entity_id = er.async_get(self.hass).async_get_entity_id(
+            "select", DOMAIN, f"{self.entry.entry_id}_{self.charger_id}_{key}"
+        )
+        state = self.hass.states.get(entity_id) if entity_id else None
+        return state.state if state is not None else None
+
+    def _select_float(self, key: str) -> float | None:
+        return _float(self._select_option(key))
+
+
+def _other_power_state(hass: HomeAssistant, entry: ConfigEntry, charger_id: str):
+    for source_charger_id, source in charger_properties.consumption_sources(hass, entry):
+        if source_charger_id == charger_id:
+            power_entity_id = charger_properties.charger_power_entity_id(hass, source)
+            return hass.states.get(power_entity_id) if power_entity_id else None
+    return None
+
+
+def _float(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _power_w(state) -> float | None:
+    """A power sensor's value in W (Easee and Wallbox report kW)."""
+    value = read_float_state(state)
+    if value is None:
+        return None
+    return value * 1000 if state.attributes.get("unit_of_measurement") == "kW" else value
+
+
+def _energy_kwh(state) -> float | None:
+    """An energy sensor's value in kWh."""
+    value = read_float_state(state)
+    if value is None:
+        return None
+    return value / 1000 if state.attributes.get("unit_of_measurement") == "Wh" else value
+
+
+# ---------------------------------------------------------------------------
+# Sensors (PwM Charger1/2).
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChargerDataSensorDescription(SensorEntityDescription):
+    """A charger sensor's value (and attributes) from ChargerData."""
+
+    value_fn: Callable[[ChargerData], object]
+    attributes_fn: Callable[[ChargerData], dict] | None = None
+
+
+PwM_CHARGER_DATA_SENSORS: list[ChargerDataSensorDescription] = [
+    # Old key="ladeboks_1_tilstand" (ladeboks_2_... equivalent for Charger2)
+    # Old name="Ladeboks 1 tilstand" (Ladeboks 2 ... equivalent for Charger2)
+    ChargerDataSensorDescription(
+        key="state",
+        name="State",
+        icon="mdi:information-outline",
+        device_class=SensorDeviceClass.ENUM,
+        options=STATES,
+        value_fn=lambda data: data.state,
+    ),
+    # Old key="ladeboks_1_effekt" (ladeboks_2_... equivalent for Charger2)
+    # Old name="Ladeboks 1 effekt" (Ladeboks 2 ... equivalent for Charger2)
+    ChargerDataSensorDescription(
+        key="power",
+        name="Power",
+        icon="mdi:flash",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="W",
+        suggested_display_precision=0,
+        value_fn=lambda data: data.power_w,
+    ),
+    # Old key="ladeboks_1_ampere" (ladeboks_2_... equivalent for Charger2)
+    # Old name="Ladeboks 1 ampere" (Ladeboks 2 ... equivalent for Charger2)
+    # The current the charger is set to (Easee's dynamic circuit limit,
+    # Wallbox's max charging current), as in Node-RED.
+    ChargerDataSensorDescription(
+        key="current",
+        name="Current",
+        icon="mdi:current-ac",
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="A",
+        value_fn=lambda data: data.current_a,
+    ),
+    # Old key="ladeboks_1_km" (ladeboks_2_... equivalent for Charger2)
+    # Old name="Ladeboks 1 km" (Ladeboks 2 ... equivalent for Charger2)
+    ChargerDataSensorDescription(
+        key="km_charged",
+        name="Km charged",
+        icon="mdi:map-marker-distance",
+        native_unit_of_measurement="km",
+        value_fn=lambda data: data.km,
+        attributes_fn=lambda data: {"session_energy_kwh": data.session_kwh},
+    ),
+    # Old key="ladeboks_1_mangler" (ladeboks_2_... equivalent for Charger2)
+    # Old name="Ladeboks 1 mangler" (Ladeboks 2 ... equivalent for Charger2)
+    ChargerDataSensorDescription(
+        key="remaining",
+        name="Remaining",
+        icon="mdi:progress-question",
+        native_unit_of_measurement="km",
+        value_fn=lambda data: data.remaining,
+    ),
+    # Old key="ladeboks_1_antal_faser" (number, ladeboks_2_... for Charger2)
+    # Issue #192: measured, not set -- None while not charging.
+    ChargerDataSensorDescription(
+        key="charging_phases",
+        name="Charging phases",
+        icon="mdi:sine-wave",
+        value_fn=lambda data: data.phase_session.phases,
+        attributes_fn=lambda data: {
+            "car_phases": data.phase_session.car_phases,
+            "source": data.phase_session.source,
+        },
+    ),
+]
+
+
+class PwMngtChargerDataSensor(RestoreEntity, SensorEntity):
+    """One of a charger's PwM_CHARGER_DATA_SENSORS."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(
+        self,
+        description: ChargerDataSensorDescription,
+        entry: ConfigEntry,
+        charger: dict,
+        tracker: ChargerTracker,
+    ) -> None:
+        self.entity_description = description
+        self._attr_unique_id = f"{entry.entry_id}_{charger['id']}_{description.key}"
+        self._attr_device_info = charger_device_info(entry, charger)
+        self._tracker = tracker
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self.entity_description.key == "charging_phases":
+            # The car's ceiling survives a restart while it stays plugged in.
+            last_state = await self.async_get_last_state()
+            if last_state is not None:
+                self._tracker.restore_car_phases(last_state.attributes.get("car_phases"))
+        self.async_on_remove(self._tracker.async_add_listener(self._handle_update))
+
+    @callback
+    def _handle_update(self) -> None:
+        data = self._tracker.data
+        self._attr_native_value = self.entity_description.value_fn(data)
+        attributes_fn = self.entity_description.attributes_fn
+        self._attr_extra_state_attributes = attributes_fn(data) if attributes_fn else None
+        self.async_write_ha_state()
+
+
+def charger_data_entities(
+    hass: HomeAssistant, entry: ConfigEntry, charger: dict
+) -> list[PwMngtChargerDataSensor]:
+    """The charger's sensors, sharing one ChargerTracker."""
+    tracker = ChargerTracker(hass, entry, charger["id"])
+    return [
+        PwMngtChargerDataSensor(description, entry, charger, tracker)
+        for description in PwM_CHARGER_DATA_SENSORS
+    ]

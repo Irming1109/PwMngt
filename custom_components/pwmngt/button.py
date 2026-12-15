@@ -65,15 +65,8 @@ PwM_CHARGER_BUTTONS: list[ButtonEntityDescription] = [
     # Old key="ladeboks_1_lad_nu_reset" (ladeboks_2_... equivalent for Charger2)
     # Old name="Ladeboks_1_lad_nu_reset" (Ladeboks 2 ... equivalent for Charger2)
     ButtonEntityDescription(key="charge_now_reset", name="Charge now reset", icon="mdi:restore"),
-    # Old key="ladeboks_1_tom_batteri_5" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 tom batteri 5" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="decrease_min_soc_5pct", name="Decrease min SoC 5%", icon="mdi:battery-arrow-down"),
-    # Old key="ladeboks_1_tom_batteri_10" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 tom batteri 10" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="decrease_min_soc_10pct", name="Decrease min SoC 10%", icon="mdi:battery-arrow-down"),
-    # Old key="ladeboks_1_tom_batteri_reset" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 tom batteri reset" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="decrease_min_soc_reset", name="Decrease min SoC reset", icon="mdi:restore"),
+    # Old keys "ladeboks_1_tom_batteri_5/10/reset" ("Tøm batteri") did
+    # nothing in Node-RED -- the feature is built anew in issue #200.
 ]
 
 

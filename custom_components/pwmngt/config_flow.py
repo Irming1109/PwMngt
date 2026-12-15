@@ -17,7 +17,7 @@ from . import async_setup_entry, async_unload_entry
 from .data.inverter_derived_data import derivable_entity_map_keys
 from .devices import CHARGERS
 from .helpers.entity_registry_helper import entity_platform, find_entity_by_name
-from .select import PwM_CONFIG_SELECTS, PwM_PV_CONFIG_SELECTS
+from .select import PwM_EV_CONFIG_SELECTS, PwM_PV_CONFIG_SELECTS
 from .const import (
     DOMAIN,
     CONF_DEFAULT_NAME,
@@ -364,12 +364,12 @@ LOGGER = logging.getLogger(__name__)
 # isn't here -- mandatory, see PwMngtOptionsFlow.async_step_solar_pv_plant.
 _SEGMENT_STEP_ORDER = [SEGMENT_EV_CHARGING, SEGMENT_POOL, SEGMENT_PV_SURPLUS]
 
-# Charger id -> its "<id>_type" select description (PwM_CONFIG_SELECTS in
+# Charger id -> its "<id>_type" select description (PwM_EV_CONFIG_SELECTS in
 # select.py), so the EV Charging page's type field can reuse the same
 # options/default instead of duplicating them.
 _CHARGER_TYPE_DESCRIPTIONS = {
     charger["id"]: next(
-        d for d in PwM_CONFIG_SELECTS if d.key == f"{charger['id']}_type"
+        d for d in PwM_EV_CONFIG_SELECTS if d.key == f"{charger['id']}_type"
     )
     for charger in CHARGERS
 }
@@ -565,7 +565,7 @@ async def _kostal_schedule_note(hass, inverter_type: str) -> str:
 
 def _installed_charger_type_options(hass, options: list[str], current_value: str) -> list[str]:
     """Narrow a charger "type" select's static options (description.options
-    in select.py's PwM_CONFIG_SELECTS) down to what the EV Charging wizard
+    in select.py's PwM_EV_CONFIG_SELECTS) down to what the EV Charging wizard
     page should actually offer to pick from.
 
     "Not installed" (and anything else not in
@@ -1174,7 +1174,7 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
 
         Both fields are convenience mirrors of a persistent entity that
         stays the actual source of truth -- type mirrors
-        select.<id>_type (PwM_CONFIG_SELECTS in select.py), device
+        select.<id>_type (PwM_EV_CONFIG_SELECTS in select.py), device
         mirrors text.<id>_charging_device_id (PwM_CHARGER_CONFIG_TEXTS in
         text.py). Submitting here writes through to both via a service
         call; neither is stored in the config entry's options.
@@ -1462,7 +1462,7 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
 
     def _charger_type_entity_id(self, charger: dict) -> str | None:
         """entity_id of this charger's "<id>_type" select entity -- a
-        hub-level PwM_CONFIG_SELECTS entity in select.py, despite being
+        PwM EV PwM_EV_CONFIG_SELECTS entity in select.py, despite being
         keyed per-charger (see _CHARGER_TYPE_DESCRIPTIONS above)."""
         registry = er.async_get(self.hass)
         return registry.async_get_entity_id(

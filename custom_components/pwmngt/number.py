@@ -24,37 +24,15 @@ LOGGER = logging.getLogger(__name__)
 # Shown once, under the main "PwM" hub device's "Configuration" tab --
 PwM_CONFIG_NUMBERS: list[PwMngtNumberEntityDescription] = []
 
-# Shown under the device's "Diagnostic" tab, this is
-# not something a user is meant to change from the dashboard
-PwM_CHARGER_DIAGNOSTIC_NUMBERS: list[PwMngtNumberEntityDescription] = [
-    # Old key="ladeboks_1_antal_faser" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 antal faser" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtNumberEntityDescription(
-        key="phase_count",
-        name="Phase count",
-        icon="mdi:sine-wave",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        native_min_value=1,
-        native_max_value=3,
-        native_step=1,
-        default_value=3,
-    ),
-]
+# Issue #192: Node-RED's "Ladeboks X antal faser" (phase count) is not a
+# number any more -- the phases a car charges on are measured
+# (data/charger_data.py, "Charging phases").
+PwM_CHARGER_DIAGNOSTIC_NUMBERS: list[PwMngtNumberEntityDescription] = []
 
 # Shown on the main entity list (day-to-day values).
 PwM_CHARGER_NUMBERS: list[PwMngtNumberEntityDescription] = [
-    # Old key="ladeboks_1_lad_batteri" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 lad batteri" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtNumberEntityDescription(
-        key="battery_charge",
-        name="Battery charge",
-        icon="mdi:battery-charging",
-        native_unit_of_measurement="%",
-        native_min_value=0,
-        native_max_value=100,
-        native_step=5,
-        default_value=0,
-    ),
+    # Old key="ladeboks_1_lad_batteri" ("Tøm batteri") was never wired up in
+    # Node-RED -- it comes back as its own feature (issue #200).
     # Old key="ladeboks_1_lad_nu" (ladeboks_2_... equivalent for Charger2)
     # Old name="Ladeboks_1_lad_nu" (Ladeboks 2 ... equivalent for Charger2)
     PwMngtNumberEntityDescription(
@@ -77,18 +55,8 @@ PwM_CHARGER_NUMBERS: list[PwMngtNumberEntityDescription] = [
         native_step=1,
         default_value=0,
     ),
-    # Old key="ladeboks_1_range" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 range" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtNumberEntityDescription(
-        key="estimated_range",
-        name="Estimated range",
-        icon="mdi:map-marker-distance",
-        native_unit_of_measurement="km",
-        native_min_value=0,
-        native_max_value=1000,
-        native_step=1,
-        default_value=0,
-    ),
+    # Old key="ladeboks_1_range" (the car's range) is left out until a car
+    # integration can supply it (minimum range, #40).
 ]
 
 

@@ -54,6 +54,7 @@ from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CHARGER_ROLE_PHASE_CURRENT,
     CONF_ENTITY_MAP,
     DEPENDENCY_STROMLIGNING,
     DOMAIN,
@@ -71,6 +72,7 @@ from .const import (
     ENTITY_KEY_SEED_PURCHASE_PRICE_REAL,
     ENTITY_KEY_SEED_PURCHASE_PRICE_REAL_WITHOUT_PV,
 )
+from .devices import CHARGERS
 from .helpers.state_helper import stands_still
 from .inverter.control import ISSUE_INVERTER_CONTROL_OFF, inverter_writer
 from .properties import charger_properties, pv_properties
@@ -118,6 +120,10 @@ ISSUE_FIELD_UTILITY_METER = "field_utility_meter"
 ISSUE_STROMLIGNING_REQUIRED = "stromligning_entity_required"
 ISSUE_STROMLIGNING_RECOMMENDED = "stromligning_entity_recommended"
 ISSUE_NO_FUSE_PHASES = "no_fuse_phases"
+# Issue #192: an Easee charger's "current" sensor (the current per phase)
+# disabled -- the phases a car charges on are then only estimated from
+# its power. One issue per charger: "<this>_<charger id>".
+ISSUE_CHARGER_PHASE_CURRENT = "charger_phase_current_disabled"
 
 _FUSE_PHASE_KEYS = (
     ENTITY_KEY_MAIN_FUSE_LOAD_L1,
@@ -240,6 +246,7 @@ class _ConfigCheck:
         self._check_stromligning(registry)
         self._check_fuse_phases()
         self._check_inverter_control()
+        self._check_charger_phase_current()
 
     def _check_inverter_control(self) -> None:
         """Issue #125: the inverter's fields filled in, but the switch off."""
@@ -257,6 +264,25 @@ class _ConfigCheck:
             )
         else:
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_INVERTER_CONTROL_OFF)
+
+    def _check_charger_phase_current(self) -> None:
+        """Issue #192: a charger's per-phase current sensor disabled."""
+        for charger in CHARGERS:
+            issue_id = f"{ISSUE_CHARGER_PHASE_CURRENT}_{charger['id']}"
+            entities = charger_properties.charger_entities(self.hass, self._entry, charger["id"])
+            entity_id = entities.disabled.get(CHARGER_ROLE_PHASE_CURRENT)
+            if entity_id is None:
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+                continue
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_CHARGER_PHASE_CURRENT,
+                translation_placeholders={"charger": charger["name"], "entity_id": entity_id},
+            )
 
     def _check_fuse_phases(self) -> None:
         """Issue #101: a battery without any phase sensor picked."""

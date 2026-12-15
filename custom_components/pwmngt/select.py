@@ -1,7 +1,9 @@
-"""Select entities for PwMngt chargers.
+"""Select entities for PwMngt: the hub, PwM PV, PwM EV and each charger.
 
-Scaffolding only: choosing an option stores it locally and nothing
-downstream reacts to it yet. Real behaviour comes in a later step.
+The EV selects (PwM EV and the chargers) are settings the EV Charging
+segment reads (issue #40) -- most of them nothing reacts to yet; the
+charger state and km sensors (data/charger_data.py) read km per kWh and
+the daily charge limit.
 
 Option lists below were read directly from the "options" attribute of the
 matching Node-RED Companion select entities for Ladeboks 1 (via Developer
@@ -25,7 +27,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import PwMngtSelectEntityDescription, use_description_key_as_translation_key
 from .const import DOMAIN
-from .devices import CHARGERS, charger_device_info, hub_device_info, pv_device_info
+from .devices import CHARGERS, charger_device_info, ev_device_info, hub_device_info, pv_device_info
 from .properties import pv_properties
 
 LOGGER = logging.getLogger(__name__)
@@ -108,9 +110,12 @@ ATTR_LAST_FUSE_CHECK = "last_fuse_check"
 _COMMAND_INTERNAL = "internal"
 _COMMAND_BLOCK_CHARGING = "block_charging"
 
-# Shown once, under the main "PwM" hub device's "Configuration" tab --
-# not tied to a specific charger.
-PwM_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
+# Issue #192: shown once, under the "PwM EV" device's "Configuration" tab
+# -- shared by every charger. The unique_ids are still the hub's
+# ("<entry>_<key>") so a setting survives the move from the hub.
+# Node-RED's "Ladebokse PV styring" (battery reserve while charging on
+# solar) is deliberately gone: PwMngt only does Node-RED's "Auto" (#40).
+PwM_EV_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
     # Old key="ladeboks_1_opsaetning"
     # Old name="Ladeboks 1 opsætning"
     PwMngtSelectEntityDescription(
@@ -157,16 +162,20 @@ PwM_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
     ),
     # Old key="ladebokse_max_afladning_fra_solcelle_batteri"
     # Old name="Ladebokse max afladning fra solcelle batteri"
+    # A running solar charge may go on taking from the house battery down
+    # to this SoC (never below battery_data's min SoC, issue #193).
     PwMngtSelectEntityDescription(
         key="buffer_minimum_soc",
         name="Buffer minimum SoC",
         icon="mdi:battery-arrow-down",
         entity_category=EntityCategory.CONFIG,
         options=["Not installed", "95", "90", "85", "80", "75", "70", "65", "60"],
-        default_option="85",
+        # Issue #192: Node-RED's own setting at Claus's.
+        default_option="90",
     ),
     # Old key="ladebokse_minimum_pa_solcelle_batteri"
     # Old name="Ladebokse minimum på solcelle batteri"
+    # A solar charge only starts with the house battery at this SoC or more.
     PwMngtSelectEntityDescription(
         key="buffer_maximum_soc",
         name="Buffer maximum SoC",
@@ -185,16 +194,11 @@ PwM_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
         options=["16", "20", "25", "30", "32"],
         default_option="16",
     ),
-    # Old key="ladebokse_pv_styring"
-    # Old name="ladebokse:_pv_styring"
-    PwMngtSelectEntityDescription(
-        key="battery_reserve_car_charging",
-        name="Battery reserve car charging",
-        icon="mdi:solar-power-variant",
-        entity_category=EntityCategory.CONFIG,
-        options=["Auto", "500", "1000", "2000", "3000"],
-        default_option="Auto",
-    ),
+]
+
+# Shown once, under the main "PwM" hub device's "Configuration" tab --
+# not tied to a specific charger.
+PwM_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
     # Read from the "Strøm" card on the Konfiguration dashboard, then
     # translated to English. All five live source entities below are
     # input_select helpers (not Node-RED-provided).
@@ -459,16 +463,8 @@ PwM_CHARGER_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
         options=["None", "20", "40", "50", "60", "70", "80", "90", "100", "125", "150", "175", "Full"],
         default_option="None",
     ),
-    # Old key="ladeboks_1_minimum_raekkeevne" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_minimum_rækkeevne" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtSelectEntityDescription(
-        key="minimum_range",
-        name="Minimum range",
-        icon="mdi:map-marker-distance",
-        entity_category=EntityCategory.CONFIG,
-        options=["None", "50", "75", "100", "125", "150", "175", "200", "250", "Full"],
-        default_option="None",
-    ),
+    # Old key="ladeboks_1_minimum_raekkeevne" (minimum range) is left out
+    # until the car's own range can be read (a car integration) -- #40.
     # Old key="ladeboks_1_periode" (ladeboks_2_... equivalent for Charger2)
     # Old name="Ladeboks 1 periode" (Ladeboks 2 ... equivalent for Charger2)
     PwMngtSelectEntityDescription(
@@ -499,53 +495,37 @@ PwM_CHARGER_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
         options=["6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"],
         default_option="16",
     ),
-
-]
-
-# Shown on the main entity list (day-to-day values).
-PwM_CHARGER_SELECTS: list[PwMngtSelectEntityDescription] = [
-    # Old key="ladeboks_1_efterfyld" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_efterfyld" (Ladeboks 2 ... equivalent for Charger2)
+    # Old key="ladeboks_1_pv_max_pris" (ladeboks_2_... equivalent for Charger2)
+    # Old name="Ladeboks 1 pv max pris" (Ladeboks 2 ... equivalent for Charger2)
+    # A solar charge only starts, and stops again, above this spot price
+    # incl. VAT (kr/kWh) -- issue #193.
     PwMngtSelectEntityDescription(
-        key="topup",
-        name="Top-up",
-        icon="mdi:battery-plus",
-        options=["Yes", "No"],
-        default_option="No",
+        key="pv_max_price",
+        name="Solar charging max price",
+        icon="mdi:cash-lock",
+        entity_category=EntityCategory.CONFIG,
+        options=["Charge always", "0.10", "0.20", "0.30", "0.40", "0.50", "0.60", "0.70", "0.80"],
+        default_option="Charge always",
     ),
-    # NOTE: the "Yes (active)" option suggests this may mix a user command
-    # (No/Yes) with an automation-reported status (currently switched). If
-    # that is confirmed, this should likely be split into a settable
-    # select/switch plus a separate read-only status sensor, similar to the
-    # ordered_phases/state/surplus_charging_active move above.
     # Old key="ladeboks_1_faseskift" (ladeboks_2_... equivalent for Charger2)
     # Old name="Ladeboks 1 faseskift" (Ladeboks 2 ... equivalent for Charger2)
+    # Issue #192: only the setting -- whether this charger may switch
+    # between 1 and 3 phases. Node-RED's third option "Ja (aktiv)" was a
+    # status (a switch running), which the charger command reports itself.
     PwMngtSelectEntityDescription(
         key="phase_switch",
         name="Phase switch",
         icon="mdi:swap-horizontal",
-        options=["No", "Yes", "Yes (active)"],
-        default_option="No",
-    ),
-    # Old key="ladeboks_1_opstart" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 opstart" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtSelectEntityDescription(
-        key="startup",
-        name="Startup",
-        icon="mdi:power",
+        entity_category=EntityCategory.CONFIG,
         options=["No", "Yes"],
         default_option="No",
     ),
-    # Old key="ladeboks_1_kommando" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 kommando" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtSelectEntityDescription(
-        key="command",
-        name="Command",
-        icon="mdi:remote",
-        options=["Inactive", "Start", "Stop", "Resume", "Phase switch 1-phase", "Phase switch 3-phase", "Deferred"],
-        default_option="Inactive",
-    ),
 ]
+
+# Issue #192: Node-RED's day-to-day charger selects -- "efterfyld"
+# (top-up), "opstart" (startup) and "kommando" (command) -- are not ported
+# as settings: the charger command (#193) reports what PwMngt decides, and
+# #194 brings "skip the daily charge tonight".
 
 
 def _nearest_numeric_option(value: str, options: list[str]) -> str | None:
@@ -559,7 +539,7 @@ def _nearest_numeric_option(value: str, options: list[str]) -> str | None:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
-    """Set up select entities for the hub, the PV device, and each configured charger."""
+    """Set up select entities for the hub, PwM PV, PwM EV and each charger."""
     entities = []
 
     for description in PwM_CONFIG_SELECTS:
@@ -568,8 +548,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for description in PwM_PV_CONFIG_SELECTS:
         entities.append(PwMngtSelect(description, entry, pv=True))
 
+    for description in PwM_EV_CONFIG_SELECTS:
+        entities.append(PwMngtSelect(description, entry, ev=True))
+
     for charger in CHARGERS:
-        for description in PwM_CHARGER_CONFIG_SELECTS + PwM_CHARGER_SELECTS:
+        for description in PwM_CHARGER_CONFIG_SELECTS:
             entities.append(PwMngtSelect(description, entry, charger))
 
     use_description_key_as_translation_key(entities)
@@ -597,9 +580,15 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
         entry: ConfigEntry,
         charger: dict | None = None,
         pv: bool = False,
+        ev: bool = False,
     ) -> None:
         self.entity_description = description
-        if pv:
+        if ev:
+            # Issue #192: on PwM EV, but with the hub's unique_id it had
+            # before -- the user's setting moves along with it.
+            self._attr_unique_id = f"{entry.entry_id}_{description.key}"
+            self._attr_device_info = ev_device_info(entry)
+        elif pv:
             # PV-device-level entity: belongs to the related "PwM PV" device.
             self._attr_unique_id = f"{entry.entry_id}_pv_{description.key}"
             self._attr_device_info = pv_device_info(entry)

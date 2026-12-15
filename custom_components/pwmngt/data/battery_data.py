@@ -312,6 +312,13 @@ _PV_RELEASE_REPLAN_KWH = 1.0
 # Charger state (sensor.py, PwM_CHARGER_SENSORS "state") that stops the
 # house battery from discharging. Old: "Aktiv - manuel".
 _CHARGER_STATE_ACTIVE_MANUAL = "Active - manual"
+# Issue #192: the chargers' State sensors became live before PwMngt has
+# manual charges of its own (#194). Until then they would only read
+# "Active - manual" for a moment while a charge starts or stops (status
+# and power update apart) and lock the battery, skip the day plan and the
+# sale -- something that doesn't happen today. So they are not read until
+# #194 turns this on (Claus 2026-12-15).
+_READ_CHARGER_STATES = False
 # Issue #33: how long a charger's power sensor may be unavailable/unknown
 # while the last known "car charging" is kept -- a Wallbox drops out for a
 # minute or two now and then, and each unlock/relock is an inverter write.
@@ -2128,8 +2135,10 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
         return read_float_state(self.hass.states.get(entity_id)) if entity_id else None
 
     def _charger_state_entity_ids(self) -> list[str]:
-        """Each charger's State sensor (sensor.py, PwM_CHARGER_SENSORS),
-        looked up by unique_id."""
+        """Each charger's State sensor (data/charger_data.py),
+        looked up by unique_id -- none while _READ_CHARGER_STATES is off."""
+        if not _READ_CHARGER_STATES:
+            return []
         registry = er.async_get(self.hass)
         entity_ids = []
         for charger in CHARGERS:

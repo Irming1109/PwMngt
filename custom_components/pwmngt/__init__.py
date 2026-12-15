@@ -8,11 +8,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntry
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.loader import async_get_integration
 
 from .config_check import async_start_config_check
-from .devices import async_register_hub_device
+from .devices import CHARGERS, async_register_hub_device
 from .services import async_setup_services
 from .const import (
     DOMAIN,
@@ -22,6 +23,24 @@ from .const import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+# Issue #192: scaffolding entities that are no longer created -- removed
+# from the entity registry, so they don't linger as "no longer provided".
+# (domain, unique_id suffix after "<entry>_"); "{charger}" is each charger.
+_RETIRED_ENTITIES = (
+    ("select", "battery_reserve_car_charging"),
+    ("select", "{charger}_minimum_range"),
+    ("select", "{charger}_topup"),
+    ("select", "{charger}_startup"),
+    ("select", "{charger}_command"),
+    ("number", "{charger}_phase_count"),
+    ("number", "{charger}_battery_charge"),
+    ("number", "{charger}_estimated_range"),
+    ("button", "{charger}_decrease_min_soc_5pct"),
+    ("button", "{charger}_decrease_min_soc_10pct"),
+    ("button", "{charger}_decrease_min_soc_reset"),
+    ("sensor", "{charger}_ordered_phases"),
+)
 
 # Where this integration's custom Lovelace cards (pwm-hub-card,
 # pwm-charger-card, pwm-pv-card -- see www/pwm-cards.js) are served from.
@@ -50,6 +69,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Issue #78: the hub device first -- the nested devices refer to it by id.
     async_register_hub_device(hass, entry)
+    _async_remove_retired_entities(hass, entry)
 
     # Forward config entry setup to the sensor platform
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -61,6 +81,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async_start_config_check(hass, entry)
 
     return True
+
+def _async_remove_retired_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove _RETIRED_ENTITIES from the entity registry (issue #192)."""
+    registry = er.async_get(hass)
+    for domain, suffix in _RETIRED_ENTITIES:
+        chargers = [c["id"] for c in CHARGERS] if "{charger}" in suffix else [None]
+        for charger in chargers:
+            unique_id = f"{entry.entry_id}_{suffix.format(charger=charger)}"
+            entity_id = registry.async_get_entity_id(domain, DOMAIN, unique_id)
+            if entity_id is not None:
+                LOGGER.info("Removing retired entity %s", entity_id)
+                registry.async_remove(entity_id)
+
 
 # Clean up when the integration is removed
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

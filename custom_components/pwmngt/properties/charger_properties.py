@@ -1,10 +1,11 @@
 """Read-only accessors for the car chargers (PwM Charger1/2).
 
-The EV Charging segment is still scaffolding, but each charger's
-consumption source (text.py's consumption_source_entity, picked on the
-wizard's EV Charging page) is already real -- data/consumption_data.py
+Each charger's consumption source (text.py's consumption_source_entity,
+picked on the wizard's EV Charging page) -- data/consumption_data.py
 takes it out of the house consumption (#23), and issue #33 uses the same
-charger to keep the house battery from covering a car charge.
+charger to keep the house battery from covering a car charge -- and the
+charger's own entities by role (charger_entities(), issue #192), read by
+data/charger_data.py.
 """
 
 from __future__ import annotations
@@ -20,7 +21,13 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
-from ..const import CHARGER_POWER_TRANSLATION_KEYS, CHARGER_TYPE_NOT_INSTALLED, DOMAIN
+from ..const import (
+    CHARGER_ENTITY_TRANSLATION_KEYS,
+    CHARGER_POWER_TRANSLATION_KEYS,
+    CHARGER_TYPE_INTEGRATION_DOMAINS,
+    CHARGER_TYPE_NOT_INSTALLED,
+    DOMAIN,
+)
 from ..devices import CHARGERS
 from ..helpers.state_helper import read_float_state
 
@@ -42,6 +49,69 @@ class CarCharging:
     charging: bool
     power_w: float | None
     power_unavailable: bool = False
+
+
+@dataclass
+class ChargerEntities:
+    """A charger's own entities by role (CHARGER_ENTITY_TRANSLATION_KEYS):
+    entity_ids -- the enabled ones -- and disabled -- those the user has
+    disabled (e.g. Easee's "current", issue #192)."""
+
+    platform: str | None
+    entity_ids: dict[str, str]
+    disabled: dict[str, str]
+
+
+def charger_type(hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -> str | None:
+    """The charger's "<id>_type" select option (Not installed / Wallbox /
+    Easee / Other), or None before it has a state."""
+    state = hass.states.get(_pwm_entity_id(hass, entry, "select", f"{charger_id}_type") or "")
+    return state.state if state is not None else None
+
+
+def charger_entities(hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -> ChargerEntities:
+    """The charger's own entities by role, found on its device -- the
+    wizard's "Charging device" (charging_device_id), else the device of
+    its consumption source -- on (platform, translation_key)."""
+    platform = CHARGER_TYPE_INTEGRATION_DOMAINS.get(charger_type(hass, entry, charger_id) or "")
+    keys = CHARGER_ENTITY_TRANSLATION_KEYS.get(platform or "")
+    device_id = _charger_device_id(hass, entry, charger_id)
+    if keys is None or device_id is None:
+        return ChargerEntities(platform, {}, {})
+    registry = er.async_get(hass)
+    by_key = {
+        (entity.domain, entity.translation_key): entity
+        for entity in er.async_entries_for_device(registry, device_id, include_disabled_entities=True)
+        if entity.platform == platform
+    }
+    entity_ids: dict[str, str] = {}
+    disabled: dict[str, str] = {}
+    for role, domain_key in keys.items():
+        entity = by_key.get(domain_key)
+        if entity is None:
+            continue
+        if entity.disabled_by is None:
+            entity_ids[role] = entity.entity_id
+        else:
+            disabled[role] = entity.entity_id
+    return ChargerEntities(platform, entity_ids, disabled)
+
+
+def _charger_device_id(hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -> str | None:
+    """The device registry id of the charger itself: the wizard's
+    "Charging device" text, else the device of its consumption source."""
+    state = hass.states.get(_pwm_entity_id(hass, entry, "text", f"{charger_id}_charging_device_id") or "")
+    if state is not None and state.state not in ("", "unknown", "unavailable"):
+        return state.state
+    for source_charger_id, source in consumption_sources(hass, entry):
+        if source_charger_id == charger_id:
+            source_entry = er.async_get(hass).async_get(source)
+            return source_entry.device_id if source_entry is not None else None
+    return None
+
+
+def _pwm_entity_id(hass: HomeAssistant, entry: ConfigEntry, domain: str, suffix: str) -> str | None:
+    return er.async_get(hass).async_get_entity_id(domain, DOMAIN, f"{entry.entry_id}_{suffix}")
 
 
 def consumption_source_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> list[str]:

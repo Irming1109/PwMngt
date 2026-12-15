@@ -47,6 +47,7 @@ from .const import (
 )
 from .devices import CHARGERS, charger_device_info, hub_device_info, pv_device_info
 from .data.balance_data import PwM_BALANCE_DATA_SENSORS, PwMngtBalanceDataSensor
+from .data.charger_data import charger_data_entities
 from .data.consumption_data import (
     PwM_CONSUMPTION_DATA_SENSORS,
     PwMngtConsumptionDataSensor,
@@ -298,10 +299,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     entry.async_on_unload(sell_decision.async_stop)
 
     for charger in CHARGERS:
+        # Issue #192: state, power, current, km, remaining and phases --
+        # see data/charger_data.py.
+        sensors.extend(charger_data_entities(hass, entry, charger))
         for description in PwM_CHARGER_SENSORS:
-            entity = PwMngtChargerSensor(description, entry, charger)
-            LOGGER.info("Added charger sensor with entity_id '%s'", entity.entity_id)
-            sensors.append(entity)
+            sensors.append(PwMngtChargerSensor(description, entry, charger))
 
     use_description_key_as_translation_key(sensors)
     async_add_entities(sensors)
@@ -325,76 +327,15 @@ def _derived_pv_sensor(
 
 
 # ---------------------------------------------------------------------------
-# Charger status sensors (read-only, scaffolding only). No value_fn / API
-# backing yet -- each reports None until wired up.
+# Charger sensors still scaffolding (no value yet). The charger's state,
+# power, current, km, remaining and phases are live -- see
+# data/charger_data.py (issue #192).
 # ---------------------------------------------------------------------------
 
 PwM_CHARGER_SENSORS: list[SensorEntityDescription] = [
-    # Old key="ladeboks_1_ampere" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 ampere" (Ladeboks 2 ... equivalent for Charger2)
-    SensorEntityDescription(
-        key="current",
-        name="Current",
-        icon="mdi:current-ac",
-        native_unit_of_measurement="A",
-    ),
-    # Old key="ladeboks_1_effekt" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 effekt" (Ladeboks 2 ... equivalent for Charger2)
-    SensorEntityDescription(
-        key="power",
-        name="Power",
-        icon="mdi:flash",
-        native_unit_of_measurement="W",
-    ),
-    # Old key="ladeboks_1_forbrug" / name="Ladeboks 1 forbrug" (the
-    # current charging session's energy, from Node-RED) is deliberately
-    # not ported: nothing in Kasper's or Claus's Node-RED, dashboards or
-    # automations reads it (checked 2026-09-28). The chargers' 08-16
-    # consumption the averages need now comes straight from Recorder --
-    # see car_charger_consumption in data/consumption_data.py.
-    # Old key="ladeboks_1_km" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 km" (Ladeboks 2 ... equivalent for Charger2)
-    SensorEntityDescription(
-        key="km_charged",
-        name="Km charged",
-        icon="mdi:map-marker-distance",
-        native_unit_of_measurement="km",
-    ),
-    # Old key="ladeboks_1_mangler" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 mangler" (Ladeboks 2 ... equivalent for Charger2)
-    SensorEntityDescription(
-        key="remaining",
-        name="Remaining",
-        icon="mdi:progress-question",
-    ),
-    # Old key="ladeboks_1_faser_bestilt" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_faser_bestilt" (Ladeboks 2 ... equivalent for Charger2)  # source was a Select entity in Node-RED; here it's an ENUM sensor
-    SensorEntityDescription(
-        key="ordered_phases",
-        name="Ordered phases",
-        icon="mdi:sine-wave",
-        device_class=SensorDeviceClass.ENUM,
-        options=["1", "3"],
-    ),
-    # Old key="ladeboks_1_tilstand" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 tilstand" (Ladeboks 2 ... equivalent for Charger2)  # source was a Select entity in Node-RED; here it's an ENUM sensor
-    SensorEntityDescription(
-        key="state",
-        name="State",
-        icon="mdi:information-outline",
-        device_class=SensorDeviceClass.ENUM,
-        options=[
-            "No car connected",
-            "Inactive",
-            "Paused",
-            "Active - solar",
-            "Active - manual",
-            "No demand",
-            "Unknown",
-        ],
-    ),
     # Old key="ladeboks_1_pv_ladning_aktiv" (ladeboks_2_... equivalent for Charger2)
     # Old name="Ladeboks 1 PV ladning aktiv" (Ladeboks 2 ... equivalent for Charger2)  # source was a Select entity in Node-RED; here it's an ENUM sensor
+    # Comes with the charger command (issue #193).
     SensorEntityDescription(
         key="surplus_charging_active",
         name="Surplus charging active",

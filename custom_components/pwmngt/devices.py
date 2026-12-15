@@ -6,8 +6,11 @@ integration creates and how they relate to each other. Every platform file
 DeviceInfo builders from here rather than constructing DeviceInfo inline.
 
 - hub_device_info(): the single "PwM" hub device (the integration itself).
+- ev_device_info(): the single "PwM EV" device for the EV Charging
+  segment (issue #192) -- the settings and the "Charger control" switch
+  shared by all chargers -- nested under the hub.
 - CHARGERS + charger_device_info(): one device per configured charger,
-  nested under the hub (_via_hub()). To scaffold another charger, add a
+  nested under PwM EV (_via_ev()). To scaffold another charger, add a
   dict to CHARGERS -- the platform files all loop over this list, so
   nothing else needs to change.
 - pv_device_info(): the single "PwM PV" Solar PV Plant device, also
@@ -46,6 +49,10 @@ _HUB_NAME = "PwM"
 _MANUFACTURER = "Power Management"
 # config entry id -> the hub device's registry id (async_register_hub_device()).
 _HUB_DEVICE_IDS: dict[str, str] = {}
+# config entry id -> the PwM EV device's registry id (same function).
+_EV_DEVICE_IDS: dict[str, str] = {}
+_EV_NAME = "PwM EV"
+_EV_MODEL = "EV Charging"
 
 CHARGERS = [
     {"id": "charger1", "name": "PwM Charger1"},
@@ -56,15 +63,31 @@ CHARGERS = [
 def charger_device_info(entry: ConfigEntry, charger: dict) -> DeviceInfo:
     """Build the DeviceInfo for a charger device.
 
-    The charger is linked to the main hub device (the config entry itself)
-    (_via_hub()), so it shows up nested under "PwM" in the
-    Home Assistant device list.
+    The charger is linked to the PwM EV device (_via_ev()), so it shows up
+    nested under "PwM EV" in the Home Assistant device list.
     """
     return DeviceInfo(
         identifiers={(DOMAIN, charger["id"])},
         name=charger["name"],
         manufacturer=_MANUFACTURER,
         model="Charger",
+        **_via_ev(entry),
+    )
+
+
+def ev_device_info(entry: ConfigEntry) -> DeviceInfo:
+    """Build the DeviceInfo for the "PwM EV" device (issue #192).
+
+    The EV Charging segment's own device, nested under the hub: the
+    settings and the "Charger control" switch shared by every charger, so
+    they live where one looks for them rather than on the hub or on one
+    charger (an entity can belong to one device only).
+    """
+    return DeviceInfo(
+        identifiers={(DOMAIN, _ev_identifier(entry))},
+        name=_EV_NAME,
+        manufacturer=_MANUFACTURER,
+        model=_EV_MODEL,
         **_via_hub(entry),
     )
 
@@ -100,16 +123,31 @@ def pv_device_info(entry: ConfigEntry) -> DeviceInfo:
 
 @callback
 def async_register_hub_device(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Create (or find) the hub device before any platform adds entities,
-    so the nested devices can name it by device id (issue #78). Called
-    from async_setup_entry() before the platforms are forwarded."""
-    device = dr.async_get(hass).async_get_or_create(
+    """Create (or find) the hub device -- and PwM EV under it -- before
+    any platform adds entities, so the nested devices can name their
+    parent by device id (issue #78). Called from async_setup_entry()
+    before the platforms are forwarded."""
+    registry = dr.async_get(hass)
+    device = registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, entry.entry_id)},
         name=_HUB_NAME,
         manufacturer=_MANUFACTURER,
     )
     _HUB_DEVICE_IDS[entry.entry_id] = device.id
+    ev_device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, _ev_identifier(entry))},
+        name=_EV_NAME,
+        manufacturer=_MANUFACTURER,
+        model=_EV_MODEL,
+        **_via_hub(entry),
+    )
+    _EV_DEVICE_IDS[entry.entry_id] = ev_device.id
+
+
+def _ev_identifier(entry: ConfigEntry) -> str:
+    return f"{entry.entry_id}_ev"
 
 
 def _via_hub(entry: ConfigEntry) -> dict[str, Any]:
@@ -120,3 +158,12 @@ def _via_hub(entry: ConfigEntry) -> dict[str, Any]:
     if _VIA_DEVICE_ID_SUPPORTED and hub_device_id:
         return {"via_device_id": hub_device_id}
     return {"via_device": (DOMAIN, entry.entry_id)}
+
+
+def _via_ev(entry: ConfigEntry) -> dict[str, Any]:
+    """The DeviceInfo field that nests a charger under PwM EV -- see
+    _via_hub()."""
+    ev_device_id = _EV_DEVICE_IDS.get(entry.entry_id)
+    if _VIA_DEVICE_ID_SUPPORTED and ev_device_id:
+        return {"via_device_id": ev_device_id}
+    return {"via_device": (DOMAIN, _ev_identifier(entry))}
