@@ -13,7 +13,7 @@ from ..const import (
     DOMAIN,
     ENTITY_KEY_MAIN_METER_POWER,
     ENTITY_KEY_SELL_FORCE_OVERRIDE,
-    GRID_CONNECTION_ON_GRID,
+    GRID_CONNECTION_OFF_GRID,
     GRID_CONNECTION_STATUS_KEYS,
     GROWATT_MODBUS_HOUSE_CONSUMPTION,
     GROWATT_MODBUS_PLATFORM,
@@ -226,13 +226,12 @@ def growatt_vpp_control_state_entity_id(hass: HomeAssistant) -> str | None:
 
 def is_off_grid(hass: HomeAssistant) -> bool:
     """Issue #128: True while the inverter reports it is off the grid (a
-    power cut). False without the sensor, and while it is unknown or
-    unavailable -- Modbus can drop out without a power cut."""
+    power cut). Only GRID_CONNECTION_OFF_GRID counts: anything else --
+    no sensor, unknown/unavailable or the inverter's own "Unknown" while it
+    resynchronises -- is not a power cut (see const.py)."""
     entity_id = grid_connection_status_entity_id(hass)
     state = hass.states.get(entity_id) if entity_id else None
-    if state is None or state.state in ("unknown", "unavailable", ""):
-        return False
-    return state.state != GRID_CONNECTION_ON_GRID
+    return state is not None and state.state == GRID_CONNECTION_OFF_GRID
 
 
 def battery_hold_power_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:

@@ -140,14 +140,16 @@ CHARGER_MAX_CURRENT_A = 16
 GROWATT_MODBUS_PLATFORM = "growatt_modbus"
 
 # Issue #128: the inverter integrations' grid connection sensor, found by
-# (platform, translation_key) -- and the state that means "on the grid".
-# Any other valid state (Growatt: "Off-grid") pauses Inverter control;
-# unknown/unavailable doesn't (Modbus drops out without a power cut, seen
-# on Claus's install 2026-11-24).
+# (platform, translation_key) -- and the state that means a power cut.
+# Only that state pauses Inverter control: HA's unknown/unavailable doesn't
+# (Modbus drops out without a power cut, seen on Claus's install
+# 2026-11-24), and neither does Growatt's own "Unknown", which it reports
+# while it resynchronises to the grid ("Waiting" for a few minutes, seen
+# on Claus's install 2026-12-15) -- each pause costs two EEPROM writes.
 GRID_CONNECTION_STATUS_KEYS: dict[str, str] = {
     GROWATT_MODBUS_PLATFORM: "grid_connection_status",
 }
-GRID_CONNECTION_ON_GRID = "On-grid"
+GRID_CONNECTION_OFF_GRID = "Off-grid"
 # Issue #135: growatt_modbus' "VPP Control State" sensor, which shows
 # whether the inverter runs under remote control (inverter/growatt.py).
 GROWATT_VPP_CONTROL_STATE_KEY = "vpp_control_state"
