@@ -3529,7 +3529,7 @@ class PwMBatteryRingCard extends HTMLElement {
         const state = this._state(name);
         return state ? `${state.state}|${JSON.stringify(state.attributes)}` : "-";
       });
-    const pulse = this._pulse(this._number("power") || 0);
+    const pulse = this._pulse(this._shownPower());
     parts.push(this._texts().title, pulse.gridLive, pulse.pvLive, ...this._staleLines());
     return parts.join("#");
   }
@@ -3564,7 +3564,7 @@ class PwMBatteryRingCard extends HTMLElement {
     const emptyRaw = this._number("empty");
     const empty = Number.isFinite(emptyRaw) ? emptyRaw : PWM_RING_DEFAULT_EMPTY_SOC;
     // Normalized by PwMngt (pv_properties.power_sign()): + = discharging.
-    const power = this._number("power") || 0;
+    const power = this._shownPower();
 
     card.appendChild(this._ring(t, soc, pv, grid, minSoc, target, size, power, empty));
     card.appendChild(this._chips(t, soc, pv, grid, minSoc, target, size, power));
@@ -3582,6 +3582,22 @@ class PwMBatteryRingCard extends HTMLElement {
     this._values = { soc, minSoc, target, size, empty };
     // A rebuild (new states) keeps an open explanation open.
     if (this._tipKey) this._showTip(this._tipKey, this._tipPinned, this._tipIndex);
+  }
+
+  /**
+   * Battery power as the card shows it (W, positive = discharging). Issue
+   * #189 (Claus 2026-12-15): while the hold keeps the battery at its limit
+   * (hold_min_soc, "held at min"/"held (low PV)") the battery only moves
+   * the 0-1 step the inverter's remote power allows -- shown as idle, so
+   * the ring doesn't pulse "charging" at the grid's ~100 W standby import.
+   */
+  _shownPower() {
+    const power = this._number("power") || 0;
+    const command = this._state("command");
+    const hold = this._state("hold");
+    const atLimit = ["holding_at_limit", "hard_hold_low_pv"];
+    if (command && command.state === "hold_min_soc" && hold && atLimit.includes(hold.attributes.status)) return 0;
+    return power;
   }
 
   /**
