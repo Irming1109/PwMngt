@@ -30,34 +30,12 @@ PwM_CONFIG_NUMBERS: list[PwMngtNumberEntityDescription] = []
 PwM_CHARGER_DIAGNOSTIC_NUMBERS: list[PwMngtNumberEntityDescription] = []
 
 # Shown on the main entity list (day-to-day values).
-PwM_CHARGER_NUMBERS: list[PwMngtNumberEntityDescription] = [
-    # Old key="ladeboks_1_lad_batteri" ("Tøm batteri") was never wired up in
-    # Node-RED -- it comes back as its own feature (issue #200).
-    # Old key="ladeboks_1_lad_nu" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nu" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtNumberEntityDescription(
-        key="charge_now_amount",
-        name="Charge now amount",
-        icon="mdi:ev-station",
-        native_min_value=0,
-        native_max_value=1000,
-        native_step=5,
-        default_value=0,
-    ),
-    # Old key="ladeboks_1_lad_nat" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nat" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtNumberEntityDescription(
-        key="charge_tonight_amount",
-        name="Charge tonight amount",
-        icon="mdi:weather-night",
-        native_min_value=0,
-        native_max_value=1000,
-        native_step=1,
-        default_value=0,
-    ),
-    # Old key="ladeboks_1_range" (the car's range) is left out until a car
-    # integration can supply it (minimum range, #40).
-]
+# Issue #194: Node-RED's "lad nu" / "lad nat" km numbers are kept by the
+# charger command now (data/charger_command.py), ordered through
+# pwmngt.charge_car. Old key="ladeboks_1_lad_batteri" ("Tøm batteri") was
+# never wired up -- issue #200. Old key="ladeboks_1_range" (the car's
+# range) waits for a car integration (minimum range, #40).
+PwM_CHARGER_NUMBERS: list[PwMngtNumberEntityDescription] = []
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):

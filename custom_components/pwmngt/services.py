@@ -8,6 +8,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
+from .data.charger_command import WHEN_NOW, WHEN_TONIGHT, signal_car_charge
+from .devices import CHARGERS
 from .data.battery_charge_decision import (
     auto_detect_tomorrow_prices_entity_id,
     manual_night,
@@ -53,6 +55,36 @@ _CHARGE_NOW_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_POWER): vol.All(vol.Coerce(int), vol.In([25, 50, 75, 100])),
         vol.Optional(ATTR_TARGET_SOC, default=100): vol.All(vol.Coerce(float), vol.Range(min=1, max=100)),
+    }
+)
+
+# Issue #194: "Charge now" / "Charge tonight" for a car -- km (10-490, the
+# card's slider) or full (until the car stops), and their reset.
+SERVICE_CHARGE_CAR = "charge_car"
+SERVICE_RESET_CAR_CHARGE = "reset_car_charge"
+ATTR_CHARGER = "charger"
+ATTR_KM = "km"
+ATTR_FULL = "full"
+ATTR_WHEN = "when"
+CAR_CHARGE_MIN_KM = 10
+CAR_CHARGE_MAX_KM = 490
+_CHARGER_IDS = [charger["id"] for charger in CHARGERS]
+
+_CHARGE_CAR_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_CHARGER): vol.In(_CHARGER_IDS),
+        vol.Optional(ATTR_KM): vol.All(
+            vol.Coerce(int), vol.Range(min=CAR_CHARGE_MIN_KM, max=CAR_CHARGE_MAX_KM)
+        ),
+        vol.Optional(ATTR_FULL, default=False): vol.Coerce(bool),
+        vol.Optional(ATTR_WHEN, default=WHEN_NOW): vol.In([WHEN_NOW, WHEN_TONIGHT]),
+    }
+)
+
+_RESET_CAR_CHARGE_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_CHARGER): vol.In(_CHARGER_IDS),
+        vol.Optional(ATTR_WHEN, default=WHEN_NOW): vol.In([WHEN_NOW, WHEN_TONIGHT]),
     }
 )
 
@@ -136,4 +168,32 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     hass.services.async_register(
         DOMAIN, SERVICE_CHARGE_NOW, _charge_now, schema=_CHARGE_NOW_SCHEMA
+    )
+
+    def _send_car_charge(charger: str, when: str, km: int | None, full: bool, reset: bool) -> None:
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+            async_dispatcher_send(
+                hass, signal_car_charge(entry.entry_id), charger, when, km, full, reset
+            )
+
+    async def _charge_car(call: ServiceCall) -> None:
+        """Issue #194: order a car charge -- km or full, now or tonight."""
+        km = call.data.get(ATTR_KM)
+        full = call.data[ATTR_FULL]
+        if km is None and not full:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="car_charge_km_missing"
+            )
+        _send_car_charge(call.data[ATTR_CHARGER], call.data[ATTR_WHEN], None if full else km, full, False)
+
+    async def _reset_car_charge(call: ServiceCall) -> None:
+        """Issue #194: drop "Charge now" or "Charge tonight" -- a running
+        charge for it stops."""
+        _send_car_charge(call.data[ATTR_CHARGER], call.data[ATTR_WHEN], None, False, True)
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_CHARGE_CAR, _charge_car, schema=_CHARGE_CAR_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_RESET_CAR_CHARGE, _reset_car_charge, schema=_RESET_CAR_CHARGE_SCHEMA
     )

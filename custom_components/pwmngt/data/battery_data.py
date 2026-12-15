@@ -312,13 +312,12 @@ _PV_RELEASE_REPLAN_KWH = 1.0
 # Charger state (sensor.py, PwM_CHARGER_SENSORS "state") that stops the
 # house battery from discharging. Old: "Aktiv - manuel".
 _CHARGER_STATE_ACTIVE_MANUAL = "Active - manual"
-# Issue #192: the chargers' State sensors became live before PwMngt has
-# manual charges of its own (#194). Until then they would only read
-# "Active - manual" for a moment while a charge starts or stops (status
-# and power update apart) and lock the battery, skip the day plan and the
-# sale -- something that doesn't happen today. So they are not read until
-# #194 turns this on (Claus 2026-12-15).
-_READ_CHARGER_STATES = False
+# Issue #194: a charger's State reads "Active - manual" while the charger
+# command charges an order ("Charge now", "Charge tonight", the daily
+# charge) or a charge started outside PwMngt without surplus -- the battery
+# is locked at once, like Node-RED's "Aktiv - manuel". A solar charge keeps
+# #33's lock after 80 s of discharge (Claus 2026-12-15).
+_READ_CHARGER_STATES = True
 # Issue #33: how long a charger's power sensor may be unavailable/unknown
 # while the last known "car charging" is kept -- a Wallbox drops out for a
 # minute or two now and then, and each unlock/relock is an inverter write.

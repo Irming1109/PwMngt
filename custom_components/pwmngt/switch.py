@@ -7,6 +7,9 @@
   the tenants behind the main meter, and the night charge plans for them
   -- see data/battery_hold.py and data/battery_charge_decision.py. Off by
   default, and only created with Main meter power picked.
+- Skip daily charge tonight (PwM Charger1/2, issue #194): no daily charge
+  the coming night -- PwMngt turns it off at 06 (data/charger_command.py).
+  Node-RED's "efterfyld", which had no reset of its own.
 - Charger control (PwM EV, issue #192): one switch for every charger --
   will let PwMngt talk to the chargers itself (issue #199). Off by
   default; until then nothing reads it.
@@ -20,7 +23,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import use_description_key_as_translation_key
 from .const import CONF_ENTITY_MAP, ENTITY_KEY_MAIN_METER_POWER
-from .devices import ev_device_info, pv_device_info
+from .devices import CHARGERS, charger_device_info, ev_device_info, pv_device_info
 from .inverter.control import PwMngtInverterControlSwitch
 
 # New (issue #124) -- no Node-RED counterpart: in Node-RED the translator
@@ -48,6 +51,15 @@ CHARGER_CONTROL_DESCRIPTION = SwitchEntityDescription(
     key="charger_control",
     name="Charger control",
     icon="mdi:ev-station",
+)
+
+
+# Issue #194 -- Node-RED's "Bil efterfyldes i nat / IKKE i nat"
+# (select.ladeboks_X_efterfyld).
+SKIP_DAILY_CHARGE_DESCRIPTION = SwitchEntityDescription(
+    key="skip_daily_charge_tonight",
+    name="Skip daily charge tonight",
+    icon="mdi:sleep-off",
 )
 
 
@@ -98,11 +110,23 @@ class PwMngtChargerControlSwitch(PwMngtSettingSwitch):
         super().__init__(description, f"{entry.entry_id}_ev_{description.key}", ev_device_info(entry))
 
 
+class PwMngtSkipDailyChargeSwitch(PwMngtSettingSwitch):
+    """Issue #194: per charger; turned off by the charger command at 06."""
+
+    def __init__(self, description: SwitchEntityDescription, entry: ConfigEntry, charger: dict) -> None:
+        super().__init__(
+            description,
+            f"{entry.entry_id}_{charger['id']}_{description.key}",
+            charger_device_info(entry, charger),
+        )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
-    """Set up the PV device's and PwM EV's switches."""
+    """Set up the PV device's, PwM EV's and the chargers' switches."""
     entities = [
         PwMngtInverterControlSwitch(INVERTER_CONTROL_DESCRIPTION, entry),
         PwMngtChargerControlSwitch(CHARGER_CONTROL_DESCRIPTION, entry),
+        *(PwMngtSkipDailyChargeSwitch(SKIP_DAILY_CHARGE_DESCRIPTION, entry, charger) for charger in CHARGERS),
     ]
     if entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_MAIN_METER_POWER):
         entities.append(PwMngtTenantsCoverSwitch(TENANTS_COVER_DESCRIPTION, entry))

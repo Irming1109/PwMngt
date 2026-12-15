@@ -528,7 +528,11 @@
           "mode": {
             "name": "Tilstand",
             "state": {
-              "pv": "Sol"
+              "pv": "Sol",
+              "manual": "Lad nu",
+              "tonight": "Lad i nat",
+              "daily": "Daglig opladning",
+              "external": "Uden for PwMngt"
             }
           },
           "reason": {
@@ -554,7 +558,15 @@
               "pv_share_too_low": "For lidt solstrøm",
               "charger_offline_hold": "Lader offline, venter",
               "charger_offline": "Lader offline",
-              "stopped_recently": "Stoppet, venter 10 min"
+              "stopped_recently": "Stoppet, venter 10 min",
+              "manual_charge": "Lad nu",
+              "tonight_charge": "Lad i nat",
+              "daily_charge": "Daglig opladning",
+              "external_charge": "Ladning startet uden for PwMngt",
+              "km_reached": "Bestilte km nået",
+              "car_full": "Bilen er fuld",
+              "order_reset": "Bestilling nulstillet",
+              "ordered_tonight": "Bestilt til i nat"
             }
           },
           "stage": {
@@ -580,6 +592,18 @@
           },
           "deferred_until": {
             "name": "Udskudt til"
+          },
+          "charge_now_km": {
+            "name": "Lad nu km"
+          },
+          "charge_now_full": {
+            "name": "Lad nu fuld"
+          },
+          "charge_tonight_km": {
+            "name": "Lad i nat km"
+          },
+          "charge_tonight_full": {
+            "name": "Lad i nat fuld"
           }
         }
       }
@@ -723,6 +747,42 @@
           "description": "Den SoC (%), ladningen stopper ved."
         }
       }
+    },
+    "charge_car": {
+      "name": "Lad bil",
+      "description": "Bestiller en ladning af bilen på en lader – nu eller i nat mellem midnat og kl. 06 – af et antal km eller til bilen er fuld. Lader med Charger max load uanset pris og sol.",
+      "fields": {
+        "charger": {
+          "name": "Lader",
+          "description": "Laderen (charger1 eller charger2)."
+        },
+        "km": {
+          "name": "Km",
+          "description": "Km der skal lades (10-490). Udelades ved Fuld."
+        },
+        "full": {
+          "name": "Fuld",
+          "description": "Lad til bilen selv stopper."
+        },
+        "when": {
+          "name": "Hvornår",
+          "description": "now (nu) eller tonight (i nat)."
+        }
+      }
+    },
+    "reset_car_charge": {
+      "name": "Nulstil billadning",
+      "description": "Sletter en bestilt ladning – en ladning i gang for den stopper.",
+      "fields": {
+        "charger": {
+          "name": "Lader",
+          "description": "Laderen (charger1 eller charger2)."
+        },
+        "when": {
+          "name": "Hvornår",
+          "description": "now (nu) eller tonight (i nat)."
+        }
+      }
     }
   },
   "selector": {
@@ -752,6 +812,9 @@
   "exceptions": {
     "no_night_plan": {
       "message": "Der er ingen natplan at ændre lige nu -- nattens plan lægges, når morgendagens priser er kommet."
+    },
+    "car_charge_km_missing": {
+      "message": "Vælg et antal km eller Fuld."
     }
   }
 }

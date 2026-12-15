@@ -65,3 +65,47 @@ charge_now:
           step: 1
           mode: slider
           unit_of_measurement: "%"
+charge_car:
+  fields:
+    charger:
+      required: true
+      selector:
+        select:
+          options:
+            - "charger1"
+            - "charger2"
+    km:
+      selector:
+        number:
+          min: 10
+          max: 490
+          step: 10
+          mode: slider
+          unit_of_measurement: "km"
+    full:
+      default: false
+      selector:
+        boolean:
+    when:
+      default: "now"
+      selector:
+        select:
+          options:
+            - "now"
+            - "tonight"
+reset_car_charge:
+  fields:
+    charger:
+      required: true
+      selector:
+        select:
+          options:
+            - "charger1"
+            - "charger2"
+    when:
+      default: "now"
+      selector:
+        select:
+          options:
+            - "now"
+            - "tonight"

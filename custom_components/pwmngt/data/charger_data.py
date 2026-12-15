@@ -23,8 +23,12 @@ Differences from Node-RED (#40):
 - "Remaining" is the daily charge limit minus the km charged this session.
   Node-RED's top-up ("efterfyld") and charge period also cleared it --
   that comes with the daily charge in issue #194.
-- A charge is "Active - solar" until PwMngt has manual charges of its own
-  (#194); Node-RED told them apart by its "PV ladning aktiv" select.
+- A charge is "Active - manual" while the charger command (#194) charges
+  an order or a charge started outside PwMngt, else "Active - solar";
+  Node-RED told them apart by its "PV ladning aktiv" select. Node-RED's
+  "Pause with >= 100 W is a manual charge" is left out: it read "Active -
+  manual" for a moment whenever a charge started or stopped (status and
+  power update apart), which locked the house battery (#192, #194).
 - Node-RED's "Ready"/"awaiting_start" also looked at its own command
   ("Start", "Faseskift"), which PwMngt doesn't have yet (#193).
 
@@ -77,8 +81,6 @@ UPDATE_INTERVAL = timedelta(seconds=10)
 # Node-RED holds the last state for 18 runs of a Wallbox "Disconnected"
 # (a short drop-out of its cloud), i.e. 18 x 10 s.
 DISCONNECTED_HOLD = timedelta(seconds=180)
-# Node-RED: a "Paused" charger drawing this much (W) is charging manually.
-PAUSED_ACTIVE_W = 100.0
 
 STATE_NO_CAR = "No car connected"
 STATE_INACTIVE = "Inactive"
@@ -146,7 +148,8 @@ def map_status(
     manual: bool = False,
 ) -> str:
     """The charger's state from its own status -- Node-RED's
-    mapStatusToState() plus its "Pause with >= 100 W is a manual charge".
+    mapStatusToState(); manual: the charger command charges an order or an
+    outside charge (issue #194).
 
     held_for: how long the status has been Wallbox's "Disconnected" (a
     cloud drop-out), during which the previous state is kept."""
@@ -168,8 +171,6 @@ def map_status(
         state = STATE_PAUSED if enabled == "on" else STATE_INACTIVE
     else:
         state = STATE_UNKNOWN
-    if state == STATE_PAUSED and power_w is not None and power_w >= PAUSED_ACTIVE_W:
-        state = STATE_ACTIVE_MANUAL
     return state
 
 
@@ -275,6 +276,8 @@ class ChargerTracker:
         self.entry = entry
         self.charger_id = charger_id
         self.data = ChargerData()
+        # Set by the charger command (data/charger_command.py, issue #194).
+        self.manual = False
         self._listeners: list[Callable[[], None]] = []
         self._hold_since: datetime | None = None
         self._unsub: CALLBACK_TYPE | None = None
@@ -341,6 +344,7 @@ class ChargerTracker:
                 power_w,
                 data.state,
                 held_for,
+                self.manual,
             )
             if status_state is not None
             else None

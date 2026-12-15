@@ -40,6 +40,16 @@ _RETIRED_ENTITIES = (
     ("button", "{charger}_decrease_min_soc_10pct"),
     ("button", "{charger}_decrease_min_soc_reset"),
     ("sensor", "{charger}_ordered_phases"),
+    # Issue #194: orders go through pwmngt.charge_car (the card's slider,
+    # #201) and are kept by the charger command.
+    ("select", "{charger}_phase_switch"),
+    ("number", "{charger}_charge_now_amount"),
+    ("number", "{charger}_charge_tonight_amount"),
+    *(
+        ("button", f"{{charger}}_charge_{when}_{amount}")
+        for when in ("now", "tonight")
+        for amount in ("5km", "10km", "50km", "full", "reset")
+    ),
 )
 
 # Where this integration's custom Lovelace cards (pwm-hub-card,

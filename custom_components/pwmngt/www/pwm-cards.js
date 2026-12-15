@@ -838,7 +838,6 @@ class PwMChargerCard extends PwMngtBaseCard {
       ),
       chargerField(charger, "select", "charger_max_load", "Charger max load", "mdi:current-ac"),
       chargerField(charger, "select", "pv_max_price", "Solar charging max price", "mdi:cash-lock"),
-      chargerField(charger, "select", "phase_switch", "Phase switch", "mdi:swap-horizontal"),
       // Not charger-specific -- this is the shared PwM PV device's battery
       // SoC sensor (see PwM_PV_MIRROR_SENSORS in sensor.py), shown here
       // read-only since it's informational context for charging decisions,

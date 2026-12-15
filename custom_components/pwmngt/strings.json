@@ -629,7 +629,11 @@
           "mode": {
             "name": "Mode",
             "state": {
-              "pv": "Solar"
+              "pv": "Solar",
+              "manual": "Charge now",
+              "tonight": "Charge tonight",
+              "daily": "Daily charge",
+              "external": "Outside PwMngt"
             }
           },
           "reason": {
@@ -655,7 +659,15 @@
               "pv_share_too_low": "Too little solar power",
               "charger_offline_hold": "Charger offline, waiting",
               "charger_offline": "Charger offline",
-              "stopped_recently": "Stopped, waiting 10 min"
+              "stopped_recently": "Stopped, waiting 10 min",
+              "manual_charge": "Charge now",
+              "tonight_charge": "Charge tonight",
+              "daily_charge": "Daily charge",
+              "external_charge": "Charge started outside PwMngt",
+              "km_reached": "Ordered km reached",
+              "car_full": "Car is full",
+              "order_reset": "Order reset",
+              "ordered_tonight": "Ordered for tonight"
             }
           },
           "stage": {
@@ -681,6 +693,18 @@
           },
           "deferred_until": {
             "name": "Deferred until"
+          },
+          "charge_now_km": {
+            "name": "Charge now km"
+          },
+          "charge_now_full": {
+            "name": "Charge now full"
+          },
+          "charge_tonight_km": {
+            "name": "Charge tonight km"
+          },
+          "charge_tonight_full": {
+            "name": "Charge tonight full"
           }
         }
       }
@@ -709,6 +733,9 @@
             "name": "Last min SoC write"
           }
         }
+      },
+      "skip_daily_charge_tonight": {
+        "name": "Skip daily charge tonight"
       }
     }
   },
@@ -754,6 +781,42 @@
           "description": "The SoC (%) the charge stops at."
         }
       }
+    },
+    "charge_car": {
+      "name": "Charge car",
+      "description": "Orders a car charge on a charger -- now, or tonight between midnight and 06 -- of a number of km or until the car is full. Charges at Charger max load regardless of price and sun.",
+      "fields": {
+        "charger": {
+          "name": "Charger",
+          "description": "The charger (charger1 or charger2)."
+        },
+        "km": {
+          "name": "Km",
+          "description": "Km to charge (10-490). Leave out with Full."
+        },
+        "full": {
+          "name": "Full",
+          "description": "Charge until the car stops by itself."
+        },
+        "when": {
+          "name": "When",
+          "description": "now or tonight."
+        }
+      }
+    },
+    "reset_car_charge": {
+      "name": "Reset car charge",
+      "description": "Drops a car charge order -- a running charge for it stops.",
+      "fields": {
+        "charger": {
+          "name": "Charger",
+          "description": "The charger (charger1 or charger2)."
+        },
+        "when": {
+          "name": "When",
+          "description": "now or tonight."
+        }
+      }
     }
   },
   "selector": {
@@ -783,6 +846,9 @@
   "exceptions": {
     "no_night_plan": {
       "message": "There is no night charge plan to change right now -- tonight's plan is made when tomorrow's prices are out."
+    },
+    "car_charge_km_missing": {
+      "message": "Choose a number of km or Full."
     }
   }
 }

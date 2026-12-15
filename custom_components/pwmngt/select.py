@@ -507,19 +507,9 @@ PwM_CHARGER_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
         options=["Charge always", "0.10", "0.20", "0.30", "0.40", "0.50", "0.60", "0.70", "0.80"],
         default_option="Charge always",
     ),
-    # Old key="ladeboks_1_faseskift" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 faseskift" (Ladeboks 2 ... equivalent for Charger2)
-    # Issue #192: only the setting -- whether this charger may switch
-    # between 1 and 3 phases. Node-RED's third option "Ja (aktiv)" was a
-    # status (a switch running), which the charger command reports itself.
-    PwMngtSelectEntityDescription(
-        key="phase_switch",
-        name="Phase switch",
-        icon="mdi:swap-horizontal",
-        entity_category=EntityCategory.CONFIG,
-        options=["No", "Yes"],
-        default_option="No",
-    ),
+    # Old key="ladeboks_1_faseskift" is not a setting (issue #194, Claus
+    # 2026-12-15): an Easee may switch phases, a Wallbox may not --
+    # data/charger_command.py's can_switch_phases().
 ]
 
 # Issue #192: Node-RED's day-to-day charger selects -- "efterfyld"

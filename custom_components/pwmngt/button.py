@@ -34,40 +34,11 @@ PwM_PV_BUTTONS: list[ButtonEntityDescription] = [
     ),
 ]
 
-PwM_CHARGER_BUTTONS: list[ButtonEntityDescription] = [
-    # Old key="ladeboks_1_lad_nat_5" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nat_5" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_tonight_5km", name="Charge tonight 5 km", icon="mdi:weather-night"),
-    # Old key="ladeboks_1_lad_nat_10" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nat_10" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_tonight_10km", name="Charge tonight 10 km", icon="mdi:weather-night"),
-    # Old key="ladeboks_1_lad_nat_50" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nat_50" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_tonight_50km", name="Charge tonight 50 km", icon="mdi:weather-night"),
-    # Old key="ladebolks_1_lad_nat_fuld" (ladebolks_2_... equivalent for Charger2)
-    # Old name="Ladebolks_1_lad_nat_fuld" (Ladebolks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_tonight_full", name="Charge tonight full", icon="mdi:battery-charging-100"),
-    # Old key="ladeboks_1_lad_nat_reset" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nat_reset" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_tonight_reset", name="Charge tonight reset", icon="mdi:restore"),
-    # Old key="ladeboks_1_lad_nu_5" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nu_5" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_now_5km", name="Charge now 5 km", icon="mdi:ev-station"),
-    # Old key="ladeboks_1_lad_nu_10" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nu_10" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_now_10km", name="Charge now 10 km", icon="mdi:ev-station"),
-    # Old key="ladeboks_1_lad_nu_50" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nu_50" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_now_50km", name="Charge now 50 km", icon="mdi:ev-station"),
-    # Old key="ladeboks_1_lad_nu_fuld" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nu_fuld" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_now_full", name="Charge now full", icon="mdi:battery-charging-100"),
-    # Old key="ladeboks_1_lad_nu_reset" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks_1_lad_nu_reset" (Ladeboks 2 ... equivalent for Charger2)
-    ButtonEntityDescription(key="charge_now_reset", name="Charge now reset", icon="mdi:restore"),
-    # Old keys "ladeboks_1_tom_batteri_5/10/reset" ("Tøm batteri") did
-    # nothing in Node-RED -- the feature is built anew in issue #200.
-]
+# Issue #194: Node-RED's "lad nu / lad nat +5/+10/+50 km, fuld, nulstil"
+# buttons are replaced by pwmngt.charge_car / pwmngt.reset_car_charge (the
+# charger card's slider, #201). Old keys "ladeboks_1_tom_batteri_5/10/reset"
+# ("Tøm batteri") did nothing in Node-RED -- built anew in issue #200.
+PwM_CHARGER_BUTTONS: list[ButtonEntityDescription] = []
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
