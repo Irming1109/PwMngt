@@ -6164,6 +6164,8 @@ const PWM_EV_TEXTS = {
     dailyCarFull: "The car is full – nothing to top up tonight",
     dailyNoCar: (limit, skipped) => `When a car is plugged in, it is topped up to ${limit}${skipped ? " (not tonight)" : ""}`,
     fullLower: "full",
+    dailyNone: (none) => `Daily charge: ${none}`,
+    noneLower: "none",
     shadow: "Shadow: Node-RED runs the charger and the house battery – the card only changes PwMngt's Charger command.",
     chargerSettings: "Charger settings",
     evSettings: "Shared EV settings",
@@ -6248,6 +6250,8 @@ const PWM_EV_TEXTS = {
     dailyCarFull: "Bilen er fuld – intet at efterfylde i nat",
     dailyNoCar: (limit, skipped) => `Når bilen tilsluttes, efterfyldes den til ${limit}${skipped ? " (ikke i nat)" : ""}`,
     fullLower: "fuld",
+    dailyNone: (none) => `Daglig opladning: ${none}`,
+    noneLower: "ingen",
     shadow: "Skygge: Node-RED styrer laderen og husbatteriet – kortet ændrer kun PwMngt's Charger command.",
     chargerSettings: "Laderens indstillinger",
     evSettings: "Fælles EV-indstillinger",
@@ -6768,7 +6772,13 @@ class PwMEvCard extends HTMLElement {
   _dailyButton(t) {
     const daily = this._state("daily");
     const skip = this._state("skip");
-    if (!daily || !skip || daily.state === "None") return null;
+    if (!daily || !skip) return null;
+    // No daily charge: the word "none" opens the setting to choose one.
+    if (daily.state === "None") {
+      const note = this._div("daily-note", t.dailyNone(t.noneLower));
+      pwmLinkText(this, note, t.noneLower, this._ids.daily, "text-link");
+      return note;
+    }
     // A full car takes nothing tonight -- the switch would promise a top-up.
     const charger = this._state("state");
     if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return this._div("daily-note", t.dailyCarFull);
