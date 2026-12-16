@@ -6110,7 +6110,7 @@ const PWM_EV_TEXTS = {
     phases: (n) => (n === 1 ? "1 phase" : `${n} phases`),
     carPhases: (n) => `Car: ${n}-phase`,
     phaseAttempts: (n, max) => `Phase attempt ${n}/${max}`,
-    kmCharged: (km) => `${km} km charged`,
+    kmCharged: (km, kwh) => `${km} km charged${kwh ? ` (${kwh} kWh)` : ""}`,
     kmPerKwh: (value) => `${value} km/kWh`,
     kmRemaining: (km) => `${km} km to go`,
     fillCar: "Until the car is full",
@@ -6220,7 +6220,7 @@ const PWM_EV_TEXTS = {
     phases: (n) => (n === 1 ? "1 fase" : `${n} faser`),
     carPhases: (n) => `Bil: ${n}-faset`,
     phaseAttempts: (n, max) => `Faseforsøg ${n}/${max}`,
-    kmCharged: (km) => `${km} km ladet`,
+    kmCharged: (km, kwh) => `${km} km ladet${kwh ? ` (${kwh} kWh)` : ""}`,
     kmPerKwh: (value) => `${value} km/kWh`,
     kmRemaining: (km) => `mangler ${km} km`,
     fillCar: "Til bilen er fuld",
@@ -6713,7 +6713,7 @@ class PwMEvCard extends HTMLElement {
     const state = this._state("state");
     if (state && t.states[state.state]) add("", t.states[state.state]);
     const km = this._number("km");
-    if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km))}`);
+    if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km), this._sessionKwh())}`);
     const carPhases = Number(this._commandAttr("car_phases"));
     if (carPhases > 0 && carPhases < 3) add("warn", t.carPhases(carPhases));
     // The phase attempts belong to a charge -- noise once the car is full
@@ -6725,6 +6725,15 @@ class PwMEvCard extends HTMLElement {
 
   _time(iso) {
     return new Date(iso).toLocaleTimeString(pwmLanguage(this._hass), { hour: "2-digit", minute: "2-digit" });
+  }
+
+  /** The session's energy behind "km charged", e.g. "2,4" -- so the km
+   * can be checked against the charger (Claus 2026-12-16). */
+  _sessionKwh() {
+    const km = this._state("km");
+    const kwh = Number(km && km.attributes.session_energy_kwh);
+    if (!(kwh > 0)) return "";
+    return kwh.toLocaleString(pwmLanguage(this._hass), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   }
 
   /** Km charged against what is still missing -- an order or the daily charge. */
@@ -6746,7 +6755,7 @@ class PwMEvCard extends HTMLElement {
     const label = document.createElement("div");
     label.className = "km-label";
     label.append(
-      this._div("", t.kmCharged(charged)),
+      this._div("", t.kmCharged(charged, this._sessionKwh())),
       this._div("", full ? t.fillCar : t.kmRemaining(Math.round(remaining)))
     );
     const bar = document.createElement("div");
