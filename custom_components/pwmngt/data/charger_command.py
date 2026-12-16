@@ -266,6 +266,13 @@ def signal_car_charge(entry_id: str) -> str:
     return f"{DOMAIN}_{entry_id}_car_charge"
 
 
+def signal_charger_setting(entry_id: str) -> str:
+    """Issue #201: a charger's pause or max sale price was picked -- run at
+    once, so the card shows the pause's end without waiting for the next
+    10 s check."""
+    return f"{DOMAIN}_{entry_id}_charger_setting"
+
+
 _DEFER_INACTIVE = "Inactive"
 _DEFER_4_HOURS = "4 hours"
 _DEFER_TOMORROW = "Until tomorrow"
@@ -1236,6 +1243,11 @@ class ChargerCommandController:
             self._unsubs.append(
                 async_dispatcher_connect(self.hass, signal_car_charge(self.entry.entry_id), self._async_order)
             )
+            self._unsubs.append(
+                async_dispatcher_connect(
+                    self.hass, signal_charger_setting(self.entry.entry_id), self._async_setting_changed
+                )
+            )
 
         @callback
         def _remove() -> None:
@@ -1264,6 +1276,9 @@ class ChargerCommandController:
             "control": control_to_dict(self.controls[charger_id]),
             "deferred_until": until.isoformat() if until else None,
         }
+
+    async def _async_setting_changed(self) -> None:
+        await self._async_run()
 
     async def _async_order(self, charger_id: str, when: str, km: int | None, full: bool, reset: bool) -> None:
         """Issue #194: pwmngt.charge_car / pwmngt.reset_car_charge."""

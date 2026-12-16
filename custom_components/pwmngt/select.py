@@ -22,13 +22,17 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import PwMngtSelectEntityDescription, use_description_key_as_translation_key
 from .const import DOMAIN
+from .data.charger_command import signal_charger_setting
 from .devices import CHARGERS, charger_device_info, ev_device_info, hub_device_info, pv_device_info
 from .properties import pv_properties
+
+# Issue #201: picking one of these on a charger runs Charger command at once.
+_CHARGER_COMMAND_SETTINGS = frozenset({"defer_surplus_charging", "pv_max_price"})
 
 LOGGER = logging.getLogger(__name__)
 
@@ -783,3 +787,5 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
                 self._last_fuse_check = None
         self._attr_current_option = option
         self.async_write_ha_state()
+        if self.entity_description.key in _CHARGER_COMMAND_SETTINGS:
+            async_dispatcher_send(self.hass, signal_charger_setting(self._entry_id))
