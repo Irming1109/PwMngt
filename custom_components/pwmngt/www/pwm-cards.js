@@ -6903,7 +6903,8 @@ class PwMEvCard extends HTMLElement {
   }
 
   /** "Solar charging": the pause and the max sale price. A choice is
-   * saved at once and the panel stays open, so its effect shows. */
+   * saved at once and closes the panel (Claus 2026-12-16) - its effect is
+   * the status line on the card. */
   _deferPanel(t) {
     const panel = document.createElement("div");
     panel.className = "panel";
@@ -6913,6 +6914,7 @@ class PwMEvCard extends HTMLElement {
       grid.className = className;
       for (const option of options) {
         grid.appendChild(this._button(label(option), () => {
+          this._panel = null;
           this._callHa("select", "select_option", { entity_id: this._ids[entityKey], option });
         }, current && current.state === option ? "active" : ""));
       }
