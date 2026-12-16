@@ -28,7 +28,7 @@ from ..const import (
     CHARGER_TYPE_NOT_INSTALLED,
     DOMAIN,
 )
-from ..devices import CHARGERS
+from ..devices import installed_chargers
 from ..helpers.state_helper import read_float_state
 
 # A charger drawing at least this much (W) is charging a car.
@@ -128,7 +128,7 @@ def consumption_sources(hass: HomeAssistant, entry: ConfigEntry) -> list[tuple[s
     The charger id names the field, e.g. for a Repair (config_check.py)."""
     registry = er.async_get(hass)
     sources: list[tuple[str, str]] = []
-    for charger in CHARGERS:
+    for charger in installed_chargers(entry):
         prefix = f"{entry.entry_id}_{charger['id']}"
         type_entity_id = registry.async_get_entity_id("select", DOMAIN, f"{prefix}_type")
         type_state = hass.states.get(type_entity_id) if type_entity_id else None
@@ -192,7 +192,7 @@ def _charger_setting_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> list
     the PwMngt entities consumption_source_entity_ids() reads."""
     registry = er.async_get(hass)
     entity_ids: list[str] = []
-    for charger in CHARGERS:
+    for charger in installed_chargers(entry):
         prefix = f"{entry.entry_id}_{charger['id']}"
         for domain, suffix in (("select", "type"), ("text", "consumption_source_entity")):
             entity_id = registry.async_get_entity_id(domain, DOMAIN, f"{prefix}_{suffix}")

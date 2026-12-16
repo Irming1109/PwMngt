@@ -213,7 +213,7 @@ from ..const import (
     ENTITY_KEY_GRID_POWER,
     INVERTER_TYPE_KOSTAL,
 )
-from ..devices import CHARGERS, pv_device_info
+from ..devices import installed_chargers, pv_device_info
 from ..helpers.state_helper import read_float_state
 from ..properties import charger_properties, hub_properties, pv_properties
 from ..select import signal_set_battery_command
@@ -2144,7 +2144,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             return []
         registry = er.async_get(self.hass)
         entity_ids = []
-        for charger in CHARGERS:
+        for charger in installed_chargers(self._entry):
             entity_id = registry.async_get_entity_id(
                 "sensor", DOMAIN, f"{self._entry.entry_id}_{charger['id']}_state"
             )

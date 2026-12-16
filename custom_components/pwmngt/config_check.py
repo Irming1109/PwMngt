@@ -72,7 +72,7 @@ from .const import (
     ENTITY_KEY_SEED_PURCHASE_PRICE_REAL,
     ENTITY_KEY_SEED_PURCHASE_PRICE_REAL_WITHOUT_PV,
 )
-from .devices import CHARGERS
+from .devices import CHARGERS, installed_chargers
 from .helpers.state_helper import stands_still
 from .inverter.control import ISSUE_INVERTER_CONTROL_OFF, inverter_writer
 from .properties import charger_properties, pv_properties
@@ -267,10 +267,13 @@ class _ConfigCheck:
 
     def _check_charger_phase_current(self) -> None:
         """Issue #192: a charger's per-phase current sensor disabled."""
+        installed = installed_chargers(self._entry)
         for charger in CHARGERS:
             issue_id = f"{ISSUE_CHARGER_PHASE_CURRENT}_{charger['id']}"
-            entities = charger_properties.charger_entities(self.hass, self._entry, charger["id"])
-            entity_id = entities.disabled.get(CHARGER_ROLE_PHASE_CURRENT)
+            entity_id = None
+            if charger in installed:
+                entities = charger_properties.charger_entities(self.hass, self._entry, charger["id"])
+                entity_id = entities.disabled.get(CHARGER_ROLE_PHASE_CURRENT)
             if entity_id is None:
                 ir.async_delete_issue(self.hass, DOMAIN, issue_id)
                 continue

@@ -9,10 +9,11 @@ DeviceInfo builders from here rather than constructing DeviceInfo inline.
 - ev_device_info(): the single "PwM EV" device for the EV Charging
   segment (issue #192) -- the settings and the "Charger control" switch
   shared by all chargers -- nested under the hub.
-- CHARGERS + charger_device_info(): one device per configured charger,
-  nested under PwM EV (_via_ev()). To scaffold another charger, add a
-  dict to CHARGERS -- the platform files all loop over this list, so
-  nothing else needs to change.
+- CHARGERS + charger_device_info(): one device per charger, nested under
+  PwM EV (_via_ev()). CHARGERS is every charger PwMngt can have;
+  installed_chargers() the ones set up in the wizard (issue #203), which
+  the platforms and the data modules loop over. To scaffold another
+  charger, add a dict to CHARGERS.
 - pv_device_info(): the single "PwM PV" Solar PV Plant device, also
   nested under the hub.
 
@@ -25,6 +26,7 @@ construction across the platform files -- split it into multiple files
 only if it grows large enough that a single file becomes hard to navigate.
 """
 
+import logging
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -32,7 +34,14 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import DeviceInfo
 
-from .const import DOMAIN
+from .const import (
+    CHARGER_OPTION_TYPE,
+    CHARGER_TYPE_NOT_INSTALLED,
+    CONF_CHARGERS,
+    CONF_SEGMENTS,
+    DOMAIN,
+    SEGMENT_EV_CHARGING,
+)
 
 # Issue #78: Home Assistant deprecated DeviceInfo's via_device (the hub's
 # identifiers) for via_device_id (the hub's device registry id) -- it stops
@@ -45,6 +54,8 @@ _DEPRECATED_DEVICE_INFO = getattr(dr, "_DEPRECATED_DEVICE_INFO_PARAMETERS", None
 _VIA_DEVICE_ID_SUPPORTED = isinstance(_DEPRECATED_DEVICE_INFO, dict) and (
     "via_device" in _DEPRECATED_DEVICE_INFO
 )
+LOGGER = logging.getLogger(__name__)
+
 _HUB_NAME = "PwM"
 _MANUFACTURER = "Power Management"
 # config entry id -> the hub device's registry id (async_register_hub_device()).
@@ -58,6 +69,27 @@ CHARGERS = [
     {"id": "charger1", "name": "PwM Charger1"},
     {"id": "charger2", "name": "PwM Charger2"},
 ]
+
+
+def ev_installed(entry: ConfigEntry) -> bool:
+    """Issue #203: PwM EV exists only with the EV Charging segment on."""
+    return SEGMENT_EV_CHARGING in entry.options.get(CONF_SEGMENTS, [])
+
+
+def installed_chargers(entry: ConfigEntry) -> list[dict]:
+    """Issue #203: the chargers set up in the wizard -- none without the EV
+    Charging segment, and all of CHARGERS until the wizard's picks are in
+    the options (helpers/charger_options_helper.py)."""
+    if not ev_installed(entry):
+        return []
+    stored = entry.options.get(CONF_CHARGERS)
+    if not isinstance(stored, dict):
+        return list(CHARGERS)
+    return [
+        charger
+        for charger in CHARGERS
+        if stored.get(charger["id"], {}).get(CHARGER_OPTION_TYPE) not in (None, "", CHARGER_TYPE_NOT_INSTALLED)
+    ]
 
 
 def charger_device_info(entry: ConfigEntry, charger: dict) -> DeviceInfo:
@@ -135,6 +167,10 @@ def async_register_hub_device(hass: HomeAssistant, entry: ConfigEntry) -> None:
         manufacturer=_MANUFACTURER,
     )
     _HUB_DEVICE_IDS[entry.entry_id] = device.id
+    _async_remove_uninstalled_devices(hass, entry)
+    if not ev_installed(entry):
+        _EV_DEVICE_IDS.pop(entry.entry_id, None)
+        return
     ev_device = registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, _ev_identifier(entry))},
@@ -144,6 +180,27 @@ def async_register_hub_device(hass: HomeAssistant, entry: ConfigEntry) -> None:
         **_via_hub(entry),
     )
     _EV_DEVICE_IDS[entry.entry_id] = ev_device.id
+
+
+@callback
+def _async_remove_uninstalled_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Issue #203: a charger not set up in the wizard -- and PwM EV without
+    the EV Charging segment -- is removed with all its entities (the device
+    registry takes them along). Set up again, it is created again by the
+    platforms, with default settings."""
+    registry = dr.async_get(hass)
+    identifiers = [
+        charger["id"]
+        for charger in CHARGERS
+        if charger not in installed_chargers(entry)
+    ]
+    if not ev_installed(entry):
+        identifiers.append(_ev_identifier(entry))
+    for identifier in identifiers:
+        device = registry.async_get_device(identifiers={(DOMAIN, identifier)})
+        if device is not None:
+            LOGGER.info("Removing device %s - not set up in the wizard", device.name)
+            registry.async_remove_device(device.id)
 
 
 def _ev_identifier(entry: ConfigEntry) -> str:

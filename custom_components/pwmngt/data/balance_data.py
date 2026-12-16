@@ -31,7 +31,7 @@ from ..const import (
     ENTITY_KEY_GRID_POWER,
     RESTORE_MAX_AGE,
 )
-from ..devices import CHARGERS, hub_device_info
+from ..devices import hub_device_info, installed_chargers
 from ..helpers.state_helper import read_float_state
 from ..properties import pv_properties
 from ..select import CHARGE_NOW_OPTIONS
@@ -217,7 +217,7 @@ class PwMngtBalanceDataSensor(RestoreEntity, SensorEntity):
         # _read_charger_power_total) since they're not entity_map fields
         # either. Missing/not-yet-live chargers contribute 0.
         self._charger_unique_ids = [
-            f"{entry.entry_id}_{charger['id']}_power" for charger in CHARGERS
+            f"{entry.entry_id}_{charger['id']}_power" for charger in installed_chargers(entry)
         ]
         self._charger_entity_ids: list[str | None] = [None] * len(
             self._charger_unique_ids

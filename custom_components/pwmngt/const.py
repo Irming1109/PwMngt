@@ -583,6 +583,18 @@ SEGMENT_EV_CHARGING = "ev_charging"
 SEGMENT_POOL = "pool"
 SEGMENT_PV_SURPLUS = "pv_surplus"
 
+# Issue #203: the chargers' wizard picks, per charger id -- the source of
+# which chargers exist (devices.installed_chargers()). The entities that
+# show them (select.<id>_type on PwM EV, the charger's text entities) take
+# their value from here at startup and write a change back
+# (helpers/charger_options_helper.py), so a charger first set up in the
+# wizard gets its picks when its device is created at the reload after.
+CONF_CHARGERS = "chargers"
+CHARGER_OPTION_TYPE = "type"
+CHARGER_OPTION_DEVICE = "charging_device_id"
+CHARGER_OPTION_CONSUMPTION_SOURCE = "consumption_source_entity"
+CHARGER_OPTION_KEYS = (CHARGER_OPTION_TYPE, CHARGER_OPTION_DEVICE, CHARGER_OPTION_CONSUMPTION_SOURCE)
+
 # ---------------------------------------------------------------------------
 # Restore-state handling, shared across the hub.
 #

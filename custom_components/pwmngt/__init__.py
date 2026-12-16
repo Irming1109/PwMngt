@@ -14,6 +14,7 @@ from homeassistant.loader import async_get_integration
 
 from .config_check import async_start_config_check
 from .devices import CHARGERS, async_register_hub_device
+from .helpers.charger_options_helper import async_migrate_charger_options
 from .services import async_setup_services
 from .const import (
     DOMAIN,
@@ -77,7 +78,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await async_setup_services(hass)
 
+    # Issue #203: the chargers' wizard picks into the options once, before
+    # the devices are decided from them.
+    async_migrate_charger_options(hass, entry, [c["id"] for c in CHARGERS])
     # Issue #78: the hub device first -- the nested devices refer to it by id.
+    # Issue #203: also removes the chargers (and PwM EV) not set up.
     async_register_hub_device(hass, entry)
     _async_remove_retired_entities(hass, entry)
 

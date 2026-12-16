@@ -14,7 +14,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .base import use_description_key_as_translation_key
 from .data.battery_charge_decision import signal_postpone_battery_charge
-from .devices import CHARGERS, charger_device_info, pv_device_info
+from .devices import charger_device_info, installed_chargers, pv_device_info
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for description in PwM_PV_BUTTONS:
         entities.append(PwMngtPvButton(description, entry))
 
-    for charger in CHARGERS:
+    for charger in installed_chargers(entry):
         for description in PwM_CHARGER_BUTTONS:
             entities.append(PwMngtButton(description, entry, charger))
 

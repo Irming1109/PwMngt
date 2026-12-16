@@ -26,9 +26,10 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dis
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import PwMngtSelectEntityDescription, use_description_key_as_translation_key
-from .const import DOMAIN
+from .const import CHARGER_OPTION_TYPE, DOMAIN
 from .data.charger_command import signal_charger_setting
-from .devices import CHARGERS, charger_device_info, ev_device_info, hub_device_info, pv_device_info
+from .helpers.charger_options_helper import async_store_charger_option, charger_option
+from .devices import charger_device_info, ev_device_info, ev_installed, hub_device_info, installed_chargers, pv_device_info
 from .properties import pv_properties
 
 # Issue #201: picking one of these on a charger runs Charger command at once.
@@ -544,10 +545,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for description in PwM_PV_CONFIG_SELECTS:
         entities.append(PwMngtSelect(description, entry, pv=True))
 
-    for description in PwM_EV_CONFIG_SELECTS:
-        entities.append(PwMngtSelect(description, entry, ev=True))
+    if ev_installed(entry):
+        for description in PwM_EV_CONFIG_SELECTS:
+            entities.append(PwMngtSelect(description, entry, ev=True))
 
-    for charger in CHARGERS:
+    for charger in installed_chargers(entry):
         for description in PwM_CHARGER_CONFIG_SELECTS:
             entities.append(PwMngtSelect(description, entry, charger))
 
@@ -598,6 +600,13 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
         self._attr_current_option = description.default_option
         self._entry_id = entry.entry_id
         self._entry = entry
+        # Issue #203: "<charger id>_type" on PwM EV shows the wizard's pick
+        # from the options (helpers/charger_options_helper.py).
+        self._type_of_charger = (
+            description.key.removesuffix("_type")
+            if ev and description.key.endswith("_type")
+            else None
+        )
         self._is_battery_command = description.key == "battery_command"
         # Issue #17: level of a running manual charge (battery_command only).
         self._manual_charge: str | None = None
@@ -639,6 +648,10 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
                     nearest,
                 )
                 self._attr_current_option = nearest
+        if self._type_of_charger is not None:
+            stored = charger_option(self._entry, self._type_of_charger, CHARGER_OPTION_TYPE)
+            if stored in self.entity_description.options:
+                self._attr_current_option = stored
 
         if self._is_battery_command:
             if last_state is not None:
@@ -787,5 +800,7 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
                 self._last_fuse_check = None
         self._attr_current_option = option
         self.async_write_ha_state()
+        if self._type_of_charger is not None:
+            async_store_charger_option(self.hass, self._entry, self._type_of_charger, CHARGER_OPTION_TYPE, option)
         if self.entity_description.key in _CHARGER_COMMAND_SETTINGS:
             async_dispatcher_send(self.hass, signal_charger_setting(self._entry_id))

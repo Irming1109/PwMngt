@@ -25,8 +25,9 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import PwMngtTextEntityDescription, use_description_key_as_translation_key
-from .const import DOMAIN
-from .devices import CHARGERS, charger_device_info, hub_device_info
+from .const import CHARGER_OPTION_KEYS, DOMAIN
+from .devices import charger_device_info, hub_device_info, installed_chargers
+from .helpers.charger_options_helper import async_store_charger_option, charger_option
 
 LOGGER = logging.getLogger(__name__)
 
@@ -119,7 +120,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for description in PwM_CONFIG_TEXTS:
         entities.append(PwMngtText(description, entry))
 
-    for charger in CHARGERS:
+    for charger in installed_chargers(entry):
         for description in PwM_CHARGER_CONFIG_TEXTS:
             entities.append(PwMngtText(description, entry, charger))
 
@@ -163,6 +164,17 @@ class PwMngtText(TextEntity, RestoreEntity):
         )
         self._attr_native_value = value
         self.async_write_ha_state()
+        if self._charger_option_key is not None:
+            async_store_charger_option(
+                self.hass, self._entry, self._charger["id"], self._charger_option_key, value
+            )
+
+    @property
+    def _charger_option_key(self) -> str | None:
+        """Issue #203: the charger's device and consumption source are the
+        wizard's picks, kept in the options (helpers/charger_options_helper.py)."""
+        key = self.entity_description.key
+        return key if self._charger is not None and key in CHARGER_OPTION_KEYS else None
 
     async def async_added_to_hass(self) -> None:
         """Restore the last value, then start tracking the matching
@@ -173,6 +185,10 @@ class PwMngtText(TextEntity, RestoreEntity):
         last_state = await self.async_get_last_state()
         if last_state is not None and last_state.state not in ("unknown", "unavailable"):
             self._attr_native_value = last_state.state
+        if self._charger_option_key is not None:
+            stored = charger_option(self._entry, self._charger["id"], self._charger_option_key)
+            if stored is not None:
+                self._attr_native_value = stored
         self._hide_once_by_default()
         self._start_visibility_tracking()
 

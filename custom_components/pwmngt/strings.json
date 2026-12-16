@@ -849,6 +849,9 @@
     },
     "car_charge_km_missing": {
       "message": "Choose a number of km or Full."
+    },
+    "charger_not_installed": {
+      "message": "{charger} is not set up in the PwMngt wizard."
     }
   }
 }

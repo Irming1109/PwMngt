@@ -815,6 +815,9 @@
     },
     "car_charge_km_missing": {
       "message": "Vælg et antal km eller Fuld."
+    },
+    "charger_not_installed": {
+      "message": "{charger} er ikke sat op i PwMngt-guiden."
     }
   }
 }

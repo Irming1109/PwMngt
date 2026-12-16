@@ -9,7 +9,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .data.charger_command import WHEN_NOW, WHEN_TONIGHT, signal_car_charge
-from .devices import CHARGERS
+from .devices import CHARGERS, installed_chargers
 from .data.battery_charge_decision import (
     auto_detect_tomorrow_prices_entity_id,
     manual_night,
@@ -172,7 +172,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     )
 
     def _send_car_charge(charger: str, when: str, km: int | None, full: bool, reset: bool) -> None:
-        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+        entries = hass.config_entries.async_loaded_entries(DOMAIN)
+        # Issue #203: only a charger set up in the wizard exists.
+        if not any(charger in (c["id"] for c in installed_chargers(entry)) for entry in entries):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="charger_not_installed",
+                translation_placeholders={"charger": charger},
+            )
+        for entry in entries:
             async_dispatcher_send(
                 hass, signal_car_charge(entry.entry_id), charger, when, km, full, reset
             )

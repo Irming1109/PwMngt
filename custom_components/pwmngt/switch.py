@@ -23,7 +23,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import use_description_key_as_translation_key
 from .const import CONF_ENTITY_MAP, ENTITY_KEY_MAIN_METER_POWER
-from .devices import CHARGERS, charger_device_info, ev_device_info, pv_device_info
+from .devices import charger_device_info, ev_device_info, ev_installed, installed_chargers, pv_device_info
 from .inverter.control import PwMngtInverterControlSwitch
 
 # New (issue #124) -- no Node-RED counterpart: in Node-RED the translator
@@ -126,9 +126,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     """Set up the PV device's, PwM EV's and the chargers' switches."""
     entities = [
         PwMngtInverterControlSwitch(INVERTER_CONTROL_DESCRIPTION, entry),
-        PwMngtChargerControlSwitch(CHARGER_CONTROL_DESCRIPTION, entry),
-        *(PwMngtSkipDailyChargeSwitch(SKIP_DAILY_CHARGE_DESCRIPTION, entry, charger) for charger in CHARGERS),
+        *(PwMngtSkipDailyChargeSwitch(SKIP_DAILY_CHARGE_DESCRIPTION, entry, charger) for charger in installed_chargers(entry)),
     ]
+    if ev_installed(entry):
+        entities.append(PwMngtChargerControlSwitch(CHARGER_CONTROL_DESCRIPTION, entry))
     if entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_MAIN_METER_POWER):
         entities.append(PwMngtTenantsCoverSwitch(TENANTS_COVER_DESCRIPTION, entry))
     use_description_key_as_translation_key(entities)

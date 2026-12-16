@@ -230,6 +230,18 @@ function pwmIdentifier(device) {
 }
 
 /**
+ * Issue #203: the chargers set up in the wizard -- only they have a
+ * device. Both ids while Home Assistant's devices aren't known yet.
+ */
+function pwmChargerIds(hass) {
+  if (!hass || !hass.devices) return ["charger1", "charger2"];
+  return Object.values(hass.devices)
+    .map((d) => pwmIdentifier(d))
+    .filter((identifier) => /^charger\d+$/.test(String(identifier)))
+    .sort();
+}
+
+/**
  * The Home Assistant device id of one PwMngt device, found by its
  * identifiers (devices.py), never by its (user-renamable) name:
  *   "hub"      -> the PwMngt device with no via_device (hub_device_info())
@@ -858,8 +870,8 @@ class PwMChargerCard extends PwMngtBaseCard {
   // Called by Home Assistant when this card type is picked from the "Add
   // Card" list without going into YAML mode -- gives it a working default
   // instead of erroring on a missing 'charger'.
-  static getStubConfig() {
-    return { charger: "charger1" };
+  static getStubConfig(hass) {
+    return { charger: pwmChargerIds(hass)[0] || "charger1" };
   }
 
   // Called by Home Assistant to get a small visual editor for this card's
@@ -893,12 +905,8 @@ class PwMChargerCardEditor extends HTMLElement {
   }
 
   _chargerOptions() {
-    if (!this._hass) return ["charger1", "charger2"];
-    const ids = Object.values(this._hass.devices || {})
-      .map((d) => pwmIdentifier(d))
-      .filter((identifier) => /^charger\d+$/.test(String(identifier)))
-      .sort();
-    return ids.length ? ids : ["charger1", "charger2"];
+    const ids = pwmChargerIds(this._hass);
+    return ids.length ? ids : ["charger1"];
   }
 
   _render() {
@@ -4318,7 +4326,7 @@ class PwMPowerFlowCard extends HTMLElement {
         color: d.color,
       }))
       .filter((d) => d.entity);
-    const chargers = ["charger1", "charger2"]
+    const chargers = pwmChargerIds(hass)
       .map((charger) => find(charger, "power"))
       .filter(Boolean)
       .map((entity) => ({ entity, icon: "mdi:ev-station", subtract: true }));
@@ -6456,8 +6464,8 @@ class PwMEvCard extends HTMLElement {
     this._resolvedEntities = undefined;
   }
 
-  static getStubConfig() {
-    return { charger: "charger1" };
+  static getStubConfig(hass) {
+    return { charger: pwmChargerIds(hass)[0] || "charger1" };
   }
 
   static getConfigElement() {
@@ -7080,11 +7088,8 @@ class PwMEvCardEditor extends PwMPowerFlowCardEditor {
   }
 
   _chargerOptions() {
-    const ids = Object.values((this._hass && this._hass.devices) || {})
-      .map((d) => pwmIdentifier(d))
-      .filter((identifier) => /^charger\d+$/.test(String(identifier)))
-      .sort();
-    return ids.length ? ids : ["charger1", "charger2"];
+    const ids = pwmChargerIds(this._hass);
+    return ids.length ? ids : ["charger1"];
   }
 
   _render() {

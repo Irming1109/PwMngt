@@ -95,7 +95,7 @@ from ..const import (
     ENTITY_KEY_MAIN_FUSE_LOAD_L3,
     ENTITY_KEY_PV_DIRECT_CONSUMPTION,
 )
-from ..devices import CHARGERS, charger_device_info
+from ..devices import charger_device_info, installed_chargers
 from ..helpers.state_helper import read_float_state
 from ..properties import hub_properties, pv_properties
 from .charger_data import (
@@ -1224,8 +1224,10 @@ class ChargerCommandController:
         self.hass = hass
         self.entry = entry
         self.trackers = trackers
-        self.controls: dict[str, ChargerControl] = {c["id"]: ChargerControl() for c in CHARGERS}
-        self.deferred_until: dict[str, datetime | None] = {c["id"]: None for c in CHARGERS}
+        # Issue #203: only the chargers set up in the wizard.
+        self._chargers = installed_chargers(entry)
+        self.controls: dict[str, ChargerControl] = {c["id"]: ChargerControl() for c in self._chargers}
+        self.deferred_until: dict[str, datetime | None] = {c["id"]: None for c in self._chargers}
         # The defer select's option at the previous run -- a change starts
         # or ends a deferral. Read each run rather than subscribed: the
         # select platform is set up after the sensors.
@@ -1297,7 +1299,7 @@ class ChargerCommandController:
         if in_night(now):
             return
         morning = now.replace(hour=NIGHT_END_HOUR, minute=0, second=0, microsecond=0)
-        for charger in CHARGERS:
+        for charger in self._chargers:
             entity_id = self._charger_entity_id("switch", charger["id"], "skip_daily_charge_tonight")
             state = self.hass.states.get(entity_id) if entity_id else None
             if state is None or state.state != STATE_ON or state.last_changed >= morning:
@@ -1307,7 +1309,7 @@ class ChargerCommandController:
     def _update_deferrals(self, now: datetime) -> None:
         """A changed "Defer surplus charging" option starts or ends a
         deferral: "4 hours" from now, "Until tomorrow" until midnight."""
-        for charger in CHARGERS:
+        for charger in self._chargers:
             charger_id = charger["id"]
             option = self._state(self._charger_entity_id("select", charger_id, "defer_surplus_charging"))
             previous = self._defer_options.get(charger_id, option)
@@ -1324,7 +1326,7 @@ class ChargerCommandController:
     async def _async_run(self, _now: datetime | None = None) -> None:
         shared = self._shared_inputs()
         self._update_deferrals(shared.now)
-        chargers = {c["id"]: self._charger_inputs(c["id"]) for c in CHARGERS}
+        chargers = {c["id"]: self._charger_inputs(c["id"]) for c in self._chargers}
         await self._async_end_deferrals(shared.now)
         await self._async_end_skip_tonight(shared.now)
         result = run(chargers, self.controls, shared)

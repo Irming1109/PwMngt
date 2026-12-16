@@ -16,12 +16,18 @@ from homeassistant.helpers.translation import async_get_translations
 from . import async_setup_entry, async_unload_entry
 from .data.inverter_derived_data import derivable_entity_map_keys
 from .devices import CHARGERS
+from .helpers.charger_options_helper import charger_option
 from .helpers.entity_registry_helper import entity_platform, find_entity_by_name
 from .select import PwM_EV_CONFIG_SELECTS, PwM_PV_CONFIG_SELECTS
 from .const import (
     DOMAIN,
     CONF_DEFAULT_NAME,
     CONF_SEGMENTS,
+    CONF_CHARGERS,
+    CHARGER_OPTION_CONSUMPTION_SOURCE,
+    CHARGER_OPTION_DEVICE,
+    CHARGER_OPTION_KEYS,
+    CHARGER_OPTION_TYPE,
     CONF_ENTITY_MAP,
     CONF_ELECTRICITY_PRICE_SURCHARGE,
     ENTITY_KEY_BATTERY_SOC,
@@ -719,7 +725,7 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
         async_create_entry() replaces the options wholesale, so a key left
         out there is lost (the "invert sign" checkboxes were, until
         2026-10-29)."""
-        return {
+        options = {
             CONF_SEGMENTS: self._data.get(
                 CONF_SEGMENTS,
                 list(self.config_entry.options.get(CONF_SEGMENTS, [])),
@@ -739,6 +745,12 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
                 for option in POWER_SIGN_OPTIONS.values()
             },
         }
+        # Issue #203: the chargers' picks -- left out until there are any,
+        # so an installation from before #203 is still migrated.
+        chargers = self._data.get(CONF_CHARGERS, self.config_entry.options.get(CONF_CHARGERS))
+        if chargers is not None:
+            options[CONF_CHARGERS] = chargers
+        return options
 
     def _save_progress(self) -> None:
         """Persist what's been collected so far into the config entry's
@@ -1172,19 +1184,15 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
         have fixed this -- each charger's own type+device+consumption
         would still sit together on one static render.)
 
-        Both fields are convenience mirrors of a persistent entity that
-        stays the actual source of truth -- type mirrors
-        select.<id>_type (PwM_EV_CONFIG_SELECTS in select.py), device
-        mirrors text.<id>_charging_device_id (PwM_CHARGER_CONFIG_TEXTS in
-        text.py). Submitting here writes through to both via a service
-        call; neither is stored in the config entry's options.
+        Issue #203: both picks are stored in the config entry's options
+        (CONF_CHARGERS), which decide which chargers exist after the
+        reload at the end of the wizard. Their entities -- select.<id>_type
+        on PwM EV and text.<id>_charging_device_id -- show them, and are
+        written through a service call too when they exist already.
 
         Both fields are always shown, for every charger, regardless of
-        its type -- matches how the text entity already behaves
-        everywhere else (exists and stays visible under its own
-        Configuration tab no matter the charger's type); filling in the
-        device field for a "Not installed" charger just has no effect
-        yet.
+        its type: the type is picked on this same page. Filling in the
+        device field for a "Not installed" charger just has no effect.
 
         The type field's own dropdown is narrowed to the brand(s)
         actually installed in this Home Assistant (plus "Not installed"
@@ -1263,6 +1271,16 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
                 seen_devices.add(device_id)
 
         if user_input is not None and not errors:
+            for charger in CHARGERS:
+                self._set_charger_value(charger, CHARGER_OPTION_TYPE, user_input[f"{charger['id']}_type"])
+                self._set_charger_value(
+                    charger, CHARGER_OPTION_DEVICE, user_input.get(f"{charger['id']}_device", "")
+                )
+            # Issue #203: the picks go into the options; a charger that
+            # exists already shows them at once through its entities below,
+            # a new one gets them when its device is created at the reload
+            # after the wizard.
+            self._save_progress()
             for charger in CHARGERS:
                 type_entity_id = self._charger_type_entity_id(charger)
                 if type_entity_id is not None:
@@ -1359,10 +1377,9 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
         _auto_detect_charger_consumption_entity() below always sees
         current state, never stale state from before this wizard run.
 
-        Convenience mirror of a persistent entity, same as the page 4a
-        fields -- consumption source mirrors
-        text.<id>_consumption_source_entity (PwM_CHARGER_CONFIG_TEXTS in
-        text.py); not stored in the config entry's options.
+        Stored in the options like the page 4a fields (issue #203), and
+        written to text.<id>_consumption_source_entity when the charger
+        exists already.
 
         Only shown for chargers whose type (just saved by page 4a) is
         not "Not installed" -- unlike page 4a, whose fields are always
@@ -1410,6 +1427,11 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
             return await self._advance()
 
         if user_input is not None:
+            for charger in installed_chargers:
+                self._set_charger_value(
+                    charger, CHARGER_OPTION_CONSUMPTION_SOURCE, user_input.get(charger["id"], "")
+                )
+            self._save_progress()
             for charger in installed_chargers:
                 text_entity_id = self._charger_text_entity_id(
                     charger, "consumption_source_entity"
@@ -1470,14 +1492,53 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
         )
 
     def _charger_type_current_value(self, charger: dict) -> str:
-        """Current value of that select entity, for pre-filling the
-        field -- the description's own default if it doesn't exist yet
-        or has no value."""
-        entity_id = self._charger_type_entity_id(charger)
+        """The charger's type, for pre-filling the field -- the
+        description's own default when there is none (_charger_value())."""
+        return (
+            self._charger_value(charger, CHARGER_OPTION_TYPE)
+            or _CHARGER_TYPE_DESCRIPTIONS[charger["id"]].default_option
+        )
+
+    def _charger_value(self, charger: dict, key: str) -> str | None:
+        """Issue #203: one of the charger's picks -- this wizard run's, else
+        the saved one."""
+        collected = self._data.get(CONF_CHARGERS)
+        if collected is not None:
+            return collected.get(charger["id"], {}).get(key)
+        return self._charger_saved_value(charger, key)
+
+    def _charger_saved_value(self, charger: dict, key: str) -> str | None:
+        """The pick in the options, else its entity's value (an
+        installation from before #203 not yet migrated)."""
+        stored = charger_option(self.config_entry, charger["id"], key)
+        if stored is not None:
+            return stored
+        entity_id = (
+            self._charger_type_entity_id(charger)
+            if key == CHARGER_OPTION_TYPE
+            else self._charger_text_entity_id(charger, key)
+        )
         state = self.hass.states.get(entity_id) if entity_id else None
         if state is None or state.state in ("unknown", "unavailable"):
-            return _CHARGER_TYPE_DESCRIPTIONS[charger["id"]].default_option
+            return None
         return state.state
+
+    def _set_charger_value(self, charger: dict, key: str, value: str) -> None:
+        """Issue #203: keep a pick for the options -- every charger's picks
+        are copied in first, so the options get them all."""
+        if CONF_CHARGERS not in self._data:
+            self._data[CONF_CHARGERS] = {
+                c["id"]: {
+                    CHARGER_OPTION_TYPE: self._charger_type_current_value(c),
+                    **{
+                        k: self._charger_saved_value(c, k) or ""
+                        for k in CHARGER_OPTION_KEYS
+                        if k != CHARGER_OPTION_TYPE
+                    },
+                }
+                for c in CHARGERS
+            }
+        self._data[CONF_CHARGERS].setdefault(charger["id"], {})[key] = value
 
     def _charger_text_entity_id(self, charger: dict, key: str) -> str | None:
         """entity_id of one of this charger's plain text.py fields --
@@ -1489,13 +1550,9 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
         return registry.async_get_entity_id("text", DOMAIN, unique_id)
 
     def _charger_text_current_value(self, charger: dict, key: str) -> str:
-        """Current value of that text entity, for pre-filling the field
-        -- "" if it doesn't exist yet or has no value."""
-        entity_id = self._charger_text_entity_id(charger, key)
-        state = self.hass.states.get(entity_id) if entity_id else None
-        if state is None or state.state in ("unknown", "unavailable"):
-            return ""
-        return state.state
+        """The charger's device or consumption source, for pre-filling the
+        field -- "" when there is none (_charger_value())."""
+        return self._charger_value(charger, key) or ""
 
     async def async_step_pool(self, user_input: Any | None = None):
         """Page 4: Pool abstraction layer (scaffolding for now)."""
