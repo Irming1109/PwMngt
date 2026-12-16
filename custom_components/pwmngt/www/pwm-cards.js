@@ -6191,7 +6191,6 @@ const PWM_EV_TEXTS = {
     fullLower: "full",
     dailyNone: (none) => `Daily charge: ${none}`,
     noneLower: "none",
-    shadow: "Shadow: Node-RED runs the charger and the house battery – the card only changes PwMngt's Charger command.",
     monitoredOnly: "The charger is only monitored – PwMngt cannot control it",
     chargerSettings: "Charger settings",
     evSettings: "Shared EV settings",
@@ -6301,7 +6300,6 @@ const PWM_EV_TEXTS = {
     fullLower: "fuld",
     dailyNone: (none) => `Daglig opladning: ${none}`,
     noneLower: "ingen",
-    shadow: "Skygge: Node-RED styrer laderen og husbatteriet – kortet ændrer kun PwMngt's Charger command.",
     monitoredOnly: "Laderen overvåges kun – PwMngt kan ikke styre den",
     chargerSettings: "Laderens indstillinger",
     evSettings: "Fælles EV-indstillinger",
@@ -6396,8 +6394,6 @@ const PWM_EV_CARD_STYLE = `
   .chip.warn { background: color-mix(in srgb, var(--pwm-ev-warn, #e53935) 15%, transparent); }
   .reason { margin-top:8px; text-align:center; font-size:.9em;
             color: var(--pwm-ev-status, var(--pwm-ev-tone, var(--secondary-text-color))); }
-  .shadow { margin-top:8px; padding:6px 10px; border-radius:8px; font-size:.8em; text-align:center;
-            color: var(--secondary-text-color); border:1px dashed var(--divider-color); }
   .km { margin-top:12px; }
   .km-label { display:flex; justify-content:space-between; gap:8px; font-size:.9em; margin-bottom:4px; }
   .km-bar { height:10px; border-radius:5px; background: var(--divider-color); overflow:hidden; }
@@ -6622,7 +6618,6 @@ class PwMEvCard extends HTMLElement {
     const shown = [...chips.children].map((chip) => chip.textContent);
     const carFull = (this._state("state") || {}).state === PWM_EV_CAR_FULL_STATE;
     if (reason && !carFull && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
-    content.appendChild(this._div("shadow", t.shadow));
     const km = this._kmBar(t);
     if (km) content.appendChild(km);
     content.appendChild(this._actions(t));
