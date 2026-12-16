@@ -11,7 +11,9 @@ Claus's export dated 28-10-2026 -- Claus's version is the reference:
 - The start triggers ("1 boks ...", "2 bokse, ladeboks X ...", "Ladeboks
   X, N faser ...") on the 15-minute balance, "Dagtimer 6-20", "Ladeboks X
   parameter check" and "Parametre".
-- "Skal lade stoppe?" (spot price above the charger's PV max price).
+- "Skal lade stoppe?" (price above the charger's PV max price). Unlike
+  Node-RED (spot price incl. VAT), PwMngt compares the hour's sale price
+  -- what the solar power would earn if sold instead (Claus 2026-12-16).
 - Subflows "Start ladeboks X (6A)" (6 A, "opstart" for 10 min) and
   "Faseskift" (6 A on 1 or 3 phases, "faseskift Ja (aktiv)" for 10 min),
   and "Ladeboks X stop 10 min" (a stopped charger may start again after
@@ -322,7 +324,8 @@ class SharedInputs:
     pv_big_shifts: float
     inverter_max_w: float | None
     pv_direct_w: float
-    spot_price_vat: float | None
+    # What a sold kWh earns this hour (hub_properties.sale_price_now(), #72).
+    sale_price: float | None
     fuse_limit_a: float | None
     fuse_loads_a: tuple[float, float, float]
     start_soc: float
@@ -452,9 +455,9 @@ def minimum_power_w(charger: ChargerInputs, control: ChargerControl) -> float:
 def price_ok(charger: ChargerInputs, shared: SharedInputs) -> bool:
     if charger.pv_max_price is None:
         return True
-    if shared.spot_price_vat is None:
+    if shared.sale_price is None:
         return False
-    return shared.spot_price_vat <= charger.pv_max_price
+    return shared.sale_price <= charger.pv_max_price
 
 
 def battery_reserve_w(soc: float) -> float | None:
@@ -1377,8 +1380,9 @@ class ChargerCommandController:
         inverter_kw = _float(self._state(pv_properties.inverter_max_ac_kw_entity_id(hass, entry)))
         grid = self._map_power(ENTITY_KEY_GRID_POWER)
         priority = self._option("select", "charger_priority") or "Charger1"
+        now = dt_util.now()
         return SharedInputs(
-            now=dt_util.now(),
+            now=now,
             balance_30_sec=_float(balance.get("balance_30_sec")),
             balance_15_min=_float(balance.get("balance_15_min_corrected")),
             balance_15_min_with_chargers=_float(balance.get("balance_15_min_corrected_with_chargers")),
@@ -1389,7 +1393,7 @@ class ChargerCommandController:
             pv_big_shifts=_float(self._state(pv_properties.pv_big_shifts_entity_id(hass, entry))) or 0.0,
             inverter_max_w=inverter_kw * 1000 if inverter_kw is not None else None,
             pv_direct_w=_float(self._state(entity_map.get(ENTITY_KEY_PV_DIRECT_CONSUMPTION))) or 0.0,
-            spot_price_vat=hub_properties.spot_price_vat_now(hass),
+            sale_price=hub_properties.sale_price_now(hass, now)[0],
             fuse_limit_a=fuse * FUSE_FACTOR if fuse is not None else None,
             fuse_loads_a=tuple(
                 _float(self._state(entity_map.get(key))) or 0.0
@@ -1518,5 +1522,7 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             "phase_attempts": control.phase_attempts,
             "last_phases": control.last_phases,
             "deferred_until": until.isoformat() if until else None,
+            # For the card: what the charger's max sale price is held against.
+            "sale_price": hub_properties.sale_price_now(self.hass, dt_util.now())[0],
         }
         self.async_write_ha_state()

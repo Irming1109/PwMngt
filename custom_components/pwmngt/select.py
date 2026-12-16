@@ -497,11 +497,12 @@ PwM_CHARGER_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
     ),
     # Old key="ladeboks_1_pv_max_pris" (ladeboks_2_... equivalent for Charger2)
     # Old name="Ladeboks 1 pv max pris" (Ladeboks 2 ... equivalent for Charger2)
-    # A solar charge only starts, and stops again, above this spot price
-    # incl. VAT (kr/kWh) -- issue #193.
+    # No solar charge while the hour's sale price (kr/kWh, what the power
+    # would earn if sold -- hub_properties.sale_price_now()) is above this;
+    # a running one stops. Node-RED used the spot price incl. VAT (#193).
     PwMngtSelectEntityDescription(
         key="pv_max_price",
-        name="Solar charging max price",
+        name="Solar charging max sale price",
         icon="mdi:cash-lock",
         entity_category=EntityCategory.CONFIG,
         options=["Charge always", "0.10", "0.20", "0.30", "0.40", "0.50", "0.60", "0.70", "0.80"],
