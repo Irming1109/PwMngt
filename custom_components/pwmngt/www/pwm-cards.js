@@ -6167,6 +6167,7 @@ const PWM_EV_TEXTS = {
     dailyNone: (none) => `Daily charge: ${none}`,
     noneLower: "none",
     shadow: "Shadow: Node-RED runs the charger and the house battery – the card only changes PwMngt's Charger command.",
+    monitoredOnly: "The charger is only monitored – PwMngt cannot control it",
     chargerSettings: "Charger settings",
     evSettings: "Shared EV settings",
     missing: "PwMngt's charger entities were not found – is the charger set up?",
@@ -6253,6 +6254,7 @@ const PWM_EV_TEXTS = {
     dailyNone: (none) => `Daglig opladning: ${none}`,
     noneLower: "ingen",
     shadow: "Skygge: Node-RED styrer laderen og husbatteriet – kortet ændrer kun PwMngt's Charger command.",
+    monitoredOnly: "Laderen overvåges kun – PwMngt kan ikke styre den",
     chargerSettings: "Laderens indstillinger",
     evSettings: "Fælles EV-indstillinger",
     missing: "PwMngt's lader-entities blev ikke fundet – er laderen sat op?",
@@ -6289,6 +6291,8 @@ const PWM_EV_IDLE_W = 50;
 const PWM_EV_PHASE_ATTEMPTS = 3;
 // data/charger_data.py's STATE_NO_DEMAND and STATE_NO_CAR: no km bar.
 const PWM_EV_CAR_FULL_STATE = "No demand";
+// const.py's charger type for a charger only measured by an energy meter (#89).
+const PWM_EV_TYPE_OTHER = "Other";
 const PWM_EV_NO_CAR_STATE = "No car connected";
 const PWM_EV_NO_KM_STATES = [PWM_EV_CAR_FULL_STATE, PWM_EV_NO_CAR_STATE];
 const PWM_EV_SOLAR_COLOR = "#ffb300";
@@ -6428,6 +6432,8 @@ class PwMEvCard extends HTMLElement {
       defer: find(charger, "select", "defer_surplus_charging"),
       daily: find(charger, "select", "daily_charge_limit"),
       skip: find(charger, "switch", "skip_daily_charge_tonight"),
+      // On PwM EV: "Other" is a charger only measured by an energy meter (#89).
+      type: find("ev", "select", `${charger}_type`),
     };
     this._signature = undefined;
   }
@@ -6499,6 +6505,12 @@ class PwMEvCard extends HTMLElement {
     content.innerHTML = "";
     if (!this._state("command") || !this._state("state")) {
       content.insertAdjacentHTML("beforeend", `<div class="pwm-warning">${t.missing}</div>`);
+      return;
+    }
+    // Charger type "Other" (#89): only its meter's power is known -- no
+    // state, km or orders, and PwMngt can never control it.
+    if ((this._state("type") || {}).state === PWM_EV_TYPE_OTHER) {
+      content.append(this._gauge(t, stale), this._div("reason", t.monitoredOnly), this._links(t));
       return;
     }
     const chips = this._chips(t);
