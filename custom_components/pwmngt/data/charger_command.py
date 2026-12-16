@@ -208,6 +208,9 @@ PHASE_SWITCH_LOCK = timedelta(minutes=10)
 # minutes, up to 3 times.
 PHASE_RETRY_AFTER = timedelta(minutes=4)
 PHASE_MAX_ATTEMPTS = 3
+# Issue #194: a charge started outside PwMngt is followed through a short
+# "Paused" -- an Easee pauses for a moment while a charge starts.
+EXTERNAL_PAUSE_GRACE = timedelta(minutes=1)
 # Node-RED waits 6 runs (of 45 s) while a charger is offline.
 OFFLINE_HOLD_RUNS = 6
 # Issue #194, "Beregninger på nat ladning": charge tonight and the daily
@@ -349,6 +352,8 @@ class ChargerControl:
     phase_attempt_at: datetime | None = None
     car_phases: int | None = None
     wait_since: datetime | None = None
+    # When an outside charge ("external") last went from active to paused.
+    paused_since: datetime | None = None
     last_adjust: datetime | None = None
     # Issue #194: the orders ("Charge now" / "Charge tonight": km, or full
     # until the car stops), the night a "Charge tonight" is for (the date
@@ -977,7 +982,13 @@ def run(
                 control.current_a = int(charger.current_a or control.current_a or MIN_CURRENT_A)
                 control.phases = calc_phases(charger, control)
                 control.reason = REASON_EXTERNAL
+                control.paused_since = None
+            elif charger.state == STATE_PAUSED and (
+                control.paused_since is None or now - control.paused_since < EXTERNAL_PAUSE_GRACE
+            ):
+                control.paused_since = control.paused_since or now
             else:
+                control.paused_since = None
                 control.command = COMMAND_STOP
                 control.mode = None
                 control.current_a = 0
@@ -1305,7 +1316,7 @@ class ChargerCommandController:
         for charger_id, control in self.controls.items():
             # Issue #194: the charger's State reads "Active - manual" while
             # an ordered or outside charge runs.
-            self.trackers[charger_id].manual = (
+            self.trackers[charger_id].set_manual(
                 control.command == COMMAND_CHARGE and control.mode in MANUAL_STATE_MODES
             )
         for listener in list(self._listeners.values()):

@@ -62,6 +62,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from ..const import (
+    CHARGER_MAX_CURRENT_A,
     CHARGER_ROLE_ENABLED,
     CHARGER_ROLE_PHASE_CURRENT,
     CHARGER_ROLE_POWER,
@@ -301,6 +302,21 @@ class ChargerTracker:
         return _remove
 
     @callback
+    def set_manual(self, manual: bool) -> None:
+        """Called by the charger command after each run. A charge it now
+        calls manual (or no longer) reads so at once, not first at the
+        next update -- the house battery follows the State."""
+        if manual == self.manual:
+            return
+        self.manual = manual
+        state = self.data.state
+        if state not in (STATE_ACTIVE_SOLAR, STATE_ACTIVE_MANUAL):
+            return
+        self.data.state = STATE_ACTIVE_MANUAL if manual else STATE_ACTIVE_SOLAR
+        for listener in list(self._listeners):
+            listener()
+
+    @callback
     def restore_car_phases(self, car_phases: int | None) -> None:
         """The car's ceiling from before a restart -- kept if the car is
         still plugged in (the next update clears it otherwise)."""
@@ -331,6 +347,11 @@ class ChargerTracker:
             # Charger type "Other" (issue #89): the meter's own power sensor.
             power_w = _power_w(_other_power_state(hass, self.entry, self.charger_id))
         current_a = read_float_state(hass.states.get(ids.get(CHARGER_ROLE_SET_CURRENT, "")))
+        if current_a is not None:
+            # Easee's set current is the circuit's dynamic limit, which
+            # Node-RED sets; left alone it is the circuit's own limit (40 A),
+            # while the charger never gives more than 16 A.
+            current_a = min(current_a, CHARGER_MAX_CURRENT_A)
 
         if status == _STATUS_HOLD:
             self._hold_since = self._hold_since or now
