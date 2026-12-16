@@ -331,19 +331,19 @@ ENTITY_KEY_SPOT_ELECTRICITY_PRICE = "spot_electricity_price"
 # reduced rate -- see above):
 ENTITY_KEY_ELECTRICITY_TAX_FULL_RATE = "electricity_tax_full_rate"
 
-# Four raw, ever-increasing lifetime energy counters (kWh) -- NOT a Home
-# Assistant Utility Meter helper. Old: sensor.strom_forbrug_husstand_pr_
-# time / sensor.strom_indkob / sensor.batteri_ladet_fra_grid_time /
-# sensor.forbrug_fra_batteri_time (those were Claus's own Utility Meter
-# sensors; dropped in favour of their underlying raw counters, Claus,
-# 2026-10-16, so a hardware swap -- e.g. a new PV inverter -- doesn't
-# force him to rebuild a Utility Meter helper too). data/savings_data.py
-# reads each one's live .state and derives the hour's own delta itself,
-# the same way data/consumption_data.py already does for
-# ENTITY_KEY_PROPERTY_CONSUMPTION_TOTAL -- including handling a counter
-# reset or an entity_map repoint without corrupting the running totals
-# this feeds (see savings_data.py's read_counter_delta()).
-ENTITY_KEY_HOUSEHOLD_CONSUMPTION_HOURLY = "household_consumption_hourly"
+# Three raw, ever-increasing lifetime energy counters (kWh) -- NOT a Home
+# Assistant Utility Meter helper. Old: sensor.strom_indkob /
+# sensor.batteri_ladet_fra_grid_time / sensor.forbrug_fra_batteri_time
+# (those were Claus's own Utility Meter sensors; dropped in favour of their
+# underlying raw counters, Claus, 2026-10-16, so a hardware swap -- e.g. a
+# new PV inverter -- doesn't force him to rebuild a Utility Meter helper
+# too). data/savings_data.py reads each one's live .state and derives the
+# hour's own delta itself -- including handling a counter reset or an
+# entity_map repoint without corrupting the running totals this feeds (see
+# savings_data.py's read_counter_delta()). The house's consumption is
+# ENTITY_KEY_PROPERTY_CONSUMPTION_TOTAL, the plans' own counter (issue
+# #204: a separate "household total" field let a counter with the tenants
+# in it be picked, and they were counted twice).
 ENTITY_KEY_GRID_IMPORT_HOURLY = "grid_import_hourly"
 ENTITY_KEY_BATTERY_GRID_CHARGE_HOURLY = "battery_grid_charge_hourly"
 ENTITY_KEY_BATTERY_DISCHARGE_HOURLY = "battery_discharge_hourly"

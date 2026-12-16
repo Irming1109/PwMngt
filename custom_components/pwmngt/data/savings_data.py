@@ -14,7 +14,8 @@ prioriter_lejere and the sell-override boolean before it (Claus,
 2026-10-15).
 
 Entirely optional: every entity_map field this reads (ENTITY_KEY_
-ELECTRICITY_TAX_FULL_RATE, the four hourly ENTITY_KEY_*_HOURLY counters)
+ELECTRICITY_TAX_FULL_RATE, the three hourly ENTITY_KEY_*_HOURLY counters
+-- the house counter is the required ENTITY_KEY_PROPERTY_CONSUMPTION_TOTAL)
 is Claus's own sensor setup, not derivable from anything else PwMngt has.
 Left unmapped, the affected running totals simply never update (see
 _handle_accumulate()). The "real" price is ENTITY_KEY_SPOT_ELECTRICITY_PRICE
@@ -173,8 +174,17 @@ production export. Total savings is the two savings only (Own production
 savings + Battery charging savings); the two exports have their own "Total
 export".
 
+House consumption (issue #204, Claus 2026-12-16): the purchase runs
+read the house's own consumption from ENTITY_KEY_PROPERTY_CONSUMPTION_
+TOTAL -- the counter behind the inverter's meter the plans use, without
+tenants. The separate "household total" field is gone: its wording let a
+counter that already held the tenants be picked, and with Main meter
+power (#187) they were added again, so every hour of the tenants' use
+was booked as own production. The tenants come from the main meter only.
+
 | Node-RED sensor | PwMngt |
 |---|---|
+| sensor.strom_forbrug_husstand_pr_time | wizard field "Total property consumption" (property_consumption_total) |
 | (none) | sensor "Own production export" (hub "PwM", since installation) |
 | (none) | sensors "Own production export today / this month / this year" |
 | (none) | sensor "Battery charging export" (hub "PwM", since 0.5.80) |
@@ -224,7 +234,7 @@ from ..const import (
     ENTITY_KEY_BATTERY_GRID_CHARGE_HOURLY,
     ENTITY_KEY_ELECTRICITY_TAX_FULL_RATE,
     ENTITY_KEY_GRID_IMPORT_HOURLY,
-    ENTITY_KEY_HOUSEHOLD_CONSUMPTION_HOURLY,
+    ENTITY_KEY_PROPERTY_CONSUMPTION_TOTAL,
     ENTITY_KEY_SEED_BATTERY_GRID_CHARGE_SUM,
     ENTITY_KEY_SEED_BATTERY_GRID_DISCHARGE_SUM,
     ENTITY_KEY_SEED_PURCHASE_PRICE_REAL,
@@ -566,8 +576,8 @@ class ExportIncomeState:
 @dataclass
 class HourlyCounterState:
     """Bookkeeping for one raw, ever-increasing lifetime counter (one of
-    the four ENTITY_KEY_*_HOURLY fields) -- what read_counter_delta()
-    needs to tell a normal hour's rise from a counter reset or an
+    the ENTITY_KEY_*_HOURLY fields or the house counter) -- what
+    read_counter_delta() needs to tell a normal hour's rise from a counter reset or an
     entity_map repoint (Claus, 2026-10-16, see that function)."""
 
     last_entity_id: str | None = None
@@ -1330,8 +1340,13 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
         # (see _TAX_FULL_RATE_KEY's comment). _tax_full_rate_entity_id is
         # the only price-ish entity_map field left for this sensor.
         self._tax_full_rate_entity_id = entity_map.get(_TAX_FULL_RATE_KEY) or None
+        # Issue #204: the house's own consumption behind the inverter's
+        # meter -- the same counter the plans use, never the tenants
+        # (added from the main meter below). A separate "household total"
+        # field let a counter that already held the tenants be picked, and
+        # they were then counted twice as own production.
         self._household_consumption_entity_id = (
-            entity_map.get(ENTITY_KEY_HOUSEHOLD_CONSUMPTION_HOURLY) or None
+            entity_map.get(ENTITY_KEY_PROPERTY_CONSUMPTION_TOTAL) or None
         )
         self._grid_import_entity_id = entity_map.get(ENTITY_KEY_GRID_IMPORT_HOURLY) or None
         self._battery_grid_charge_entity_id = (
@@ -1624,6 +1639,16 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
             self._grid_import_entity_id, counters.grid_import
         )
         purchase_ready = household_consumption is not None and grid_import is not None
+        # Issue #204: a new baseline on the house counter (first run, or the
+        # field moved to another counter) books 0 kWh of consumption while
+        # the grid import books its full hour -- that hour would look like
+        # a loss. Move the baselines, but book the hour's purchase as
+        # nothing on either side.
+        household_fresh = (
+            counters.household_consumption.last_raw_value is None
+            or counters.household_consumption.last_entity_id
+            != household_state.last_entity_id
+        )
         # Issue #187: tenants behind the main meter -- the purchase is the
         # main meter's, the consumption the house's plus the tenants', and
         # what the inverter sends to the tenants isn't export. None without
@@ -1664,7 +1689,11 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
             self._ledger.battery = calculate_battery_grid_balance(
                 self._ledger.battery,
                 last_hour_real_price,
-                grid_bought_for_battery(battery_grid_charge, grid_import, household_consumption),
+                grid_bought_for_battery(
+                    battery_grid_charge,
+                    grid_import,
+                    None if household_fresh else household_consumption,
+                ),
                 battery_discharge,
                 grid_discharge_pct_cum,
                 battery_size,
@@ -1683,7 +1712,12 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                 "balance run -- a required hourly reading is missing"
             )
 
-        if purchase_ready:
+        if purchase_ready and household_fresh:
+            LOGGER.info(
+                "PwMngt: savings_data -- new baseline for the house consumption "
+                "counter, this hour's purchase isn't booked"
+            )
+        elif purchase_ready:
             tax_full_rate = self._read_tax_full_rate()
             tax_reduced_enabled = hub_properties.electricity_tax_reduced_enabled(
                 self.hass, self._entry
@@ -1818,8 +1852,8 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
     def _read_counter(
         self, entity_id: str | None, state: HourlyCounterState
     ) -> tuple[float | None, HourlyCounterState]:
-        """This hour's delta (kWh) for one of the four ENTITY_KEY_*_HOURLY
-        fields, read from the entity's live .state -- a raw, ever-
+        """This hour's delta (kWh) for one of the ENTITY_KEY_*_HOURLY counters or
+        the house counter, read from the entity's live .state -- a raw, ever-
         increasing lifetime counter (Claus's own Utility Meter helpers
         were dropped 2026-10-16 in favour of this, so a hardware swap,
         e.g. a new PV inverter, doesn't need a new helper set up too).

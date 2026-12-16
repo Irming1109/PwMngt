@@ -60,7 +60,6 @@ from .const import (
     INVERTER_TYPE_GROWATT,
     ENTITY_KEY_GROWATT_REMOTE_POWER,
     ENTITY_KEY_ELECTRICITY_TAX_FULL_RATE,
-    ENTITY_KEY_HOUSEHOLD_CONSUMPTION_HOURLY,
     ENTITY_KEY_GRID_IMPORT_HOURLY,
     ENTITY_KEY_BATTERY_GRID_CHARGE_HOURLY,
     ENTITY_KEY_BATTERY_DISCHARGE_HOURLY,
@@ -142,7 +141,6 @@ _SOLAR_PV_PLANT_FIELDS = [
     # const.py's own docstring above these keys. ENTITY_KEY_SPOT_
     # ELECTRICITY_PRICE above doubles as the "reel" price here too.
     (ENTITY_KEY_ELECTRICITY_TAX_FULL_RATE, "kr/kWh", False),
-    (ENTITY_KEY_HOUSEHOLD_CONSUMPTION_HOURLY, "kWh", False),
     (ENTITY_KEY_GRID_IMPORT_HOURLY, "kWh", False),
     (ENTITY_KEY_BATTERY_GRID_CHARGE_HOURLY, "kWh", False),
     (ENTITY_KEY_BATTERY_DISCHARGE_HOURLY, "kWh", False),
@@ -275,7 +273,6 @@ _SOLAR_PV_PLANT_GROUPS: list[tuple[str, bool, list[str]]] = [
         True,  # collapsed by default -- entirely optional feature
         [
             ENTITY_KEY_ELECTRICITY_TAX_FULL_RATE,
-            ENTITY_KEY_HOUSEHOLD_CONSUMPTION_HOURLY,
             ENTITY_KEY_GRID_IMPORT_HOURLY,
             ENTITY_KEY_BATTERY_GRID_CHARGE_HOURLY,
             ENTITY_KEY_BATTERY_DISCHARGE_HOURLY,
@@ -394,7 +391,6 @@ _PV_INVERTER_TYPE_DESCRIPTION = next(
 # (e.g. Energy import, for a Kostal that has no total grid-import counter)
 # may be picked for them without making anything circular.
 _OWN_ENTITIES_ALLOWED = {
-    ENTITY_KEY_HOUSEHOLD_CONSUMPTION_HOURLY,
     ENTITY_KEY_GRID_IMPORT_HOURLY,
     ENTITY_KEY_BATTERY_GRID_CHARGE_HOURLY,
     ENTITY_KEY_BATTERY_DISCHARGE_HOURLY,
