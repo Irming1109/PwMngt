@@ -6162,6 +6162,8 @@ const PWM_EV_TEXTS = {
     dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
     dailyOff: "Car NOT topped up tonight – tap to change",
     dailyCarFull: "The car is full – nothing to top up tonight",
+    dailyNoCar: (limit, skipped) => `When a car is plugged in, it is topped up to ${limit}${skipped ? " (not tonight)" : ""}`,
+    fullLower: "full",
     shadow: "Shadow: Node-RED runs the charger and the house battery – the card only changes PwMngt's Charger command.",
     chargerSettings: "Charger settings",
     evSettings: "Shared EV settings",
@@ -6244,6 +6246,8 @@ const PWM_EV_TEXTS = {
     dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
     dailyOff: "Bil efterfyldes IKKE i nat – tryk for at skifte",
     dailyCarFull: "Bilen er fuld – intet at efterfylde i nat",
+    dailyNoCar: (limit, skipped) => `Når bilen tilsluttes, efterfyldes den til ${limit}${skipped ? " (ikke i nat)" : ""}`,
+    fullLower: "fuld",
     shadow: "Skygge: Node-RED styrer laderen og husbatteriet – kortet ændrer kun PwMngt's Charger command.",
     chargerSettings: "Laderens indstillinger",
     evSettings: "Fælles EV-indstillinger",
@@ -6281,7 +6285,8 @@ const PWM_EV_IDLE_W = 50;
 const PWM_EV_PHASE_ATTEMPTS = 3;
 // data/charger_data.py's STATE_NO_DEMAND and STATE_NO_CAR: no km bar.
 const PWM_EV_CAR_FULL_STATE = "No demand";
-const PWM_EV_NO_KM_STATES = [PWM_EV_CAR_FULL_STATE, "No car connected"];
+const PWM_EV_NO_CAR_STATE = "No car connected";
+const PWM_EV_NO_KM_STATES = [PWM_EV_CAR_FULL_STATE, PWM_EV_NO_CAR_STATE];
 const PWM_EV_SOLAR_COLOR = "#ffb300";
 const PWM_EV_GRID_COLOR = "#1e88e5";
 
@@ -6768,6 +6773,14 @@ class PwMEvCard extends HTMLElement {
     const charger = this._state("state");
     if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return this._div("daily-note", t.dailyCarFull);
     const skipped = skip.state === "on";
+    // No car: what happens when one is plugged in, with the same shortcut
+    // to the daily limit.
+    if (charger && charger.state === PWM_EV_NO_CAR_STATE) {
+      const target = daily.state === "Full" ? t.fullLower : t.km(daily.state);
+      const note = this._div("daily-note", t.dailyNoCar(target, skipped));
+      pwmLinkText(this, note, target, this._ids.daily, "text-link");
+      return note;
+    }
     const limit = daily.state === "Full" ? t.full : t.km(daily.state);
     const button = this._button(skipped ? t.dailyOff : t.dailyOn(limit),
       () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
