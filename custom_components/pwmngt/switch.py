@@ -46,7 +46,8 @@ TENANTS_COVER_DESCRIPTION = SwitchEntityDescription(
 
 
 # Issue #192 -- no Node-RED counterpart (#195 adds a selector in Node-RED
-# itself). Like Inverter control, a control rather than a setting.
+# itself). Like Inverter control, a control rather than a setting. Nothing
+# reads it yet: turning it on has no effect until #199 (Claus 2026-12-16).
 CHARGER_CONTROL_DESCRIPTION = SwitchEntityDescription(
     key="charger_control",
     name="Charger control",

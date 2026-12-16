@@ -849,14 +849,8 @@ class PwMChargerCard extends PwMngtBaseCard {
         icon: "mdi:battery",
         type: "sensor",
       },
-      chargerField(
-        charger,
-        "text",
-        "charger_identification",
-        "Charger identification (Easee serial number)",
-        "mdi:identifier",
-        { hideUnless: { device: "ev", key: `${charger}_type`, equals: "Easee" } }
-      ),
+      // "Charger identification (Easee serial number)" is left off: nothing
+      // reads it -- PwMngt finds the charger through its HA device (#192).
     ];
     super.setConfig(config);
   }
@@ -6120,8 +6114,9 @@ pwmDefine("pwm-battery-plan-card", PwMBatteryPlanCard);
  * and "skip the daily charge tonight". No settings on the card, only links
  * to the charger's and PwM EV's device pages.
  *
- * While "Charger control" (PwM EV) is off, Node-RED still runs the chargers
- * and the buttons only change PwMngt's own entities -- the card says so.
+ * For now Node-RED runs the chargers and locks the house battery, and the
+ * buttons only change PwMngt's own entities (Claus 2026-12-16) -- also with
+ * "Charger control" on, which does nothing until #199. The card says so.
  * ------------------------------------------------------------------------- */
 const PWM_EV_TEXTS = {
   en: {
@@ -6189,7 +6184,7 @@ const PWM_EV_TEXTS = {
     close: "Close",
     dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
     dailyOff: "Car NOT topped up tonight – tap to change",
-    shadow: "Shadow: Node-RED runs the charger – the buttons only change PwMngt's Charger command.",
+    shadow: "Shadow: Node-RED runs the charger and the house battery – the card only changes PwMngt's Charger command.",
     chargerSettings: "Charger settings",
     evSettings: "Shared EV settings",
     missing: "PwMngt's charger entities were not found – is the charger set up?",
@@ -6270,7 +6265,7 @@ const PWM_EV_TEXTS = {
     close: "Luk",
     dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
     dailyOff: "Bil efterfyldes IKKE i nat – tryk for at skifte",
-    shadow: "Skygge: Node-RED styrer laderen – knapperne ændrer kun PwMngt's Charger command.",
+    shadow: "Skygge: Node-RED styrer laderen og husbatteriet – kortet ændrer kun PwMngt's Charger command.",
     chargerSettings: "Laderens indstillinger",
     evSettings: "Fælles EV-indstillinger",
     missing: "PwMngt's lader-entities blev ikke fundet – er laderen sat op?",
@@ -6439,7 +6434,6 @@ class PwMEvCard extends HTMLElement {
       defer: find(charger, "select", "defer_surplus_charging"),
       daily: find(charger, "select", "daily_charge_limit"),
       skip: find(charger, "switch", "skip_daily_charge_tonight"),
-      control: find("ev", "switch", "charger_control"),
     };
     this._signature = undefined;
   }
@@ -6516,8 +6510,7 @@ class PwMEvCard extends HTMLElement {
     content.append(this._gauge(t, stale), this._chips(t));
     const reason = t.reasons[this._commandAttr("reason")];
     if (reason) content.appendChild(this._div("reason", reason));
-    const control = this._state("control");
-    if (!control || control.state !== "on") content.appendChild(this._div("shadow", t.shadow));
+    content.appendChild(this._div("shadow", t.shadow));
     const km = this._kmBar(t);
     if (km) content.appendChild(km);
     content.appendChild(this._actions(t));

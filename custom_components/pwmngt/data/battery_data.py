@@ -317,7 +317,11 @@ _CHARGER_STATE_ACTIVE_MANUAL = "Active - manual"
 # charge) or a charge started outside PwMngt without surplus -- the battery
 # is locked at once, like Node-RED's "Aktiv - manuel". A solar charge keeps
 # #33's lock after 80 s of discharge (Claus 2026-12-15).
-_READ_CHARGER_STATES = True
+# Off for now (Claus 2026-12-16): while Node-RED runs the chargers, only
+# what they actually do may lock the battery (#33's lock on the measured
+# charger power) -- an order on the charger card (#201) must have no effect.
+# Turned on again with PwMngt's own charger control (#199).
+_READ_CHARGER_STATES = False
 # Issue #33: how long a charger's power sensor may be unavailable/unknown
 # while the last known "car charging" is kept -- a Wallbox drops out for a
 # minute or two now and then, and each unlock/relock is an inverter write.

@@ -30,6 +30,10 @@ from .devices import CHARGERS, charger_device_info, hub_device_info
 
 LOGGER = logging.getLogger(__name__)
 
+# Set in a hidden-by-default entity's registry options once it has been
+# hidden (PwMngtText._hide_once_by_default()).
+_HIDDEN_BY_DEFAULT_MARK = "hidden_by_default_applied"
+
 # Shown once, under the main "PwM" hub device's "Configuration" tab --
 # not tied to a specific charger.
 PwM_CONFIG_TEXTS: list[PwMngtTextEntityDescription] = [
@@ -78,6 +82,9 @@ PwM_CHARGER_CONFIG_TEXTS: list[PwMngtTextEntityDescription] = [
         icon="mdi:ev-station",
         entity_category=EntityCategory.CONFIG,
         default_value="",
+        # Picked by name in the wizard -- a raw id typed by hand here only
+        # loses the charger (Claus 2026-12-16).
+        entity_registry_visible_default=False,
     ),
     # New (no Node-RED equivalent by this name -- Claus's flow read a
     # fixed entity_id, sensor.wallbox_portal_added_energy, hardcoded in
@@ -99,6 +106,8 @@ PwM_CHARGER_CONFIG_TEXTS: list[PwMngtTextEntityDescription] = [
         icon="mdi:ev-station",
         entity_category=EntityCategory.CONFIG,
         default_value="",
+        # Picked in the wizard, like charging_device_id.
+        entity_registry_visible_default=False,
     ),
 ]
 
@@ -164,7 +173,25 @@ class PwMngtText(TextEntity, RestoreEntity):
         last_state = await self.async_get_last_state()
         if last_state is not None and last_state.state not in ("unknown", "unavailable"):
             self._attr_native_value = last_state.state
+        self._hide_once_by_default()
         self._start_visibility_tracking()
+
+    def _hide_once_by_default(self) -> None:
+        """entity_registry_visible_default=False only hides an entity when
+        it is first registered -- one that already exists is hidden here,
+        once: a mark in the registry entry's own options keeps a user who
+        shows it again from having it hidden at the next start."""
+        if self.entity_description.entity_registry_visible_default:
+            return
+        registry = er.async_get(self.hass)
+        reg_entry = registry.async_get(self.entity_id)
+        if reg_entry is None or reg_entry.options.get(DOMAIN, {}).get(_HIDDEN_BY_DEFAULT_MARK):
+            return
+        if reg_entry.hidden_by is None:
+            registry.async_update_entity(self.entity_id, hidden_by=er.RegistryEntryHider.INTEGRATION)
+        registry.async_update_entity_options(
+            self.entity_id, DOMAIN, {**reg_entry.options.get(DOMAIN, {}), _HIDDEN_BY_DEFAULT_MARK: True}
+        )
 
     def _start_visibility_tracking(self) -> None:
         """Hide this entity unless its charger's type select matches.
