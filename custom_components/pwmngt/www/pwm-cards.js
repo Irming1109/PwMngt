@@ -6113,6 +6113,800 @@ class PwMBatteryPlanCard extends HTMLElement {
 
 pwmDefine("pwm-battery-plan-card", PwMBatteryPlanCard);
 
+/* ---------------------------------------------------------------------------
+ * Issue #201: the charger card. One charger's power, current, phases and km,
+ * what PwMngt's "Charger command" decides and why, and the orders --
+ * "Charge now" / "Charge tonight" (pwmngt.charge_car, #194), "Defer solar"
+ * and "skip the daily charge tonight". No settings on the card, only links
+ * to the charger's and PwM EV's device pages.
+ *
+ * While "Charger control" (PwM EV) is off, Node-RED still runs the chargers
+ * and the buttons only change PwMngt's own entities -- the card says so.
+ * ------------------------------------------------------------------------- */
+const PWM_EV_TEXTS = {
+  en: {
+    title: (n) => `Charger ${n}`,
+    idle: "idle",
+    phases: (n) => (n === 1 ? "1 phase" : `${n} phases`),
+    carPhases: (n) => `Car: ${n}-phase`,
+    phaseAttempts: (n, max) => `Phase attempt ${n}/${max}`,
+    kmCharged: (km) => `${km} km charged`,
+    kmRemaining: (km) => `${km} km to go`,
+    fillCar: "Until the car is full",
+    byMorning: "reached by 06:00",
+    deferredUntil: (time) => `⏸ Solar deferred to ${time}`,
+    modes: { pv: "☀ Solar", manual: "⚡ Charge now", tonight: "🌙 Tonight", daily: "📅 Daily", external: "🔌 External" },
+    states: {
+      "No car connected": "No car connected",
+      Inactive: "Ready",
+      Paused: "Paused",
+      "Active - solar": "Charging on solar",
+      "Active - manual": "Charging",
+      "No demand": "The car is full",
+      Unknown: "No data from the charger",
+    },
+    reasons: {
+      not_installed: "The charger is not set up",
+      no_car: "No car connected",
+      no_demand: "The car takes no more power",
+      deferred: "Solar charging is deferred",
+      price_above_max: "The price is outside the solar charging max price",
+      waiting_for_surplus: "Ready, waiting for a surplus",
+      waiting_for_priority: "Waiting – the other charger goes first",
+      start_surplus: "Starting on surplus power",
+      start_battery_full: "Starting – the house battery is full",
+      startup: "Starting up – adjusting for the first 10 min",
+      surplus: "Charging on surplus power",
+      unstable_sun: "Unstable sun – holding the current",
+      phase_down: "Switching to 1 phase",
+      phase_up: "Switching to 3 phases",
+      phase_retry: "Trying 3 phases again",
+      phase_switching: "Switching phases",
+      battery_below_buffer: "The house battery is below its buffer",
+      pv_share_too_low: "Too little solar power in the charge",
+      charger_offline_hold: "No data from the charger – waiting",
+      charger_offline: "No data from the charger",
+      stopped_recently: "Stopped – waits 10 min before a new start",
+      manual_charge: "Charge now is running",
+      tonight_charge: "Charge tonight is running",
+      daily_charge: "The daily charge is running",
+      external_charge: "A charge started outside PwMngt",
+      km_reached: "The ordered km are reached",
+      car_full: "The connected car is full",
+      order_reset: "The order was cancelled",
+      ordered_tonight: "Ordered for tonight – starts after midnight",
+    },
+    chargeNow: "Charge now",
+    chargeTonight: "Charge tonight",
+    defer: "Defer solar",
+    none: "–",
+    full: "Full",
+    km: (km) => `${km} km`,
+    deferOptions: { Inactive: "Off", "4 hours": "4 hours", "Until tomorrow": "Until midnight" },
+    start: "Start charging",
+    order: "Charge tonight",
+    cancel: "Cancel order",
+    close: "Close",
+    dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
+    dailyOff: "Car NOT topped up tonight – tap to change",
+    shadow: "Shadow: Node-RED runs the charger – the buttons only change PwMngt's Charger command.",
+    chargerSettings: "Charger settings",
+    evSettings: "Shared EV settings",
+    missing: "PwMngt's charger entities were not found – is the charger set up?",
+    failed: (message) => `Could not send: ${message}`,
+    editor: {
+      charger: "Charger",
+      title: "Title",
+      name: "Name under the gauge",
+      header_size: "Header size (px) - like the other cards",
+      scale: "Scale (%)",
+      text_size: "Text size (%)",
+      stale_minutes: "Mark the power after (min) without a new value - 0 = off",
+      general: "Card",
+    },
+  },
+  da: {
+    title: (n) => `Lader ${n}`,
+    idle: "hviler",
+    phases: (n) => (n === 1 ? "1 fase" : `${n} faser`),
+    carPhases: (n) => `Bil: ${n}-faset`,
+    phaseAttempts: (n, max) => `Faseforsøg ${n}/${max}`,
+    kmCharged: (km) => `${km} km ladet`,
+    kmRemaining: (km) => `mangler ${km} km`,
+    fillCar: "Til bilen er fuld",
+    byMorning: "nås kl. 06",
+    deferredUntil: (time) => `⏸ PV udskudt til ${time}`,
+    modes: { pv: "☀ PV", manual: "⚡ Lad nu", tonight: "🌙 I nat", daily: "📅 Daglig", external: "🔌 Ekstern" },
+    states: {
+      "No car connected": "Ingen bil tilsluttet",
+      Inactive: "Klar",
+      Paused: "Pause",
+      "Active - solar": "Lader på solstrøm",
+      "Active - manual": "Ladning i gang",
+      "No demand": "Bilen er fuld",
+      Unknown: "Mangler data fra ladeboksen",
+    },
+    reasons: {
+      not_installed: "Laderen er ikke sat op",
+      no_car: "Ingen bil tilsluttet",
+      no_demand: "Bilen tager ikke mere strøm",
+      deferred: "PV-ladning er udskudt",
+      price_above_max: "Prisen er uden for PV max pris",
+      waiting_for_surplus: "Automatik klar, venter på overskud",
+      waiting_for_priority: "Venter – den anden lader har forrang",
+      start_surplus: "Starter på overskudsstrøm",
+      start_battery_full: "Starter – husbatteriet er fuldt",
+      startup: "Opstart – justerer de første 10 min",
+      surplus: "Lader på overskudsstrøm",
+      unstable_sun: "Ustabil sol – holder strømmen",
+      phase_down: "Skifter til 1 fase",
+      phase_up: "Skifter til 3 faser",
+      phase_retry: "Prøver 3 faser igen",
+      phase_switching: "Faseskift i gang",
+      battery_below_buffer: "Husbatteriet er under bufferen",
+      pv_share_too_low: "For lidt solstrøm i ladningen",
+      charger_offline_hold: "Mangler data fra ladeboksen – venter",
+      charger_offline: "Mangler data fra ladeboksen",
+      stopped_recently: "Stoppet – venter 10 min før ny start",
+      manual_charge: "Lad nu er i gang",
+      tonight_charge: "Lad i nat er i gang",
+      daily_charge: "Daglig opladning er i gang",
+      external_charge: "Ladning startet uden for PwMngt",
+      km_reached: "De bestilte km er nået",
+      car_full: "Den tilsluttede bil er fuld",
+      order_reset: "Bestillingen er annulleret",
+      ordered_tonight: "Bestilt til i nat – starter efter midnat",
+    },
+    chargeNow: "Lad nu",
+    chargeTonight: "Lad i nat",
+    defer: "Udskyd PV",
+    none: "–",
+    full: "Fuld",
+    km: (km) => `${km} km`,
+    deferOptions: { Inactive: "Fra", "4 hours": "4 timer", "Until tomorrow": "Til midnat" },
+    start: "Start ladning",
+    order: "Bestil til i nat",
+    cancel: "Annullér bestilling",
+    close: "Luk",
+    dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
+    dailyOff: "Bil efterfyldes IKKE i nat – tryk for at skifte",
+    shadow: "Skygge: Node-RED styrer laderen – knapperne ændrer kun PwMngt's Charger command.",
+    chargerSettings: "Laderens indstillinger",
+    evSettings: "Fælles EV-indstillinger",
+    missing: "PwMngt's lader-entities blev ikke fundet – er laderen sat op?",
+    failed: (message) => `Kunne ikke sende: ${message}`,
+    editor: {
+      charger: "Lader",
+      title: "Titel",
+      name: "Navn under måleren",
+      header_size: "Overskriftens størrelse (px) - som de andre kort",
+      scale: "Skala (%)",
+      text_size: "Tekststørrelse (%)",
+      stale_minutes: "Markér effekten efter (min) uden ny værdi - 0 = fra",
+      general: "Kort",
+    },
+  },
+};
+
+function pwmEvTexts(hass) {
+  return PWM_EV_TEXTS[String(pwmLanguage(hass)).split("-")[0]] || PWM_EV_TEXTS.en;
+}
+
+// The slider (Claus 2026-12-16): 10-490 km in steps of 10, and its top step
+// (500) is "Full" -- sent as full, not as km (services.py's 10-490).
+const PWM_EV_SLIDER_MIN = 10;
+const PWM_EV_SLIDER_FULL = 500;
+const PWM_EV_SLIDER_STEP = 10;
+const PWM_EV_DEFAULT_KM = 50;
+const PWM_EV_QUICK_KM = [50, 100, 200];
+// data/charger_data.py: 230 V per phase, at most 16 A (CHARGER_MAX_CURRENT_A).
+const PWM_EV_VOLT = 230;
+const PWM_EV_MAX_A = 16;
+const PWM_EV_IDLE_W = 50;
+// data/charger_command.py's PHASE_MAX_ATTEMPTS.
+const PWM_EV_PHASE_ATTEMPTS = 3;
+const PWM_EV_SOLAR_COLOR = "#ffb300";
+const PWM_EV_GRID_COLOR = "#1e88e5";
+
+const PWM_EV_CARD_STYLE = `
+  ha-card { padding: 12px 12px 14px; overflow: hidden; }
+  .header { display:flex; flex-wrap:wrap; align-items:flex-start; gap:4px 12px; padding:0 4px 4px;
+            font-size:1.25em; font-weight:500; color:var(--primary-text-color); }
+  .header:empty, .header.empty { display:none; }
+  .content { margin: 0 auto; font-size: calc(14px * var(--ts, 1)); color: var(--primary-text-color); }
+  svg { width: 100%; max-width: 260px; display: block; margin: auto; }
+  .live { animation: pwm-pulse 1.8s ease-in-out infinite; }
+  @keyframes pwm-pulse {
+    0%, 100% { opacity: 0.45; filter: none; }
+    50% { opacity: 1; filter: drop-shadow(0 0 4px currentColor) brightness(1.15); }
+  }
+  .stale-power { opacity: .55; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; margin-top:4px; }
+  .chip { padding:4px 10px; border-radius:999px; font-size:.85em; white-space:nowrap;
+          background: var(--secondary-background-color); }
+  .chip.solar { background: rgba(255, 179, 0, 0.18); }
+  .chip.net { background: rgba(30, 136, 229, 0.18); }
+  .chip.warn { background: rgba(229, 57, 53, 0.15); }
+  .reason { margin-top:8px; text-align:center; font-size:.9em; color: var(--secondary-text-color); }
+  .shadow { margin-top:8px; padding:6px 10px; border-radius:8px; font-size:.8em; text-align:center;
+            color: var(--secondary-text-color); border:1px dashed var(--divider-color); }
+  .km { margin-top:12px; }
+  .km-label { display:flex; justify-content:space-between; gap:8px; font-size:.9em; margin-bottom:4px; }
+  .km-bar { height:10px; border-radius:5px; background: var(--divider-color); overflow:hidden; }
+  .km-fill { height:100%; border-radius:5px; background: var(--pwm-ev-color, ${PWM_EV_GRID_COLOR}); }
+  .km-fill.full { width:100%; opacity:.35; }
+  .km-note { font-size:.8em; color: var(--secondary-text-color); text-align:right; margin-top:2px; }
+  .actions { display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin-top:12px; }
+  button { font: inherit; color: var(--primary-text-color); cursor: pointer; border-radius: 8px;
+           border: 1px solid var(--divider-color); background: var(--secondary-background-color); }
+  button:hover { border-color: var(--primary-color); }
+  .actions button { padding:8px 4px; display:flex; flex-direction:column; align-items:center; gap:2px; }
+  .actions button .sub { font-size:.8em; color: var(--secondary-text-color); }
+  .actions button.active { border-color: var(--primary-color);
+           background: color-mix(in srgb, var(--primary-color) 12%, var(--secondary-background-color)); }
+  .actions button.open { border-color: var(--primary-color); }
+  .panel { border-top:1px solid var(--divider-color); margin-top:10px; padding-top:10px; }
+  .row { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+  .row input[type="range"] { flex:1; min-width:0; accent-color: var(--primary-color); }
+  .row button { font-size:18px; width:40px; height:40px; flex:none; }
+  .value { min-width:76px; text-align:right; font-size:1.4em; font-weight:500; }
+  .grid { display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin-bottom:8px; }
+  .grid button, .buttons button { padding:10px 6px; }
+  .grid button.active { border-color: var(--primary-color); }
+  .buttons { display:flex; gap:8px; }
+  .buttons button { flex:1; }
+  .buttons button.primary { flex:2; background: var(--primary-color); color: var(--text-primary-color, #fff);
+           border-color: var(--primary-color); }
+  .daily { width:100%; margin-top:8px; padding:10px 8px; }
+  .daily.off { border-color: var(--warning-color, #ffa600); }
+  .links { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px; margin-top:12px; font-size:.85em; }
+  .links a { color: var(--primary-color); text-decoration:none; cursor:pointer;
+             display:inline-flex; align-items:center; gap:4px; }
+  .links ha-icon { --mdc-icon-size:16px; }
+  .pwm-warning { color: var(--error-color); font-size: 13px; margin-top: 6px; }
+`;
+
+class PwMEvCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    // Like pwm-power-flow-card (issue #115): the shadow root's children are
+    // created once -- card-mod puts its own <card-mod> element in here, and
+    // a rebuild only redraws .content.
+    this.shadowRoot.innerHTML = `
+      <style>${PWM_EV_CARD_STYLE}${PWM_STALE_STYLE}${PWM_HEADER_STATES_STYLE}</style>
+      <ha-card>
+        <div class="header"><span class="title"></span><div class="pwm-hs"></div></div>
+        <div class="content"></div>
+        <div class="pwm-stale" style="display:none"></div>
+      </ha-card>`;
+    // Which panel is open ("now" | "tonight" | "defer") and the slider's value.
+    this._panel = null;
+    this._value = PWM_EV_DEFAULT_KM;
+  }
+
+  setConfig(config) {
+    this._config = { charger: "charger1", ...(config || {}) };
+    this._signature = undefined;
+    this._resolvedEntities = undefined;
+  }
+
+  static getStubConfig() {
+    return { charger: "charger1" };
+  }
+
+  static getConfigElement() {
+    return document.createElement("pwm-ev-card-editor");
+  }
+
+  getCardSize() {
+    return 7;
+  }
+
+  // Issue #145: a sensor that stands still sends no update, so look again now and then.
+  connectedCallback() {
+    clearInterval(this._staleTimer);
+    this._staleTimer = setInterval(() => {
+      if (!this._hass) return;
+      this._signature = undefined;
+      this._update();
+    }, PWM_STALE_RECHECK_MS);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._staleTimer);
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._resolveEntityIds();
+    this._update();
+  }
+
+  _resolveEntityIds() {
+    if (this._resolvedEntities === this._hass.entities && this._resolvedDevices === this._hass.devices) return;
+    this._resolvedEntities = this._hass.entities;
+    this._resolvedDevices = this._hass.devices;
+    const charger = this._config.charger;
+    const find = (device, domain, key) => pwmFindEntityId(this._hass, device, domain, key);
+    this._ids = {
+      state: find(charger, "sensor", "state"),
+      power: find(charger, "sensor", "power"),
+      current: find(charger, "sensor", "current"),
+      km: find(charger, "sensor", "km_charged"),
+      phases: find(charger, "sensor", "charging_phases"),
+      command: find(charger, "sensor", "charger_command"),
+      defer: find(charger, "select", "defer_surplus_charging"),
+      daily: find(charger, "select", "daily_charge_limit"),
+      skip: find(charger, "switch", "skip_daily_charge_tonight"),
+      control: find("ev", "switch", "charger_control"),
+    };
+    this._signature = undefined;
+  }
+
+  _state(name) {
+    const entityId = this._ids && this._ids[name];
+    return entityId ? this._hass.states[entityId] : undefined;
+  }
+
+  _number(name) {
+    const state = this._state(name);
+    const value = state ? Number(state.state) : NaN;
+    return state && state.state !== "" ? value : NaN;
+  }
+
+  _commandAttr(name) {
+    const command = this._state("command");
+    return command ? command.attributes[name] : undefined;
+  }
+
+  _staleLines() {
+    return pwmStaleLinesFor(this._hass, [this._ids.power], pwmStaleMinutes(this._config));
+  }
+
+  _update() {
+    const t = pwmEvTexts(this._hass);
+    const card = this.shadowRoot.querySelector("ha-card");
+    const header = this.shadowRoot.querySelector(".header");
+    const title = header.querySelector(".title");
+    title.textContent = this._config.title || "";
+    // The header and text sizes as in pwm-power-flow-card (issue #120).
+    const headerSize = Number(this._config.header_size);
+    header.style.fontSize = headerSize > 0 ? `${headerSize}px` : "";
+    header.style.fontWeight = headerSize > 0 ? "400" : "";
+    card.style.setProperty("--ts", String(Math.max(50, Math.min(200, Number(this._config.text_size) || 100)) / 100));
+    // Issue #180: numbers in the header.
+    const states = header.querySelector(".pwm-hs");
+    pwmRenderHeaderStates(states, this._hass, this._config.header_entities,
+      (entity) => (entity === this._ids.power ? this._color() : ""));
+    header.classList.toggle("empty", !this._config.title && states.childElementCount === 0);
+    const lines = this._staleLines();
+    pwmShowStaleLines(this.shadowRoot.querySelector(".pwm-stale"), lines);
+
+    // An open slider is not rebuilt under the user's finger -- the
+    // numbers catch up when it closes.
+    if (this._panel === "now" || this._panel === "tonight") return;
+    const signature = [
+      ...Object.keys(this._ids).map((name) => {
+        const state = this._state(name);
+        return state ? `${state.state}|${JSON.stringify(state.attributes)}` : "-";
+      }),
+      this._panel, this._error, pwmLanguage(this._hass), JSON.stringify(this._config), ...lines,
+    ].join("#");
+    if (signature === this._signature) return;
+    this._signature = signature;
+    this._render(t, lines.length > 0);
+  }
+
+  /** Solar yellow for a solar charge, blue for any other (grid) charge. */
+  _color() {
+    return this._commandAttr("mode") === "pv" ? PWM_EV_SOLAR_COLOR : PWM_EV_GRID_COLOR;
+  }
+
+  _render(t, stale) {
+    const content = this.shadowRoot.querySelector(".content");
+    const scale = Math.max(50, Math.min(100, Number(this._config.scale) || 100));
+    content.style.width = `${scale}%`;
+    content.style.setProperty("--pwm-ev-color", this._color());
+    content.innerHTML = "";
+    if (!this._state("command") || !this._state("state")) {
+      content.insertAdjacentHTML("beforeend", `<div class="pwm-warning">${t.missing}</div>`);
+      return;
+    }
+    content.append(this._gauge(t, stale), this._chips(t));
+    const reason = t.reasons[this._commandAttr("reason")];
+    if (reason) content.appendChild(this._div("reason", reason));
+    const control = this._state("control");
+    if (!control || control.state !== "on") content.appendChild(this._div("shadow", t.shadow));
+    const km = this._kmBar(t);
+    if (km) content.appendChild(km);
+    content.appendChild(this._actions(t));
+    if (this._panel === "now" || this._panel === "tonight") content.appendChild(this._orderPanel(t));
+    if (this._panel === "defer") content.appendChild(this._deferPanel(t));
+    const daily = this._dailyButton(t);
+    if (daily) content.appendChild(daily);
+    if (this._error) content.appendChild(this._div("pwm-warning", t.failed(this._error)));
+    content.appendChild(this._links(t));
+  }
+
+  _div(className, text) {
+    const div = document.createElement("div");
+    div.className = className;
+    div.textContent = text;
+    return div;
+  }
+
+  _button(content, onClick, className) {
+    const button = document.createElement("button");
+    if (className) button.className = className;
+    if (content instanceof Node) button.appendChild(content);
+    else button.textContent = content;
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
+  /** The ring: power out of what the car can take (16 A on its phases). */
+  _gauge(t, stale) {
+    const power = Math.max(0, this._number("power") || 0);
+    const charging = power > PWM_EV_IDLE_W;
+    const carPhases = Number(this._commandAttr("car_phases")) || 3;
+    const max = PWM_EV_VOLT * PWM_EV_MAX_A * carPhases;
+    const share = Math.min(100, (power / max) * 100);
+    const color = this._color();
+    const current = this._number("current");
+    const phases = Number(this._number("phases"));
+    const details = [];
+    if (charging && Number.isFinite(current)) details.push(`${Math.round(current)} A`);
+    if (charging && phases > 0) details.push(t.phases(phases));
+    const name = this._config.name || t.title(String(this._config.charger).replace("charger", ""));
+    // The phases the car charges on (measured, #192) as L1/L2/L3 in the
+    // phase load card's colours.
+    const bars = PWM_PHASES.map((phase, i) => {
+      const lit = charging && phases > i;
+      return `<rect x="${76 + i * 18}" y="124" width="12" height="5" rx="2.5"
+        fill="${lit ? phase.color : "var(--divider-color)"}"><title>${phase.name}</title></rect>`;
+    }).join("");
+    const wrap = document.createElement("div");
+    wrap.innerHTML = `
+      <svg viewBox="0 0 200 175">
+        ${pwmRingSegment(0, 100, "var(--divider-color)", "", "round")}
+        ${pwmRingSegment(0, share, color, charging ? "live" : "")}
+        <text x="100" y="92" text-anchor="middle" font-size="36" font-weight="600" class="${stale ? "stale-power" : ""}"
+          fill="var(--primary-text-color)">${charging ? pwmFormatKw(power) : "0"}<tspan font-size="16"> kW</tspan></text>
+        <text x="100" y="114" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${
+          details.length ? details.join(" · ") : t.idle}</text>
+        ${bars}
+        <text x="100" y="170" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${pwmEscape(name)}</text>
+      </svg>`;
+    return wrap;
+  }
+
+  _chips(t) {
+    const chips = document.createElement("div");
+    chips.className = "chips";
+    const add = (cls, text) => chips.appendChild(this._div(`chip ${cls}`, text));
+    const command = this._state("command");
+    const mode = this._commandAttr("mode");
+    if (command.state === "charge" && t.modes[mode]) add(mode === "pv" ? "solar" : "net", t.modes[mode]);
+    const state = this._state("state");
+    if (state && t.states[state.state]) add("", t.states[state.state]);
+    const km = this._number("km");
+    if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km))}`);
+    const carPhases = Number(this._commandAttr("car_phases"));
+    if (carPhases > 0 && carPhases < 3) add("warn", t.carPhases(carPhases));
+    const attempts = Number(this._commandAttr("phase_attempts"));
+    if (attempts > 0) add("warn", t.phaseAttempts(attempts, PWM_EV_PHASE_ATTEMPTS));
+    const until = this._commandAttr("deferred_until");
+    if (until) add("", t.deferredUntil(this._time(until)));
+    return chips;
+  }
+
+  _time(iso) {
+    return new Date(iso).toLocaleTimeString(pwmLanguage(this._hass), { hour: "2-digit", minute: "2-digit" });
+  }
+
+  /** Km charged against what is still missing -- an order or the daily charge. */
+  _kmBar(t) {
+    const mode = this._commandAttr("mode");
+    const ordering = this._state("command").state === "charge" && ["manual", "tonight", "daily"].includes(mode);
+    const full = ordering && this._orderFull(mode);
+    const charged = Math.max(0, Math.round(this._number("km") || 0));
+    const remaining = Number(this._commandAttr("km_remaining"));
+    if (!full && !(remaining > 0)) return null;
+    const box = document.createElement("div");
+    box.className = "km";
+    const label = document.createElement("div");
+    label.className = "km-label";
+    label.append(
+      this._div("", t.kmCharged(charged)),
+      this._div("", full ? t.fillCar : t.kmRemaining(Math.round(remaining)))
+    );
+    const bar = document.createElement("div");
+    bar.className = "km-bar";
+    const fill = document.createElement("div");
+    fill.className = full ? "km-fill full" : "km-fill";
+    if (!full) fill.style.width = `${Math.min(100, (charged / (charged + remaining)) * 100)}%`;
+    bar.appendChild(fill);
+    box.append(label, bar);
+    const daily = this._state("daily");
+    if (mode === "daily" || (!ordering && daily && daily.state !== "None")) box.appendChild(this._div("km-note", t.byMorning));
+    return box;
+  }
+
+  _orderFull(mode) {
+    if (mode === "manual") return Boolean(this._commandAttr("charge_now_full"));
+    if (mode === "tonight") return Boolean(this._commandAttr("charge_tonight_full"));
+    if (mode === "daily") {
+      const daily = this._state("daily");
+      return Boolean(daily && daily.state === "Full");
+    }
+    return false;
+  }
+
+  /** The order of one kind as {km, full}, or null. */
+  _order(when) {
+    const prefix = when === "now" ? "charge_now" : "charge_tonight";
+    const full = Boolean(this._commandAttr(`${prefix}_full`));
+    const km = Number(this._commandAttr(`${prefix}_km`));
+    if (full) return { km: null, full: true };
+    return km > 0 ? { km, full: false } : null;
+  }
+
+  _orderText(t, order) {
+    if (!order) return t.none;
+    return order.full ? t.full : t.km(order.km);
+  }
+
+  _actions(t) {
+    const row = document.createElement("div");
+    row.className = "actions";
+    const tile = (label, sub, panel, active) => {
+      const inner = document.createDocumentFragment();
+      inner.append(this._div("", label), this._div("sub", sub));
+      const classes = [active ? "active" : "", this._panel === panel ? "open" : ""].join(" ").trim();
+      return this._button(inner, () => this._toggle(panel), classes);
+    };
+    const now = this._order("now");
+    const tonight = this._order("tonight");
+    const defer = this._state("defer");
+    const deferOn = defer && defer.state !== "Inactive";
+    row.append(
+      tile(t.chargeNow, this._orderText(t, now), "now", Boolean(now)),
+      tile(t.chargeTonight, this._orderText(t, tonight), "tonight", Boolean(tonight)),
+      tile(t.defer, defer ? t.deferOptions[defer.state] || defer.state : t.none, "defer", deferOn)
+    );
+    return row;
+  }
+
+  _toggle(panel) {
+    if (this._panel === panel) {
+      this._close();
+      return;
+    }
+    this._panel = panel;
+    this._error = undefined;
+    if (panel === "now" || panel === "tonight") {
+      const order = this._order(panel);
+      this._value = order ? (order.full ? PWM_EV_SLIDER_FULL : order.km) : PWM_EV_DEFAULT_KM;
+    }
+    this._signature = undefined;
+    this._render(pwmEvTexts(this._hass), this._staleLines().length > 0);
+  }
+
+  _close() {
+    this._panel = null;
+    this._signature = undefined;
+    this._update();
+  }
+
+  /**
+   * Like the battery card's night editor (#105): - / slider / + in steps
+   * of 10 km, from 10 to 490 km, and its top step is "Full" (Claus
+   * 2026-12-16). Shortcuts, then start/order, cancel and close.
+   */
+  _orderPanel(t) {
+    const when = this._panel;
+    const clamp = (value) =>
+      Math.min(PWM_EV_SLIDER_FULL, Math.max(PWM_EV_SLIDER_MIN, Math.round(value / PWM_EV_SLIDER_STEP) * PWM_EV_SLIDER_STEP));
+    const label = (value) => (value >= PWM_EV_SLIDER_FULL ? t.full : t.km(value));
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    const row = document.createElement("div");
+    row.className = "row";
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = String(PWM_EV_SLIDER_MIN);
+    slider.max = String(PWM_EV_SLIDER_FULL);
+    slider.step = String(PWM_EV_SLIDER_STEP);
+    const shown = this._div("value", "");
+    const update = (next) => {
+      this._value = clamp(next);
+      slider.value = String(this._value);
+      shown.textContent = label(this._value);
+    };
+    slider.addEventListener("input", () => update(Number(slider.value)));
+    row.append(
+      this._button("−", () => update(this._value - PWM_EV_SLIDER_STEP)),
+      slider,
+      this._button("+", () => update(this._value + PWM_EV_SLIDER_STEP)),
+      shown
+    );
+    update(this._value);
+
+    const quick = document.createElement("div");
+    quick.className = "grid";
+    for (const km of PWM_EV_QUICK_KM) quick.appendChild(this._button(t.km(km), () => update(km)));
+
+    const buttons = document.createElement("div");
+    buttons.className = "buttons";
+    const send = () => {
+      const full = this._value >= PWM_EV_SLIDER_FULL;
+      const data = { charger: this._config.charger, when, full };
+      if (!full) data.km = this._value;
+      this._call("charge_car", data);
+    };
+    buttons.appendChild(this._button(when === "now" ? t.start : t.order, send, "primary"));
+    if (this._order(when)) {
+      buttons.appendChild(this._button(t.cancel, () =>
+        this._call("reset_car_charge", { charger: this._config.charger, when })));
+    }
+    buttons.appendChild(this._button(t.close, () => this._close()));
+    panel.append(row, quick, buttons);
+    return panel;
+  }
+
+  _deferPanel(t) {
+    const defer = this._state("defer");
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (const [option, text] of Object.entries(t.deferOptions)) {
+      grid.appendChild(this._button(text, () => {
+        this._panel = null;
+        this._callHa("select", "select_option", { entity_id: this._ids.defer, option });
+      }, defer && defer.state === option ? "active" : ""));
+    }
+    panel.appendChild(grid);
+    return panel;
+  }
+
+  /** Node-RED's "Bil efterfyldes i nat / IKKE i nat" -- only with a daily charge. */
+  _dailyButton(t) {
+    const daily = this._state("daily");
+    const skip = this._state("skip");
+    if (!daily || !skip || daily.state === "None") return null;
+    const skipped = skip.state === "on";
+    const limit = daily.state === "Full" ? t.full : t.km(daily.state);
+    return this._button(skipped ? t.dailyOff : t.dailyOn(limit),
+      () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
+      skipped ? "daily off" : "daily");
+  }
+
+  /** The charger's and PwM EV's device pages, like "All settings" (#143). */
+  _links(t) {
+    const links = document.createElement("div");
+    links.className = "links";
+    for (const [device, text] of [[this._config.charger, t.chargerSettings], ["ev", t.evSettings]]) {
+      const deviceId = pwmFindDeviceId(this._hass, device);
+      if (!deviceId) continue;
+      const link = document.createElement("a");
+      const path = `/config/devices/device/${deviceId}`;
+      link.href = path;
+      link.innerHTML = `<ha-icon icon="mdi:cog"></ha-icon>`;
+      link.appendChild(document.createTextNode(text));
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        pwmNavigate(path);
+      });
+      links.appendChild(link);
+    }
+    return links;
+  }
+
+  _call(service, data) {
+    this._panel = null;
+    this._callHa(PWM_DOMAIN, service, data);
+  }
+
+  _callHa(domain, service, data) {
+    this._error = undefined;
+    Promise.resolve(this._hass.callService(domain, service, data))
+      .catch((err) => {
+        this._error = (err && err.message) || String(err);
+      })
+      .finally(() => {
+        this._signature = undefined;
+        this._update();
+      });
+    this._signature = undefined;
+    this._update();
+  }
+}
+pwmDefine("pwm-ev-card", PwMEvCard);
+
+/** Card names are the user's own -- shown as text in the SVG, so escaped. */
+function pwmEscape(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+/**
+ * pwm-ev-card's editor: the card's own fields and the header numbers
+ * (#180) -- the power flow editor's ha-form helpers, its own fields.
+ */
+class PwMEvCardEditor extends PwMPowerFlowCardEditor {
+  setConfig(config) {
+    const json = pwmFlowStableJson(config);
+    if (json === this._lastJson) return; // our own change -- re-rendering would steal focus
+    this._config = JSON.parse(JSON.stringify(config || {}));
+    this._lastJson = json;
+    this._render();
+  }
+
+  _chargerOptions() {
+    const ids = Object.values((this._hass && this._hass.devices) || {})
+      .map((d) => pwmIdentifier(d))
+      .filter((identifier) => /^charger\d+$/.test(String(identifier)))
+      .sort();
+    return ids.length ? ids : ["charger1", "charger2"];
+  }
+
+  _render() {
+    if (!this._config || !this.isConnected) return;
+    const c = this._config;
+    const t = pwmEvTexts(this._hass);
+    this.innerHTML = `
+      <style>
+        .pwm-flow-sect { margin-bottom: 18px; }
+        .pwm-flow-sect h3 { margin: 0 0 8px; font-size: 1.05em; }
+        .pwm-flow-dev { border: 1px solid var(--divider-color); border-radius: 10px; padding: 10px; margin-bottom: 10px; }
+        .pwm-flow-dev-head { display:flex; align-items:center; gap:6px; margin-bottom:6px; font-weight:600; }
+        .pwm-flow-dev-head span { flex:1; }
+        .pwm-flow-btn { background:none; border:1px solid var(--divider-color); border-radius:6px;
+                        color:var(--primary-text-color); cursor:pointer; padding:2px 8px; font-size:14px; }
+        .pwm-flow-add { width:100%; padding:8px; background:var(--primary-color); color:var(--text-primary-color);
+                        border:none; border-radius:8px; cursor:pointer; font-size:14px; }
+      </style>
+      <div class="pwm-flow-sect"><h3></h3><div id="g"></div></div>
+      <div class="pwm-flow-sect" id="hs"></div>`;
+    this.querySelector("h3").textContent = t.editor.general;
+    const keys = ["charger", "title", "name", "header_size", "scale", "text_size", "stale_minutes"];
+    const schema = [
+      { name: "charger", selector: { select: { mode: "dropdown", options: this._chargerOptions() } } },
+      { type: "grid", name: "", schema: [
+        { name: "title", selector: { text: {} } },
+        { name: "name", selector: { text: {} } },
+        { name: "header_size", selector: { number: { min: 10, max: 40, mode: "box", unit_of_measurement: "px" } } },
+        { name: "stale_minutes", selector: { number: { min: 0, max: 120, mode: "box", unit_of_measurement: "min" } } },
+        { name: "scale", selector: { number: { min: 50, max: 100, step: 1, mode: "slider" } } },
+        { name: "text_size", selector: { number: { min: 50, max: 200, step: 5, mode: "slider" } } },
+      ] },
+    ];
+    this._form(this.querySelector("#g"), schema,
+      { charger: c.charger || "charger1", title: c.title, name: c.name, header_size: c.header_size,
+        scale: c.scale || 100, text_size: c.text_size || 100, stale_minutes: pwmStaleMinutes(c) },
+      t.editor,
+      (v) => {
+        keys.forEach((key) => {
+          if (v[key] === undefined || v[key] === "") delete c[key]; else c[key] = v[key];
+        });
+        // Leave the defaults out of the YAML.
+        if (Number(c.scale) >= 100) delete c.scale;
+        if (Number(c.text_size) === 100) delete c.text_size;
+        if (Number(c.stale_minutes) === PWM_STALE_DEFAULT_MINUTES) delete c.stale_minutes;
+        this._fire();
+      });
+    pwmHeaderStatesEditor(this.querySelector("#hs"), this._hass, c.header_entities,
+      (container, s, data, labels, onChange) => this._form(container, s, data, labels, onChange),
+      (list) => {
+        if (list.length) c.header_entities = list; else delete c.header_entities;
+        this._fire();
+      },
+      () => this._render());
+  }
+}
+pwmDefine("pwm-ev-card-editor", PwMEvCardEditor);
+
 // Register with Home Assistant's card picker so all three card types show
 // up there with a name/description, instead of only being addable by
 // typing their `type:` manually in YAML.
@@ -6157,6 +6951,11 @@ const PWM_CUSTOM_CARDS = [
     type: "pwm-battery-plan-card",
     name: "PwM Battery plan",
     description: "The battery's min SoC rules hour by hour, today and tonight: SoC, min SoC, the plan, the target and what may be used.",
+  },
+  {
+    type: "pwm-ev-card",
+    name: "PwM EV charger",
+    description: "One charger: power, phases and km, what PwMngt decides and why, and Charge now / Charge tonight / Defer solar.",
   },
   {
     type: "pwm-power-flow-card",

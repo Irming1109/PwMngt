@@ -58,8 +58,9 @@ _CHARGE_NOW_SCHEMA = vol.Schema(
     }
 )
 
-# Issue #194: "Charge now" / "Charge tonight" for a car -- km (10-490, the
-# card's slider) or full (until the car stops), and their reset.
+# Issue #194: "Charge now" / "Charge tonight" for a car -- km (10-490 in
+# steps of 10) or full (until the car stops), and their reset. The charger
+# card's slider (#201) goes on to 500, which it sends as full.
 SERVICE_CHARGE_CAR = "charge_car"
 SERVICE_RESET_CAR_CHARGE = "reset_car_charge"
 ATTR_CHARGER = "charger"
