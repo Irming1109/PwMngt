@@ -6429,7 +6429,7 @@ const PWM_EV_CARD_STYLE = `
   .daily { width:100%; margin-top:8px; padding:10px 8px; }
   .daily.off { border-color: var(--warning-color, #ffa600); }
   .text-link { color: var(--primary-color); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
-  tspan.efficiency-link { fill: var(--primary-color); cursor: pointer; text-decoration: underline dotted; }
+  text.efficiency-link { fill: var(--primary-color); cursor: pointer; }
   .daily-note { margin-top:8px; text-align:center; font-size:.9em; color: var(--pwm-ev-note, var(--secondary-text-color)); }
   .links { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px; margin-top:12px; font-size:.85em; }
   .links a { color: var(--primary-color); text-decoration:none; cursor:pointer;
@@ -6672,7 +6672,7 @@ class PwMEvCard extends HTMLElement {
     }).join("");
     const wrap = document.createElement("div");
     wrap.innerHTML = `
-      <svg viewBox="0 0 200 175">
+      <svg viewBox="0 0 200 ${efficiency ? 190 : 175}">
         ${pwmRingSegment(0, 100, "var(--divider-color)", "", "round")}
         ${pwmRingSegment(0, share, color, charging ? "live" : "")}
         <text x="100" y="92" text-anchor="middle" font-size="36" font-weight="600" class="${stale ? "stale-power" : ""}"
@@ -6680,11 +6680,13 @@ class PwMEvCard extends HTMLElement {
         <text x="100" y="114" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${
           details.length ? details.join(" · ") : t.idle}</text>
         ${bars}
-        <text x="100" y="170" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${pwmEscape(name)}${
-          efficiency ? ` · <tspan class="efficiency-link" role="link" tabindex="0">${pwmEscape(efficiency)}</tspan>` : ""}</text>
+        <text x="100" y="170" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${pwmEscape(name)}</text>
+        ${efficiency ? `<text x="100" y="187" text-anchor="middle" font-size="11" class="efficiency-link"
+          role="link" tabindex="0">${pwmEscape(efficiency)}</text>` : ""}
       </svg>`;
-    // The car's km per kWh -- every km on the card is kWh times this --
-    // opens its setting, like the daily limit's link (Claus 2026-12-16).
+    // The car's km per kWh on its own line under the name -- every km on
+    // the card is kWh times this -- opens its setting, like the daily
+    // limit's link (Claus 2026-12-16).
     const link = wrap.querySelector(".efficiency-link");
     if (link) {
       const open = (event) => {
