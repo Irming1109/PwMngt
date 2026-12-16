@@ -6184,6 +6184,7 @@ const PWM_EV_TEXTS = {
     close: "Close",
     dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
     dailyOff: "Car NOT topped up tonight – tap to change",
+    dailyCarFull: "The car is full – nothing to top up tonight",
     shadow: "Shadow: Node-RED runs the charger and the house battery – the card only changes PwMngt's Charger command.",
     chargerSettings: "Charger settings",
     evSettings: "Shared EV settings",
@@ -6265,6 +6266,7 @@ const PWM_EV_TEXTS = {
     close: "Luk",
     dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
     dailyOff: "Bil efterfyldes IKKE i nat – tryk for at skifte",
+    dailyCarFull: "Bilen er fuld – intet at efterfylde i nat",
     shadow: "Skygge: Node-RED styrer laderen og husbatteriet – kortet ændrer kun PwMngt's Charger command.",
     chargerSettings: "Laderens indstillinger",
     evSettings: "Fælles EV-indstillinger",
@@ -6300,6 +6302,9 @@ const PWM_EV_MAX_A = 16;
 const PWM_EV_IDLE_W = 50;
 // data/charger_command.py's PHASE_MAX_ATTEMPTS.
 const PWM_EV_PHASE_ATTEMPTS = 3;
+// data/charger_data.py's STATE_NO_DEMAND and STATE_NO_CAR: no km bar.
+const PWM_EV_CAR_FULL_STATE = "No demand";
+const PWM_EV_NO_KM_STATES = [PWM_EV_CAR_FULL_STATE, "No car connected"];
 const PWM_EV_SOLAR_COLOR = "#ffb300";
 const PWM_EV_GRID_COLOR = "#1e88e5";
 
@@ -6348,12 +6353,14 @@ const PWM_EV_CARD_STYLE = `
   .grid { display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin-bottom:8px; }
   .grid button, .buttons button { padding:10px 6px; }
   .grid button.active { border-color: var(--primary-color); }
+  .grid.quick { grid-template-columns: repeat(4, 1fr); }
   .buttons { display:flex; gap:8px; }
   .buttons button { flex:1; }
   .buttons button.primary { flex:2; background: var(--primary-color); color: var(--text-primary-color, #fff);
            border-color: var(--primary-color); }
   .daily { width:100%; margin-top:8px; padding:10px 8px; }
   .daily.off { border-color: var(--warning-color, #ffa600); }
+  .daily-note { margin-top:8px; text-align:center; font-size:.9em; color: var(--secondary-text-color); }
   .links { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px; margin-top:12px; font-size:.85em; }
   .links a { color: var(--primary-color); text-decoration:none; cursor:pointer;
              display:inline-flex; align-items:center; gap:4px; }
@@ -6507,9 +6514,12 @@ class PwMEvCard extends HTMLElement {
       content.insertAdjacentHTML("beforeend", `<div class="pwm-warning">${t.missing}</div>`);
       return;
     }
-    content.append(this._gauge(t, stale), this._chips(t));
+    const chips = this._chips(t);
+    content.append(this._gauge(t, stale), chips);
+    // Not twice: the charger's State chip often says the same ("No car connected").
     const reason = t.reasons[this._commandAttr("reason")];
-    if (reason) content.appendChild(this._div("reason", reason));
+    const shown = [...chips.children].map((chip) => chip.textContent);
+    if (reason && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
     content.appendChild(this._div("shadow", t.shadow));
     const km = this._kmBar(t);
     if (km) content.appendChild(km);
@@ -6600,9 +6610,15 @@ class PwMEvCard extends HTMLElement {
 
   /** Km charged against what is still missing -- an order or the daily charge. */
   _kmBar(t) {
+    // Nothing is missing from a car that is full or not there.
+    const charger = this._state("state");
+    if (charger && PWM_EV_NO_KM_STATES.includes(charger.state)) return null;
     const mode = this._commandAttr("mode");
     const ordering = this._state("command").state === "charge" && ["manual", "tonight", "daily"].includes(mode);
-    const full = ordering && this._orderFull(mode);
+    // A daily charge of "Full" reads as Node-RED's 1000 km on Remaining
+    // (charger_data.DAILY_FULL_KM) -- shown as "until the car is full".
+    const daily = this._state("daily");
+    const full = ordering ? this._orderFull(mode) : Boolean(daily && daily.state === "Full");
     const charged = Math.max(0, Math.round(this._number("km") || 0));
     const remaining = Number(this._commandAttr("km_remaining"));
     if (!full && !(remaining > 0)) return null;
@@ -6621,7 +6637,6 @@ class PwMEvCard extends HTMLElement {
     if (!full) fill.style.width = `${Math.min(100, (charged / (charged + remaining)) * 100)}%`;
     bar.appendChild(fill);
     box.append(label, bar);
-    const daily = this._state("daily");
     if (mode === "daily" || (!ordering && daily && daily.state !== "None")) box.appendChild(this._div("km-note", t.byMorning));
     return box;
   }
@@ -6728,7 +6743,9 @@ class PwMEvCard extends HTMLElement {
 
     const quick = document.createElement("div");
     quick.className = "grid";
+    quick.classList.add("quick");
     for (const km of PWM_EV_QUICK_KM) quick.appendChild(this._button(t.km(km), () => update(km)));
+    quick.appendChild(this._button(t.full, () => update(PWM_EV_SLIDER_FULL)));
 
     const buttons = document.createElement("div");
     buttons.className = "buttons";
@@ -6769,6 +6786,9 @@ class PwMEvCard extends HTMLElement {
     const daily = this._state("daily");
     const skip = this._state("skip");
     if (!daily || !skip || daily.state === "None") return null;
+    // A full car takes nothing tonight -- the switch would promise a top-up.
+    const charger = this._state("state");
+    if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return this._div("daily-note", t.dailyCarFull);
     const skipped = skip.state === "on";
     const limit = daily.state === "Full" ? t.full : t.km(daily.state);
     return this._button(skipped ? t.dailyOff : t.dailyOn(limit),
