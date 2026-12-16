@@ -2882,30 +2882,7 @@ class PwMBatteryCard extends HTMLElement {
    * entity isn't found or the phrase isn't there.
    */
   _linkText(el, phrase, entityId) {
-    if (!entityId || !phrase) return;
-    const node = Array.from(el.childNodes).find(
-      (child) => child.nodeType === Node.TEXT_NODE && child.textContent.includes(phrase)
-    );
-    if (!node) return;
-    const index = node.textContent.indexOf(phrase);
-    const rest = node.splitText(index);
-    rest.splitText(phrase.length);
-    const link = document.createElement("span");
-    link.className = "pwm-text-link";
-    link.textContent = phrase;
-    link.setAttribute("role", "link");
-    link.tabIndex = 0;
-    const open = (event) => {
-      event.stopPropagation();
-      this.dispatchEvent(
-        new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true })
-      );
-    };
-    link.addEventListener("click", open);
-    link.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") open(event);
-    });
-    rest.replaceWith(link);
+    pwmLinkText(this, el, phrase, entityId, "pwm-text-link");
   }
 
   _button(text, onClick) {
@@ -6360,6 +6337,7 @@ const PWM_EV_CARD_STYLE = `
            border-color: var(--primary-color); }
   .daily { width:100%; margin-top:8px; padding:10px 8px; }
   .daily.off { border-color: var(--warning-color, #ffa600); }
+  .text-link { color: var(--primary-color); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
   .daily-note { margin-top:8px; text-align:center; font-size:.9em; color: var(--secondary-text-color); }
   .links { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px; margin-top:12px; font-size:.85em; }
   .links a { color: var(--primary-color); text-decoration:none; cursor:pointer;
@@ -6791,9 +6769,13 @@ class PwMEvCard extends HTMLElement {
     if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return this._div("daily-note", t.dailyCarFull);
     const skipped = skip.state === "on";
     const limit = daily.state === "Full" ? t.full : t.km(daily.state);
-    return this._button(skipped ? t.dailyOff : t.dailyOn(limit),
+    const button = this._button(skipped ? t.dailyOff : t.dailyOn(limit),
       () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
       skipped ? "daily off" : "daily");
+    // Like the battery card's price (#143): the km open "Daily charge
+    // limit" to be changed -- the rest of the button still toggles tonight.
+    if (!skipped) pwmLinkText(this, button, limit, this._ids.daily, "text-link");
+    return button;
   }
 
   /** The charger's and PwM EV's device pages, like "All settings" (#143). */
@@ -6837,6 +6819,39 @@ class PwMEvCard extends HTMLElement {
   }
 }
 pwmDefine("pwm-ev-card", PwMEvCard);
+
+/**
+ * Makes the first `phrase` in el's text nodes a link that opens entityId's
+ * more-info dialog (where the setting is changed), sent from `host` --
+ * nothing when the entity isn't found or the phrase isn't there. The click
+ * stops there, so a link inside a button doesn't press the button.
+ */
+function pwmLinkText(host, el, phrase, entityId, className) {
+  if (!entityId || !phrase) return;
+  const node = Array.from(el.childNodes).find(
+    (child) => child.nodeType === Node.TEXT_NODE && child.textContent.includes(phrase)
+  );
+  if (!node) return;
+  const rest = node.splitText(node.textContent.indexOf(phrase));
+  rest.splitText(phrase.length);
+  const link = document.createElement("span");
+  link.className = className;
+  link.textContent = phrase;
+  link.setAttribute("role", "link");
+  link.tabIndex = 0;
+  const open = (event) => {
+    event.stopPropagation();
+    host.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
+  };
+  link.addEventListener("click", open);
+  link.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      open(event);
+    }
+  });
+  rest.replaceWith(link);
+}
 
 /** Card names are the user's own -- shown as text in the SVG, so escaped. */
 function pwmEscape(text) {
