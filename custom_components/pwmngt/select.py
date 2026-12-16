@@ -505,7 +505,8 @@ PwM_CHARGER_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
         name="Solar charging max sale price",
         icon="mdi:cash-lock",
         entity_category=EntityCategory.CONFIG,
-        options=["Charge always", "0.10", "0.20", "0.30", "0.40", "0.50", "0.60", "0.70", "0.80"],
+        options=["Charge always", "0.10", "0.20", "0.30", "0.40", "0.50", "0.60", "0.70", "0.80",
+                 "0.90", "1.00"],
         default_option="Charge always",
     ),
     # Old key="ladeboks_1_faseskift" is not a setting (issue #194, Claus

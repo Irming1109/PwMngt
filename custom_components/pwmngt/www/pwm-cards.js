@@ -6158,11 +6158,11 @@ const PWM_EV_TEXTS = {
     pausedMidnight: "Paused until midnight",
     stoppedPrice: (price) => `Stopped – sale ${price}`,
     onMax: (price) => `On · max ${price}`,
-    onAlways: "On · always",
+    onAlways: "On · no price limit",
     pauseTitle: "Pause solar charging",
     pauseNote: "The car doesn't charge on solar power for the chosen time. Charge now, Charge tonight and the daily charge still charge.",
-    priceTitle: "Stop solar charging when the sale price is above",
-    always: "Always",
+    priceTitle: "Max sale price for solar charging – above it the power is sold",
+    always: "No limit",
     salePriceNow: (price, ok) => `Sale price now: ${price} – the sun goes ${ok ? "to the car" : "to sale"}`,
     salePriceMissing: "No sale price right now – solar charging waits",
     kr: (value) => `${value} kr`,
@@ -6267,11 +6267,11 @@ const PWM_EV_TEXTS = {
     pausedMidnight: "Pause til midnat",
     stoppedPrice: (price) => `Stoppet – salg ${price}`,
     onMax: (price) => `Til · max ${price}`,
-    onAlways: "Til · altid",
+    onAlways: "Til · ingen prisgrænse",
     pauseTitle: "Pause solladning",
     pauseNote: "Bilen lader ikke på solstrøm i den valgte tid. Lad nu, Lad i nat og den daglige opladning lader stadig.",
-    priceTitle: "Stop solladning når salgsprisen er over",
-    always: "Altid",
+    priceTitle: "Max salgspris for solladning – over den sælges strømmen",
+    always: "Ingen grænse",
     salePriceNow: (price, ok) => `Salgspris nu: ${price} – solen går ${ok ? "til bilen" : "til salg"}`,
     salePriceMissing: "Ingen salgspris lige nu – solladningen venter",
     kr: (value) => `${value} kr`,
@@ -6413,7 +6413,7 @@ const PWM_EV_CARD_STYLE = `
   .grid button, .buttons button { padding:10px 6px; }
   .grid button.active { border-color: var(--primary-color); }
   .grid.quick { grid-template-columns: repeat(4, 1fr); }
-  .grid.prices { grid-template-columns: repeat(5, 1fr); }
+  .grid.prices { grid-template-columns: repeat(6, 1fr); }
   .panel-title { font-weight:500; margin:4px 0 8px; }
   .panel .daily-note + .panel-title { margin-top:14px; }
   .buttons { display:flex; gap:8px; }
