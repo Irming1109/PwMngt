@@ -6111,6 +6111,7 @@ const PWM_EV_TEXTS = {
     carPhases: (n) => `Car: ${n}-phase`,
     phaseAttempts: (n, max) => `Phase attempt ${n}/${max}`,
     kmCharged: (km) => `${km} km charged`,
+    kmPerKwh: (value) => `${value} km/kWh`,
     kmRemaining: (km) => `${km} km to go`,
     fillCar: "Until the car is full",
     byMorning: "reached by 06:00",
@@ -6221,6 +6222,7 @@ const PWM_EV_TEXTS = {
     carPhases: (n) => `Bil: ${n}-faset`,
     phaseAttempts: (n, max) => `Faseforsøg ${n}/${max}`,
     kmCharged: (km) => `${km} km ladet`,
+    kmPerKwh: (value) => `${value} km/kWh`,
     kmRemaining: (km) => `mangler ${km} km`,
     fillCar: "Til bilen er fuld",
     byMorning: "nås kl. 06",
@@ -6431,6 +6433,7 @@ const PWM_EV_CARD_STYLE = `
   .daily { width:100%; margin-top:8px; padding:10px 8px; }
   .daily.off { border-color: var(--warning-color, #ffa600); }
   .text-link { color: var(--primary-color); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
+  tspan.efficiency-link { fill: var(--primary-color); cursor: pointer; text-decoration: underline dotted; }
   .daily-note { margin-top:8px; text-align:center; font-size:.9em; color: var(--pwm-ev-note, var(--secondary-text-color)); }
   .links { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px; margin-top:12px; font-size:.85em; }
   .links a { color: var(--primary-color); text-decoration:none; cursor:pointer;
@@ -6513,6 +6516,7 @@ class PwMEvCard extends HTMLElement {
       maxPrice: find(charger, "select", "pv_max_price"),
       daily: find(charger, "select", "daily_charge_limit"),
       skip: find(charger, "switch", "skip_daily_charge_tonight"),
+      efficiency: find(charger, "select", "driving_distance_km_per_kwh"),
       // On PwM EV: "Other" is a charger only measured by an energy meter (#89).
       type: find("ev", "select", `${charger}_type`),
     };
@@ -6660,6 +6664,10 @@ class PwMEvCard extends HTMLElement {
     if (charging && Number.isFinite(current)) details.push(`${Math.round(current)} A`);
     if (charging && phases > 0) details.push(t.phases(phases));
     const name = this._config.name || t.title(String(this._config.charger).replace("charger", ""));
+    const kmPerKwh = Number(this._state("efficiency") ? this._state("efficiency").state : NaN);
+    const efficiency = Number.isFinite(kmPerKwh)
+      ? t.kmPerKwh(kmPerKwh.toLocaleString(pwmLanguage(this._hass)))
+      : "";
     // The phases the car charges on (measured, #192) as L1/L2/L3 in the
     // phase load card's colours.
     const bars = PWM_PHASES.map((phase, i) => {
@@ -6677,8 +6685,24 @@ class PwMEvCard extends HTMLElement {
         <text x="100" y="114" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${
           details.length ? details.join(" · ") : t.idle}</text>
         ${bars}
-        <text x="100" y="170" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${pwmEscape(name)}</text>
+        <text x="100" y="170" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${pwmEscape(name)}${
+          efficiency ? ` · <tspan class="efficiency-link" role="link" tabindex="0">${pwmEscape(efficiency)}</tspan>` : ""}</text>
       </svg>`;
+    // The car's km per kWh -- every km on the card is kWh times this --
+    // opens its setting, like the daily limit's link (Claus 2026-12-16).
+    const link = wrap.querySelector(".efficiency-link");
+    if (link) {
+      const open = (event) => {
+        event.stopPropagation();
+        this.dispatchEvent(new CustomEvent("hass-more-info", {
+          detail: { entityId: this._ids.efficiency }, bubbles: true, composed: true,
+        }));
+      };
+      link.addEventListener("click", open);
+      link.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") open(event);
+      });
+    }
     return wrap;
   }
 
