@@ -78,9 +78,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await async_setup_services(hass)
 
-    # Issue #203: the chargers' wizard picks into the options once, before
-    # the devices are decided from them.
-    async_migrate_charger_options(hass, entry, [c["id"] for c in CHARGERS])
     # Issue #78: the hub device first -- the nested devices refer to it by id.
     # Issue #203: also removes the chargers (and PwM EV) not set up.
     async_register_hub_device(hass, entry)
@@ -88,6 +85,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Forward config entry setup to the sensor platform
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Issue #203: the chargers' wizard picks into the options once, read
+    # from their entities now that these have restored them -- then a
+    # reload, so the devices follow the options.
+    if async_migrate_charger_options(hass, entry, [c["id"] for c in CHARGERS]):
+        hass.config_entries.async_schedule_reload(entry.entry_id)
 
     _async_check_dependencies(hass)
     # Issue #20: Repairs for fields that point at a missing, long

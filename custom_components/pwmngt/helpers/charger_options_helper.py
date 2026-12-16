@@ -8,7 +8,8 @@ them from here when they start and write a change made outside the wizard
 back, so the two never drift apart.
 
 Installations from before #203 have no CONF_CHARGERS until
-async_migrate_charger_options() has read the entities' last values once.
+async_migrate_charger_options() has read the entities' values once, after
+they started (until then every charger and PwM EV exist).
 """
 
 from __future__ import annotations
@@ -19,7 +20,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.restore_state import async_get as async_get_restore_state
 
 from ..const import (
     CHARGER_OPTION_CONSUMPTION_SOURCE,
@@ -74,25 +74,24 @@ def async_store_charger_option(
 
 
 @callback
-def async_migrate_charger_options(hass: HomeAssistant, entry: ConfigEntry, charger_ids: list[str]) -> None:
-    """Before #203 the picks lived only in the entities: copy their last
-    values into the options once, before the platforms start. A charger
-    whose type select was never registered is "Not installed"; one whose
-    type can't be read leaves the options untouched (both chargers stay)
-    until a later start can read it. Chargers used to exist without the EV
+def async_migrate_charger_options(hass: HomeAssistant, entry: ConfigEntry, charger_ids: list[str]) -> bool:
+    """Before #203 the picks lived only in the entities: copy their values
+    into the options once -- called after the platforms have started, so
+    the entities have restored them. True when the options were written
+    (the entry is then reloaded, so the devices follow them). A charger
+    whose type select isn't registered is "Not installed"; one whose type
+    can't be read leaves the options untouched (all chargers stay) until a
+    later start can read it. Chargers used to exist without the EV
     Charging segment: one set up turns the segment on, so it stays."""
     if charger_options(entry) is not None:
-        return
+        return False
     registry = er.async_get(hass)
-    restored = async_get_restore_state(hass).last_states
 
     def last_value(domain: str, unique_id: str) -> tuple[bool, str | None]:
         entity_id = registry.async_get_entity_id(domain, DOMAIN, unique_id)
         if entity_id is None:
             return False, None
         state = hass.states.get(entity_id)
-        if state is None and entity_id in restored:
-            state = restored[entity_id].state
         if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
             return True, None
         return True, state.state
@@ -105,7 +104,7 @@ def async_migrate_charger_options(hass: HomeAssistant, entry: ConfigEntry, charg
             if key == CHARGER_OPTION_TYPE:
                 if registered and value is None:
                     LOGGER.info("Charger %s's type can't be read yet - keeping all chargers", charger_id)
-                    return
+                    return False
                 value = value or CHARGER_TYPE_NOT_INSTALLED
             values[key] = value or ""
         chargers[charger_id] = values
@@ -118,3 +117,4 @@ def async_migrate_charger_options(hass: HomeAssistant, entry: ConfigEntry, charg
         LOGGER.info("A charger is set up - turning the EV Charging segment on")
         options[CONF_SEGMENTS] = [*segments, SEGMENT_EV_CHARGING]
     hass.config_entries.async_update_entry(entry, options=options)
+    return True

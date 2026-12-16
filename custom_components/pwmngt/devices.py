@@ -72,7 +72,12 @@ CHARGERS = [
 
 
 def ev_installed(entry: ConfigEntry) -> bool:
-    """Issue #203: PwM EV exists only with the EV Charging segment on."""
+    """Issue #203: PwM EV exists only with the EV Charging segment on --
+    and always until the chargers' picks are in the options, so their
+    entities can be read for the migration
+    (helpers/charger_options_helper.py)."""
+    if not isinstance(entry.options.get(CONF_CHARGERS), dict):
+        return True
     return SEGMENT_EV_CHARGING in entry.options.get(CONF_SEGMENTS, [])
 
 
@@ -80,11 +85,11 @@ def installed_chargers(entry: ConfigEntry) -> list[dict]:
     """Issue #203: the chargers set up in the wizard -- none without the EV
     Charging segment, and all of CHARGERS until the wizard's picks are in
     the options (helpers/charger_options_helper.py)."""
-    if not ev_installed(entry):
-        return []
     stored = entry.options.get(CONF_CHARGERS)
     if not isinstance(stored, dict):
         return list(CHARGERS)
+    if not ev_installed(entry):
+        return []
     return [
         charger
         for charger in CHARGERS
