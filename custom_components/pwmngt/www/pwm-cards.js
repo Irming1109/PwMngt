@@ -6149,6 +6149,8 @@ const PWM_EV_TEXTS = {
       ordered_tonight: "Ordered for tonight – starts after midnight",
     },
     chargeNow: "Charge now",
+    // No car yet: the same order, which starts when a car is plugged in.
+    chargeOnPlugIn: "Charge when plugged in",
     chargeTonight: "Charge tonight",
     defer: "Defer solar",
     none: "–",
@@ -6156,6 +6158,7 @@ const PWM_EV_TEXTS = {
     km: (km) => `${km} km`,
     deferOptions: { Inactive: "Off", "4 hours": "4 hours", "Until tomorrow": "Until midnight" },
     start: "Start charging",
+    startOnPlugIn: "Charge when plugged in",
     order: "Charge tonight",
     cancel: "Cancel order",
     close: "Close",
@@ -6236,6 +6239,7 @@ const PWM_EV_TEXTS = {
       ordered_tonight: "Bestilt til i nat – starter efter midnat",
     },
     chargeNow: "Lad nu",
+    chargeOnPlugIn: "Lad når bil tilsluttes",
     chargeTonight: "Lad i nat",
     defer: "Udskyd PV",
     none: "–",
@@ -6243,6 +6247,7 @@ const PWM_EV_TEXTS = {
     km: (km) => `${km} km`,
     deferOptions: { Inactive: "Fra", "4 hours": "4 timer", "Until tomorrow": "Til midnat" },
     start: "Start ladning",
+    startOnPlugIn: "Lad når bil tilsluttes",
     order: "Bestil til i nat",
     cancel: "Annullér bestilling",
     close: "Luk",
@@ -6666,6 +6671,13 @@ class PwMEvCard extends HTMLElement {
     return order.full ? t.full : t.km(order.km);
   }
 
+  /** No car plugged in: "Charge now" is then an order that waits for one
+   * (charger_command.py keeps it until a car is plugged in, #194). */
+  _noCar() {
+    const charger = this._state("state");
+    return Boolean(charger) && charger.state === PWM_EV_NO_CAR_STATE;
+  }
+
   _actions(t) {
     const row = document.createElement("div");
     row.className = "actions";
@@ -6680,7 +6692,7 @@ class PwMEvCard extends HTMLElement {
     const defer = this._state("defer");
     const deferOn = defer && defer.state !== "Inactive";
     row.append(
-      tile(t.chargeNow, this._orderText(t, now), "now", Boolean(now)),
+      tile(this._noCar() ? t.chargeOnPlugIn : t.chargeNow, this._orderText(t, now), "now", Boolean(now)),
       tile(t.chargeTonight, this._orderText(t, tonight), "tonight", Boolean(tonight)),
       tile(t.defer, defer ? t.deferOptions[defer.state] || defer.state : t.none, "defer", deferOn)
     );
@@ -6756,7 +6768,8 @@ class PwMEvCard extends HTMLElement {
       if (!full) data.km = this._value;
       this._call("charge_car", data);
     };
-    buttons.appendChild(this._button(when === "now" ? t.start : t.order, send, "primary"));
+    const startText = this._noCar() ? t.startOnPlugIn : t.start;
+    buttons.appendChild(this._button(when === "now" ? startText : t.order, send, "primary"));
     if (this._order(when)) {
       buttons.appendChild(this._button(t.cancel, () =>
         this._call("reset_car_charge", { charger: this._config.charger, when })));
