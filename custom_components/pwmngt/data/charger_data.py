@@ -31,6 +31,9 @@ Differences from Node-RED (#40):
   power update apart), which locked the house battery (#192, #194).
 - Node-RED's "Ready"/"awaiting_start" also looked at its own command
   ("Start", "Faseskift"), which PwMngt doesn't have yet (#193).
+- A car just plugged in starts at 0 km: the last session's energy, which an
+  Easee keeps showing until the new session reports its own, isn't
+  counted again (session_kwh(), #192). Node-RED showed the last car's km.
 
 New -- the phases a car charges on, measured per session, since cars move
 between chargers and charge on 1, 2 or 3 phases (#192): from the current
@@ -175,10 +178,20 @@ def map_status(
     return state
 
 
-def session_kwh(status: str | None, energy_kwh: float | None) -> float | None:
+def session_kwh(
+    status: str | None, energy_kwh: float | None, ended_kwh: float | None = None
+) -> float | None:
     """The energy this charging session has added (Node-RED's "forbrug") --
-    0 while the charger shows no session."""
+    0 while the charger shows no session.
+
+    ended_kwh: the session energy the charger showed when the last session
+    ended. An Easee keeps it until a new session reports its own (and even
+    sends the last session's total as the car leaves), so a car just
+    plugged in showed the last car's "1 km charged" -- in Node-RED too
+    (Claus 2026-12-16). While the energy is still that value, it is 0."""
     if status in _STATUS_NO_SESSION:
+        return 0.0
+    if ended_kwh is not None and energy_kwh == ended_kwh:
         return 0.0
     return energy_kwh
 
@@ -281,6 +294,9 @@ class ChargerTracker:
         self.manual = False
         self._listeners: list[Callable[[], None]] = []
         self._hold_since: datetime | None = None
+        # The session energy left over from the last session -- see
+        # session_kwh(). Not kept over a restart.
+        self._ended_kwh: float | None = None
         self._unsub: CALLBACK_TYPE | None = None
 
     @callback
@@ -374,7 +390,13 @@ class ChargerTracker:
         data.current_a = current_a
 
         energy = _energy_kwh(hass.states.get(ids.get(CHARGER_ROLE_SESSION_ENERGY, "")))
-        data.session_kwh = session_kwh(status, energy) if status_state is not None else None
+        if energy is not None:
+            if status in _STATUS_NO_SESSION:
+                self._ended_kwh = energy
+            elif energy != self._ended_kwh:
+                # The new session's own energy has arrived.
+                self._ended_kwh = None
+        data.session_kwh = session_kwh(status, energy, self._ended_kwh) if status_state is not None else None
         data.km = km_charged(data.session_kwh, self._select_float("driving_distance_km_per_kwh"))
         data.remaining = remaining_km(self._select_option("daily_charge_limit"), data.km)
 
