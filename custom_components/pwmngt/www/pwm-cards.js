@@ -6161,7 +6161,7 @@ const PWM_EV_TEXTS = {
     close: "Close",
     dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
     dailyOff: "Car NOT topped up tonight – tap to change",
-    dailyCarFull: "The car is full – nothing to top up tonight",
+    dailyCarFull: (limit, skipped) => `The car is full – daily charge: ${limit}${skipped ? " (not tonight)" : ""}`,
     dailyNoCar: (limit, skipped) => `When a car is plugged in, it is topped up to ${limit}${skipped ? " (not tonight)" : ""}`,
     fullLower: "full",
     dailyNone: (none) => `Daily charge: ${none}`,
@@ -6247,7 +6247,7 @@ const PWM_EV_TEXTS = {
     close: "Luk",
     dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
     dailyOff: "Bil efterfyldes IKKE i nat – tryk for at skifte",
-    dailyCarFull: "Bilen er fuld – intet at efterfylde i nat",
+    dailyCarFull: (limit, skipped) => `Bilen er fuld – daglig opladning: ${limit}${skipped ? " (ikke i nat)" : ""}`,
     dailyNoCar: (limit, skipped) => `Når bilen tilsluttes, efterfyldes den til ${limit}${skipped ? " (ikke i nat)" : ""}`,
     fullLower: "fuld",
     dailyNone: (none) => `Daglig opladning: ${none}`,
@@ -6503,10 +6503,12 @@ class PwMEvCard extends HTMLElement {
     }
     const chips = this._chips(t);
     content.append(this._gauge(t, stale), chips);
-    // Not twice: the charger's State chip often says the same ("No car connected").
+    // Not twice: the charger's State chip often says the same ("No car
+    // connected"), or nearly ("The car is full" / "takes no more power").
     const reason = t.reasons[this._commandAttr("reason")];
     const shown = [...chips.children].map((chip) => chip.textContent);
-    if (reason && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
+    const carFull = (this._state("state") || {}).state === PWM_EV_CAR_FULL_STATE;
+    if (reason && !carFull && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
     content.appendChild(this._div("shadow", t.shadow));
     const km = this._kmBar(t);
     if (km) content.appendChild(km);
@@ -6779,18 +6781,20 @@ class PwMEvCard extends HTMLElement {
       pwmLinkText(this, note, t.noneLower, this._ids.daily, "text-link");
       return note;
     }
-    // A full car takes nothing tonight -- the switch would promise a top-up.
     const charger = this._state("state");
-    if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return this._div("daily-note", t.dailyCarFull);
     const skipped = skip.state === "on";
-    // No car: what happens when one is plugged in, with the same shortcut
-    // to the daily limit.
-    if (charger && charger.state === PWM_EV_NO_CAR_STATE) {
-      const target = daily.state === "Full" ? t.fullLower : t.km(daily.state);
-      const note = this._div("daily-note", t.dailyNoCar(target, skipped));
-      pwmLinkText(this, note, target, this._ids.daily, "text-link");
+    // A full car takes nothing tonight (the switch would promise a top-up),
+    // and with no car there is nothing to switch yet -- a line with the
+    // limit and the same shortcut to it instead.
+    const line = (text) => (target) => {
+      const note = this._div("daily-note", text(target, skipped));
+      // The limit comes last ("The car is full - daily charge: full").
+      pwmLinkText(this, note, target, this._ids.daily, "text-link", true);
       return note;
-    }
+    };
+    const target = daily.state === "Full" ? t.fullLower : t.km(daily.state);
+    if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return line(t.dailyCarFull)(target);
+    if (charger && charger.state === PWM_EV_NO_CAR_STATE) return line(t.dailyNoCar)(target);
     const limit = daily.state === "Full" ? t.full : t.km(daily.state);
     const button = this._button(skipped ? t.dailyOff : t.dailyOn(limit),
       () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
@@ -6844,18 +6848,20 @@ class PwMEvCard extends HTMLElement {
 pwmDefine("pwm-ev-card", PwMEvCard);
 
 /**
- * Makes the first `phrase` in el's text nodes a link that opens entityId's
+ * Makes the first `phrase` (the last with `last`) in el's text nodes a link that opens entityId's
  * more-info dialog (where the setting is changed), sent from `host` --
  * nothing when the entity isn't found or the phrase isn't there. The click
  * stops there, so a link inside a button doesn't press the button.
  */
-function pwmLinkText(host, el, phrase, entityId, className) {
+function pwmLinkText(host, el, phrase, entityId, className, last = false) {
   if (!entityId || !phrase) return;
-  const node = Array.from(el.childNodes).find(
+  const nodes = Array.from(el.childNodes).filter(
     (child) => child.nodeType === Node.TEXT_NODE && child.textContent.includes(phrase)
   );
+  const node = last ? nodes[nodes.length - 1] : nodes[0];
   if (!node) return;
-  const rest = node.splitText(node.textContent.indexOf(phrase));
+  const text = node.textContent;
+  const rest = node.splitText(last ? text.lastIndexOf(phrase) : text.indexOf(phrase));
   rest.splitText(phrase.length);
   const link = document.createElement("span");
   link.className = className;
