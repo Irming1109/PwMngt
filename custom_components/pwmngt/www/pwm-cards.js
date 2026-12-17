@@ -6171,6 +6171,7 @@ const PWM_EV_TEXTS = {
     chargeTonight: "Charge tonight",
     solar: "Solar charging",
     pausedUntil: (time) => `Paused until ${time}`,
+    stoppedUntil: (time) => `Stopped – new start from ${time} at the earliest`,
     pausedMidnight: "Paused until midnight",
     stoppedPrice: (price) => `Stopped – sale ${price}`,
     onMax: (price) => `On · max ${price}`,
@@ -6286,6 +6287,7 @@ const PWM_EV_TEXTS = {
     chargeTonight: "Lad i nat",
     solar: "Solladning",
     pausedUntil: (time) => `Pause til ${time}`,
+    stoppedUntil: (time) => `Stoppet – ny start tidligst kl. ${time}`,
     pausedMidnight: "Pause til midnat",
     stoppedPrice: (price) => `Stoppet – salg ${price}`,
     onMax: (price) => `Til · max ${price}`,
@@ -6353,7 +6355,7 @@ const PWM_EV_VOLT = 230;
 const PWM_EV_MAX_A = 16;
 const PWM_EV_IDLE_W = 50;
 // data/charger_command.py's PHASE_MAX_ATTEMPTS.
-const PWM_EV_PHASE_ATTEMPTS = 3;
+const PWM_EV_PHASE_ATTEMPTS = 2;
 // data/charger_data.py's STATE_NO_DEMAND and STATE_NO_CAR: no km bar.
 const PWM_EV_CAR_FULL_STATE = "No demand";
 // const.py's charger type for a charger only measured by an energy meter (#89).
@@ -6611,7 +6613,11 @@ class PwMEvCard extends HTMLElement {
     content.append(this._gauge(t), chips);
     // Not twice: the charger's State chip often says the same ("No car
     // connected"), or nearly ("The car is full" / "takes no more power").
-    const reason = t.reasons[this._commandAttr("reason")];
+    // A stop's hold shows when it ends, not a fixed "10 min".
+    const holdUntil = this._commandAttr("stop_hold_until");
+    const reason = this._commandAttr("reason") === "stopped_recently" && holdUntil
+      ? t.stoppedUntil(this._time(holdUntil))
+      : t.reasons[this._commandAttr("reason")];
     const shown = [...chips.children].map((chip) => chip.textContent);
     const carFull = (this._state("state") || {}).state === PWM_EV_CAR_FULL_STATE;
     if (reason && !carFull && !shown.includes(reason)) content.appendChild(this._div("reason", reason));

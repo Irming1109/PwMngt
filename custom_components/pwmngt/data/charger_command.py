@@ -1621,6 +1621,13 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             "mode": control.mode,
             "reason": control.reason,
             "stage": control.stage,
+            # When a stop's hold ends and a new start may come -- for the
+            # card's "Stopped - new start from 12:09" (Claus 2026-12-17).
+            "stop_hold_until": (
+                (control.stage_since + STOP_HOLD).isoformat()
+                if control.stage == STAGE_STOPPED and control.stage_since is not None
+                else None
+            ),
             "km_remaining": km_remaining,
             "charge_now_km": control.now_km,
             "charge_now_full": control.now_full,
