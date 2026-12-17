@@ -6159,6 +6159,9 @@ const PWM_EV_TEXTS = {
       ordered_tonight: "Ordered for tonight – starts after midnight",
     },
     chargeNow: "Charge now",
+    maxAmpsTitle: "Max current",
+    maxAmps: (a) => `max ${a} A`,
+    amps: (a) => `${a} A`,
     // No car yet: the same order, which starts when a car is plugged in.
     chargeOnPlugIn: "Charge when plugged in",
     carFullSub: "car is full",
@@ -6205,7 +6208,6 @@ const PWM_EV_TEXTS = {
       header_size: "Header size (px) - like the other cards",
       scale: "Scale (%)",
       text_size: "Text size (%)",
-      stale_minutes: "Mark the power after (min) without a new value - 0 = off",
       general: "Card",
       colors: "Colours",
       colorsHint: "Any CSS colour, e.g. #ffb300 or var(--warning-color). Empty = standard.",
@@ -6271,6 +6273,9 @@ const PWM_EV_TEXTS = {
       ordered_tonight: "Bestilt til i nat – starter efter midnat",
     },
     chargeNow: "Lad nu",
+    maxAmpsTitle: "Max ampere",
+    maxAmps: (a) => `max ${a} A`,
+    amps: (a) => `${a} A`,
     chargeOnPlugIn: "Lad når bil tilsluttes",
     carFullSub: "bilen er fuld",
     carFullHint: "Bilen tager ikke strøm lige nu – hæv evt. bilens egen ladegrænse",
@@ -6316,7 +6321,6 @@ const PWM_EV_TEXTS = {
       header_size: "Overskriftens størrelse (px) - som de andre kort",
       scale: "Skala (%)",
       text_size: "Tekststørrelse (%)",
-      stale_minutes: "Markér effekten efter (min) uden ny værdi - 0 = fra",
       general: "Kort",
       colors: "Farver",
       colorsHint: "Enhver CSS-farve, fx #ffb300 eller var(--warning-color). Tom = standard.",
@@ -6389,7 +6393,6 @@ const PWM_EV_CARD_STYLE = `
     0%, 100% { opacity: 0.45; filter: none; }
     50% { opacity: 1; filter: drop-shadow(0 0 4px currentColor) brightness(1.15); }
   }
-  .stale-power { opacity: .55; }
   .chips { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; margin-top:4px; }
   .chip { padding:4px 10px; border-radius:999px; font-size:.85em; white-space:nowrap;
           background: var(--secondary-background-color); }
@@ -6426,6 +6429,7 @@ const PWM_EV_CARD_STYLE = `
   .grid.prices { grid-template-columns: repeat(6, 1fr); }
   .panel-title { font-weight:500; margin:4px 0 8px; }
   .panel .daily-note + .panel-title { margin-top:14px; }
+  .panel .quick + .max-load { margin-top:12px; }
   .buttons { display:flex; gap:8px; }
   .buttons button { flex:1; }
   .buttons button.primary { flex:2; background: var(--primary-color); color: var(--text-primary-color, #fff);
@@ -6450,11 +6454,10 @@ class PwMEvCard extends HTMLElement {
     // created once -- card-mod puts its own <card-mod> element in here, and
     // a rebuild only redraws .content.
     this.shadowRoot.innerHTML = `
-      <style>${PWM_EV_CARD_STYLE}${PWM_STALE_STYLE}${PWM_HEADER_STATES_STYLE}</style>
+      <style>${PWM_EV_CARD_STYLE}${PWM_HEADER_STATES_STYLE}</style>
       <ha-card>
         <div class="header"><span class="title"></span><div class="pwm-hs"></div></div>
         <div class="content"></div>
-        <div class="pwm-stale" style="display:none"></div>
       </ha-card>`;
     // Which panel is open ("now" | "tonight" | "defer") and the slider's value.
     this._panel = null;
@@ -6479,19 +6482,9 @@ class PwMEvCard extends HTMLElement {
     return 7;
   }
 
-  // Issue #145: a sensor that stands still sends no update, so look again now and then.
-  connectedCallback() {
-    clearInterval(this._staleTimer);
-    this._staleTimer = setInterval(() => {
-      if (!this._hass) return;
-      this._signature = undefined;
-      this._update();
-    }, PWM_STALE_RECHECK_MS);
-  }
-
-  disconnectedCallback() {
-    clearInterval(this._staleTimer);
-  }
+  // No "no new value" warning (#145) on this card: an Easee only sends its
+  // power when it changes, so a steady charge looked stale after 5 min
+  // (Claus 2026-12-17).
 
   set hass(hass) {
     this._hass = hass;
@@ -6514,6 +6507,8 @@ class PwMEvCard extends HTMLElement {
       command: find(charger, "sensor", "charger_command"),
       defer: find(charger, "select", "defer_surplus_charging"),
       maxPrice: find(charger, "select", "pv_max_price"),
+      // "Charger max load": the current an ordered charge uses (#194).
+      maxLoad: find(charger, "select", "charger_max_load"),
       daily: find(charger, "select", "daily_charge_limit"),
       skip: find(charger, "switch", "skip_daily_charge_tonight"),
       efficiency: find(charger, "select", "driving_distance_km_per_kwh"),
@@ -6539,10 +6534,6 @@ class PwMEvCard extends HTMLElement {
     return command ? command.attributes[name] : undefined;
   }
 
-  _staleLines() {
-    return pwmStaleLinesFor(this._hass, [this._ids.power], pwmStaleMinutes(this._config));
-  }
-
   _update() {
     const t = pwmEvTexts(this._hass);
     const card = this.shadowRoot.querySelector("ha-card");
@@ -6559,22 +6550,20 @@ class PwMEvCard extends HTMLElement {
     pwmRenderHeaderStates(states, this._hass, this._config.header_entities,
       (entity) => (entity === this._ids.power ? this._color() : ""));
     header.classList.toggle("empty", !this._config.title && states.childElementCount === 0);
-    const lines = this._staleLines();
-    pwmShowStaleLines(this.shadowRoot.querySelector(".pwm-stale"), lines);
 
     // An open slider is not rebuilt under the user's finger -- the
     // numbers catch up when it closes.
-    if (this._panel === "now" || this._panel === "tonight") return;
+    if (this._panel === "now" || this._panel === "tonight" || this._draggingMaxLoad) return;
     const signature = [
       ...Object.keys(this._ids).map((name) => {
         const state = this._state(name);
         return state ? `${state.state}|${JSON.stringify(state.attributes)}` : "-";
       }),
-      this._panel, this._error, pwmLanguage(this._hass), JSON.stringify(this._config), ...lines,
+      this._panel, this._error, pwmLanguage(this._hass), JSON.stringify(this._config),
     ].join("#");
     if (signature === this._signature) return;
     this._signature = signature;
-    this._render(t, lines.length > 0);
+    this._render(t);
   }
 
   /** Solar yellow for a solar charge, blue for any other (grid) charge. */
@@ -6591,7 +6580,7 @@ class PwMEvCard extends HTMLElement {
     return tone ? PWM_EV_TONE_COLORS[tone] : "";
   }
 
-  _render(t, stale) {
+  _render(t) {
     const content = this.shadowRoot.querySelector(".content");
     const scale = Math.max(50, Math.min(100, Number(this._config.scale) || 100));
     content.style.width = `${scale}%`;
@@ -6611,11 +6600,11 @@ class PwMEvCard extends HTMLElement {
     // Charger type "Other" (#89): only its meter's power is known -- no
     // state, km or orders, and PwMngt can never control it.
     if ((this._state("type") || {}).state === PWM_EV_TYPE_OTHER) {
-      content.append(this._gauge(t, stale), this._div("reason", t.monitoredOnly), this._links(t));
+      content.append(this._gauge(t), this._div("reason", t.monitoredOnly), this._links(t));
       return;
     }
     const chips = this._chips(t);
-    content.append(this._gauge(t, stale), chips);
+    content.append(this._gauge(t), chips);
     // Not twice: the charger's State chip often says the same ("No car
     // connected"), or nearly ("The car is full" / "takes no more power").
     const reason = t.reasons[this._commandAttr("reason")];
@@ -6624,6 +6613,17 @@ class PwMEvCard extends HTMLElement {
     if (reason && !carFull && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
     const km = this._kmBar(t);
     if (km) content.appendChild(km);
+    // While an ordered charge runs, its current can be limited at once,
+    // like Node-RED's "max ampere manuel ladning" under a manual charge.
+    if (this._ordering()) {
+      const maxLoad = this._maxLoadRow(t);
+      if (maxLoad) {
+        const box = document.createElement("div");
+        box.className = "panel";
+        box.appendChild(maxLoad);
+        content.appendChild(box);
+      }
+    }
     content.appendChild(this._actions(t));
     if (this._panel === "now" || this._panel === "tonight") content.appendChild(this._orderPanel(t));
     if (this._panel === "defer") content.appendChild(this._deferPanel(t));
@@ -6650,7 +6650,7 @@ class PwMEvCard extends HTMLElement {
   }
 
   /** The ring: power out of what the car can take (16 A on its phases). */
-  _gauge(t, stale) {
+  _gauge(t) {
     const power = Math.max(0, this._number("power") || 0);
     const charging = power > PWM_EV_IDLE_W;
     const carPhases = Number(this._commandAttr("car_phases")) || 3;
@@ -6679,7 +6679,7 @@ class PwMEvCard extends HTMLElement {
       <svg viewBox="0 0 200 ${efficiency ? 190 : 175}">
         ${pwmRingSegment(0, 100, "var(--divider-color)", "", "round")}
         ${pwmRingSegment(0, share, color, charging ? "live" : "")}
-        <text x="100" y="92" text-anchor="middle" font-size="36" font-weight="600" class="${stale ? "stale-power" : ""}"
+        <text x="100" y="92" text-anchor="middle" font-size="36" font-weight="600"
           fill="var(--primary-text-color)">${charging ? pwmFormatKw(power) : "0"}<tspan font-size="16"> kW</tspan></text>
         <text x="100" y="114" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${
           details.length ? details.join(" · ") : t.idle}</text>
@@ -6746,7 +6746,7 @@ class PwMEvCard extends HTMLElement {
     const charger = this._state("state");
     if (charger && PWM_EV_NO_KM_STATES.includes(charger.state)) return null;
     const mode = this._commandAttr("mode");
-    const ordering = this._state("command").state === "charge" && ["manual", "tonight", "daily"].includes(mode);
+    const ordering = this._ordering();
     // A daily charge of "Full" reads as Node-RED's 1000 km on Remaining
     // (charger_data.DAILY_FULL_KM) -- shown as "until the car is full".
     const daily = this._state("daily");
@@ -6773,6 +6773,69 @@ class PwMEvCard extends HTMLElement {
     return box;
   }
 
+  /** An ordered charge runs: "Charge now", "Charge tonight" or the daily charge. */
+  _ordering() {
+    const command = this._state("command");
+    return Boolean(command) && command.state === "charge"
+      && ["manual", "tonight", "daily"].includes(this._commandAttr("mode"));
+  }
+
+  /** "Charger max load" in A, or NaN. */
+  _maxLoad() {
+    return this._number("maxLoad");
+  }
+
+  /**
+   * "Max current" for an ordered charge: - / slider / + over the select's
+   * options (6-16 A). Saved at once -- when the slider is let go -- and
+   * the charge follows at its next adjustment (data/charger_command.py).
+   */
+  _maxLoadRow(t) {
+    const select = this._state("maxLoad");
+    const options = select && Array.isArray(select.attributes.options)
+      ? select.attributes.options.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+      : [];
+    if (!options.length) return null;
+    const min = options[0];
+    const max = options[options.length - 1];
+    let value = Number.isFinite(this._maxLoad()) ? this._maxLoad() : max;
+    const wrap = document.createElement("div");
+    wrap.className = "max-load";
+    const row = document.createElement("div");
+    row.className = "row";
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = String(min);
+    slider.max = String(max);
+    slider.step = "1";
+    const shown = this._div("value", "");
+    const show = (next) => {
+      value = Math.min(max, Math.max(min, Math.round(next)));
+      slider.value = String(value);
+      shown.textContent = t.amps(value);
+    };
+    // Letting go of the slider fires both pointerup and change: one call.
+    let sent = value;
+    const save = () => {
+      this._draggingMaxLoad = false;
+      if (value === sent) return;
+      sent = value;
+      this._callHa("select", "select_option", { entity_id: this._ids.maxLoad, option: String(value) });
+    };
+    slider.addEventListener("pointerdown", () => { this._draggingMaxLoad = true; });
+    slider.addEventListener("input", () => show(Number(slider.value)));
+    for (const name of ["change", "pointerup", "pointercancel"]) slider.addEventListener(name, save);
+    row.append(
+      this._button("−", () => { show(value - 1); save(); }),
+      slider,
+      this._button("+", () => { show(value + 1); save(); }),
+      shown
+    );
+    show(value);
+    wrap.append(this._div("panel-title", t.maxAmpsTitle), row);
+    return wrap;
+  }
+
   _orderFull(mode) {
     if (mode === "manual") return Boolean(this._commandAttr("charge_now_full"));
     if (mode === "tonight") return Boolean(this._commandAttr("charge_tonight_full"));
@@ -6794,7 +6857,10 @@ class PwMEvCard extends HTMLElement {
 
   _orderText(t, order) {
     if (!order) return t.none;
-    return order.full ? t.full : t.km(order.km);
+    const text = order.full ? t.full : t.km(order.km);
+    // A limited current shows on the order, without opening the panel.
+    const maxLoad = this._maxLoad();
+    return Number.isFinite(maxLoad) && maxLoad < PWM_EV_MAX_A ? `${text} · ${t.maxAmps(maxLoad)}` : text;
   }
 
   /** No car plugged in: "Charge now" is then an order that waits for one
@@ -6875,7 +6941,7 @@ class PwMEvCard extends HTMLElement {
       this._value = order ? (order.full ? PWM_EV_SLIDER_FULL : order.km) : PWM_EV_DEFAULT_KM;
     }
     this._signature = undefined;
-    this._render(pwmEvTexts(this._hass), this._staleLines().length > 0);
+    this._render(pwmEvTexts(this._hass));
   }
 
   _close() {
@@ -6940,7 +7006,12 @@ class PwMEvCard extends HTMLElement {
         this._call("reset_car_charge", { charger: this._config.charger, when })));
     }
     buttons.appendChild(this._button(t.close, () => this._close()));
-    panel.append(row, quick, buttons);
+    panel.append(row, quick);
+    // The same "Charger max load" as under a running order, so the current
+    // can be limited before the charge starts.
+    const maxLoad = this._maxLoadRow(t);
+    if (maxLoad) panel.appendChild(maxLoad);
+    panel.appendChild(buttons);
     return panel;
   }
 
@@ -7160,21 +7231,20 @@ class PwMEvCardEditor extends PwMPowerFlowCardEditor {
         });
         this._fire();
       });
-    const keys = ["charger", "title", "name", "header_size", "scale", "text_size", "stale_minutes"];
+    const keys = ["charger", "title", "name", "header_size", "scale", "text_size"];
     const schema = [
       { name: "charger", selector: { select: { mode: "dropdown", options: this._chargerOptions() } } },
       { type: "grid", name: "", schema: [
         { name: "title", selector: { text: {} } },
         { name: "name", selector: { text: {} } },
         { name: "header_size", selector: { number: { min: 10, max: 40, mode: "box", unit_of_measurement: "px" } } },
-        { name: "stale_minutes", selector: { number: { min: 0, max: 120, mode: "box", unit_of_measurement: "min" } } },
         { name: "scale", selector: { number: { min: 50, max: 100, step: 1, mode: "slider" } } },
         { name: "text_size", selector: { number: { min: 50, max: 200, step: 5, mode: "slider" } } },
       ] },
     ];
     this._form(this.querySelector("#g"), schema,
       { charger: c.charger || "charger1", title: c.title, name: c.name, header_size: c.header_size,
-        scale: c.scale || 100, text_size: c.text_size || 100, stale_minutes: pwmStaleMinutes(c) },
+        scale: c.scale || 100, text_size: c.text_size || 100 },
       t.editor,
       (v) => {
         keys.forEach((key) => {
@@ -7183,7 +7253,8 @@ class PwMEvCardEditor extends PwMPowerFlowCardEditor {
         // Leave the defaults out of the YAML.
         if (Number(c.scale) >= 100) delete c.scale;
         if (Number(c.text_size) === 100) delete c.text_size;
-        if (Number(c.stale_minutes) === PWM_STALE_DEFAULT_MINUTES) delete c.stale_minutes;
+        // The warning is gone from this card: an old setting is dropped.
+        delete c.stale_minutes;
         this._fire();
       });
     pwmHeaderStatesEditor(this.querySelector("#hs"), this._hass, c.header_entities,
