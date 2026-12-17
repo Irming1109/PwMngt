@@ -15,8 +15,9 @@ While the switch is on, for each charger with a writer:
   how often that is (at most every 45 s, at once for the fuse). At
   startup and when the switch is turned on, a charger that already runs
   the command isn't written to (an Easee write is a cloud API call).
-- Every FOLLOW_CHECK_AFTER -- after a write and on and on while the
-  command stands -- the charger's own entities must show the command; if
+- WRITE_CHECK_AFTER after a new command is written, then every
+  FOLLOW_CHECK_AFTER while the command stands (also after a resend), the
+  charger's own entities must show the command; if
   not, it is written again, at most FOLLOW_MAX_RESENDS times in a row,
   then a Repair (also when the writes fail). The Repair goes when the
   charger follows. Checking on, not only after a write, catches a charger
@@ -24,6 +25,9 @@ While the switch is on, for each charger with a writer:
   is unplugged -- or is changed from its own app.
 - The logbook gets the starts, stops, phase switches, resends and
   failures -- not the current adjustments.
+- The first check comes soon after a write: Easee's integration logs a
+  failing set_circuit_dynamic_limit without raising it, so a write can
+  fail unseen (Claus 2026-12-17: 13 A failed and took 3 min to resend).
 
 Turned off, every charger is stopped once (Claus 2026-12-17): Node-RED
 starts afresh from its own decisions, rather than taking over a charge
@@ -64,6 +68,9 @@ CHARGER_WRITERS: dict[str, type[ChargerWriter]] = {
 }
 
 FOLLOW_CHECK_AFTER = timedelta(minutes=3)
+# An Easee shows a new limit within seconds; an Easee start enables the
+# charger 10 s into the write, before this counts.
+WRITE_CHECK_AFTER = timedelta(seconds=30)
 FOLLOW_MAX_RESENDS = 2
 
 # The switch's "status" attribute (translated in strings.json under
@@ -302,11 +309,16 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
                 return
             state.resends = 0
             description = wanted.describe() if is_event(state.written, wanted) else None
-            await self._async_write(charger_id, writer, wanted, description)
+            await self._async_write(charger_id, writer, wanted, description, WRITE_CHECK_AFTER)
             self.async_write_ha_state()
 
     async def _async_write(
-        self, charger_id: str, writer: ChargerWriter, wanted: WantedCharge, description: str | None
+        self,
+        charger_id: str,
+        writer: ChargerWriter,
+        wanted: WantedCharge,
+        description: str | None,
+        check_after: timedelta = FOLLOW_CHECK_AFTER,
     ) -> None:
         """One write and its follow-up check. A failing write is retried
         by the check, like a charger that doesn't follow."""
@@ -323,10 +335,10 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
             if description:
                 self._log(charger_id, description)
         if self._attr_is_on:
-            self._schedule_check(charger_id)
+            self._schedule_check(charger_id, check_after)
 
     @callback
-    def _schedule_check(self, charger_id: str) -> None:
+    def _schedule_check(self, charger_id: str, after: timedelta = FOLLOW_CHECK_AFTER) -> None:
         state = self._states[charger_id]
         state.cancel()
 
@@ -335,10 +347,11 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
             state.cancel_check = None
             self.hass.async_create_task(self._async_check(charger_id))
 
-        state.cancel_check = event.async_call_later(self.hass, FOLLOW_CHECK_AFTER, _check)
+        state.cancel_check = event.async_call_later(self.hass, after, _check)
 
     async def _async_check(self, charger_id: str) -> None:
-        """Every FOLLOW_CHECK_AFTER: does the charger run what was written?
+        """WRITE_CHECK_AFTER a write, then every FOLLOW_CHECK_AFTER: does
+        the charger run what was written?
         Always schedules the next check while the switch is on."""
         async with self._lock:
             state = self._states[charger_id]
