@@ -62,7 +62,7 @@ Differences from Node-RED (#40, #193):
   stays at 6 A, as Node-RED did for charger 2.
 - Only Node-RED's "Auto" battery share (no "Ladebokse PV styring").
 - The phases used are measured (data/charger_data.py), not ordered; a
-  phase-up that the car doesn't follow is retried, and after 3 attempts
+  phase-up that the car doesn't follow is retried, and after 2 attempts
   the car's measured phases are its ceiling for the session.
 - A phase switch is only for Easee: Node-RED stopped a Wallbox instead.
 - Node-RED bugs not ported (#191): the second charger's minimum power is
@@ -219,9 +219,11 @@ PHASE_SWITCH_PAUSE = timedelta(minutes=2)
 # "Faseskift Ja (aktiv)" for 10 min: no new phase-up meanwhile.
 PHASE_SWITCH_LOCK = timedelta(minutes=10)
 # Issue #193: a phase-up the car doesn't follow is tried again after 4
-# minutes, up to 3 times.
+# minutes -- 2 attempts in all, the first phase-up included (Claus
+# 2026-12-17: each attempt is 6 A for ~2 min, and a car that only charges
+# on 1 phase got 3).
 PHASE_RETRY_AFTER = timedelta(minutes=4)
-PHASE_MAX_ATTEMPTS = 3
+PHASE_MAX_ATTEMPTS = 2
 # Issue #194: a charge started outside PwMngt is followed through a short
 # "Paused" -- an Easee pauses for a moment while a charge starts.
 EXTERNAL_PAUSE_GRACE = timedelta(minutes=1)
