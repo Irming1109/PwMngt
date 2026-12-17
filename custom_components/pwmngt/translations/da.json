@@ -562,7 +562,9 @@
               "km_reached": "Bestilte km nået",
               "car_full": "Bilen er fuld",
               "order_reset": "Bestilling nulstillet",
-              "ordered_tonight": "Bestilt til i nat"
+              "ordered_tonight": "Bestilt til i nat",
+              "external_stopped": "Ladning startet uden for PwMngt stoppet",
+              "fuse_limit": "Skruet ned for hovedsikringen"
             }
           },
           "stage": {
@@ -626,6 +628,23 @@
           },
           "last_min_soc_write": {
             "name": "Sidste skrivning af min SoC"
+          }
+        }
+      },
+      "charger_control": {
+        "state_attributes": {
+          "status": {
+            "name": "Status",
+            "state": {
+              "off": "Slået fra",
+              "active": "Aktiv",
+              "no_writer": "Ingen lader, PwMngt kan skrive til",
+              "write_failed": "Sidste skrivning til en lader fejlede",
+              "not_following": "En lader følger ikke sin kommando"
+            }
+          },
+          "written": {
+            "name": "Skrevet"
           }
         }
       }
@@ -699,6 +718,10 @@
     "charger_phase_current_disabled": {
       "title": "PwMngt: {charger} har sin sensor for strøm pr. fase slået fra",
       "description": "Sensoren **{entity_id}** på laderen bag {charger} er slået fra. Den viser strømmen på hver fase, som PwMngt bruger til at se, hvor mange faser en bil lader på (1, 2 eller 3). Uden den skønnes faserne kun ud fra ladeeffekten, og en bil, der sænker farten tæt på fuld, kan så ligne en 1-faset bil.\n\nSådan retter du det: Indstillinger -> Enheder og tjenester -> Entiteter -> find **{entity_id}** -> Aktivér. Advarslen forsvinder af sig selv, når sensoren er slået til."
+    },
+    "charger_not_following": {
+      "title": "{charger} følger ikke ladekommandoen",
+      "description": "PwMngt's Charger control har sendt \"{command}\" til {charger} 3 gange, men laderens egne entities viser det ikke -- eller skrivningerne fejlede.\n\nTjek laderen og dens integration (forbindelse, Easee's cloud og dens grænse for API-kald, Wallbox-portalen), og om noget andet (Node-RED, laderens app, en anden automation) styrer laderen. Advarslen forsvinder af sig selv, når laderen følger igen."
     }
   },
   "services": {

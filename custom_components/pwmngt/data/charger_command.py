@@ -1,7 +1,8 @@
-"""Charger command: what PwMngt wants each charger to do -- a shadow of
-Node-RED's charging control, written to a sensor and never sent to a
-charger (issue #193). Like battery_command at first: it can be compared
-with Node-RED's own decisions before anything acts on it (#195, #199).
+"""Charger command: what PwMngt wants each charger to do -- a port of
+Node-RED's charging control, written to a sensor (issue #193). With
+"Charger control" on (PwM EV), charger/control.py writes it to the
+chargers (issue #199); off, it is a shadow that can be compared with
+Node-RED's own decisions.
 
 Port of Claus's Node-RED charging control on tab "Ladebokse", from
 Claus's export dated 28-10-2026 -- Claus's version is the reference:
@@ -44,7 +45,14 @@ Differences from Node-RED (#40, #193):
 - A charge PwMngt didn't start is taken over as a solar charge when there
   is surplus, so the decisions follow the same inputs as Node-RED while it
   still steers the chargers; without surplus it is only followed (mode
-  "external" -- no stop, no logbook; #199 will stop it).
+  "external" -- no stop, no logbook) while "Charger control" is off, and
+  stopped while it is on (issue #199, Claus 2026-12-17): an ordered charge
+  on the card is then the way to charge from the grid.
+- Issue #199 (Claus 2026-12-17): besides Node-RED's fuse check at each
+  adjustment (fuse x 0.8, every 45 s), every 10 s check turns a running
+  charge down at once by what a phase is above fuse x FUSE_CUT_FACTOR --
+  the battery's limit (data/battery_charge_level.py) -- to 6 A at the
+  least.
 - Orders (#194, Claus 2026-12-15): km (10-490) or full -- until the car
   stops, not Node-RED's 1000 km. An order placed before the car is plugged
   in waits; unplugging ends it. "Charge tonight" that hasn't started by 06
@@ -97,7 +105,7 @@ from ..const import (
 )
 from ..devices import charger_device_info, installed_chargers
 from ..helpers.state_helper import read_float_state
-from ..properties import hub_properties, pv_properties
+from ..properties import charger_properties, hub_properties, pv_properties
 from .charger_data import (
     STATE_ACTIVE_MANUAL,
     STATE_ACTIVE_SOLAR,
@@ -161,6 +169,8 @@ REASON_KM_REACHED = "km_reached"
 REASON_CAR_FULL = "car_full"
 REASON_ORDER_RESET = "order_reset"
 REASON_ORDERED_TONIGHT = "ordered_tonight"
+REASON_EXTERNAL_STOPPED = "external_stopped"
+REASON_FUSE = "fuse_limit"
 _ORDER_REASONS = {MODE_MANUAL: REASON_MANUAL, MODE_TONIGHT: REASON_TONIGHT, MODE_DAILY: REASON_DAILY}
 REASONS = [
     REASON_NOT_INSTALLED,
@@ -192,6 +202,8 @@ REASONS = [
     REASON_CAR_FULL,
     REASON_ORDER_RESET,
     REASON_ORDERED_TONIGHT,
+    REASON_EXTERNAL_STOPPED,
+    REASON_FUSE,
 ]
 
 # Start checks run on every balance update (Node-RED's trigger-state on
@@ -244,6 +256,11 @@ START_CHECK_MIN_W = 100.0
 START_CHECK_MARGIN = 1.1
 # Node-RED's tariff fuse margin.
 FUSE_FACTOR = 0.8
+# Issue #199: the fast fuse cut -- a phase above fuse x FUSE_CUT_FACTOR
+# turns the charges down at once; the next cut waits FUSE_CUT_HOLD, so the
+# chargers can follow before the phases are read again.
+FUSE_CUT_FACTOR = 0.95
+FUSE_CUT_HOLD = timedelta(seconds=30)
 # Two chargers above the combined maximum: the prioritized and the other
 # charger's current (A) per maximum.
 COMBINED_SPLIT = {16: (10, 6), 20: (14, 6), 25: (16, 9), 30: (16, 14)}
@@ -342,6 +359,10 @@ class SharedInputs:
     max_combined_a: int
     # PwM PV's PV total (W) -- the sun's production now.
     pv_power_w: float = 0.0
+    # Issue #199: the tariff fuse (A), for the fast fuse cut, and whether
+    # "Charger control" is on (PwMngt writes to the chargers).
+    fuse_a: float | None = None
+    charger_control: bool = False
 
 
 @dataclass
@@ -1010,8 +1031,12 @@ def run(
             continue
 
         # Issue #194: a charge started outside PwMngt without surplus is
-        # only followed -- no stop, no logbook (until #199 stops it).
+        # only followed -- no stop, no logbook -- unless PwMngt steers the
+        # chargers (#199).
         if charging and control.mode == MODE_EXTERNAL:
+            if shared.charger_control:
+                stop(cid, REASON_EXTERNAL_STOPPED)
+                continue
             if charger.state in _ACTIVE_STATES:
                 control.current_a = int(charger.current_a or control.current_a or MIN_CURRENT_A)
                 control.phases = calc_phases(charger, control)
@@ -1044,7 +1069,10 @@ def run(
             control.stage_since = now
             if not surplus:
                 # Issue #194: Node-RED's night or manual charge, or the
-                # charger's own app.
+                # charger's own app -- stopped while PwMngt steers (#199).
+                if shared.charger_control:
+                    stop(cid, REASON_EXTERNAL_STOPPED)
+                    continue
                 control.mode = MODE_EXTERNAL
                 control.reason = REASON_EXTERNAL
                 continue
@@ -1142,6 +1170,10 @@ def run(
         if control.phases is None:
             control.phases = calc_phases(charger, control)
 
+    _cut_for_fuse(
+        [cid for cid in active if ctl[cid].command == COMMAND_CHARGE], ctl, shared
+    )
+
     # Pass 3: starts.
     for cid, charger in chargers.items():
         control = ctl[cid]
@@ -1180,6 +1212,36 @@ def run(
         control.last_adjust = now
         log(cid, f"start pv ({reason}), {control.phases} phase(s)")
     return result
+
+
+def fuse_excess_a(shared: SharedInputs) -> float:
+    """Issue #199: how far (A) the most loaded phase is above fuse x
+    FUSE_CUT_FACTOR -- 0 when it isn't, or the fuse isn't known."""
+    if not shared.fuse_a:
+        return 0.0
+    return max(max(shared.fuse_loads_a) - shared.fuse_a * FUSE_CUT_FACTOR, 0.0)
+
+
+def _cut_for_fuse(running: list[str], ctl: dict[str, ChargerControl], shared: SharedInputs) -> None:
+    """Issue #199: the fast fuse cut -- see the module docstring. The
+    charger that isn't prioritized goes down first."""
+    excess = math.ceil(fuse_excess_a(shared))
+    if excess <= 0:
+        return
+    now = shared.now
+    for cid in sorted(running, key=lambda cid: cid == shared.priority):
+        control = ctl[cid]
+        if control.last_adjust is not None and now - control.last_adjust < FUSE_CUT_HOLD:
+            continue
+        cut = min(excess, control.current_a - MIN_CURRENT_A)
+        if cut <= 0:
+            continue
+        control.current_a -= cut
+        control.reason = REASON_FUSE
+        control.last_adjust = now
+        excess -= cut
+        if excess <= 0:
+            return
 
 
 def _order_phases(
@@ -1436,6 +1498,8 @@ class ChargerCommandController:
             pv_direct_w=_float(self._state(entity_map.get(ENTITY_KEY_PV_DIRECT_CONSUMPTION))) or 0.0,
             sale_price=hub_properties.sale_price_now(hass, now)[0],
             fuse_limit_a=fuse * FUSE_FACTOR if fuse is not None else None,
+            fuse_a=fuse,
+            charger_control=charger_properties.charger_control_on(hass, entry),
             fuse_loads_a=tuple(
                 _float(self._state(entity_map.get(key))) or 0.0
                 for key in (ENTITY_KEY_MAIN_FUSE_LOAD_L1, ENTITY_KEY_MAIN_FUSE_LOAD_L2, ENTITY_KEY_MAIN_FUSE_LOAD_L3)
@@ -1508,8 +1572,8 @@ class _StoredControl(ExtraStoredData):
 
 
 class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
-    """Issue #193: the charger command -- written here only, never sent to
-    a charger (#199 will)."""
+    """Issue #193: the charger command -- sent to the charger by
+    charger/control.py while "Charger control" is on (#199)."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False

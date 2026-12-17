@@ -317,11 +317,11 @@ _CHARGER_STATE_ACTIVE_MANUAL = "Active - manual"
 # charge) or a charge started outside PwMngt without surplus -- the battery
 # is locked at once, like Node-RED's "Aktiv - manuel". A solar charge keeps
 # #33's lock after 80 s of discharge (Claus 2026-12-15).
-# Off for now (Claus 2026-12-16): while Node-RED runs the chargers, only
-# what they actually do may lock the battery (#33's lock on the measured
-# charger power) -- an order on the charger card (#201) must have no effect.
-# Turned on again with PwMngt's own charger control (#199).
-_READ_CHARGER_STATES = False
+# Only while "Charger control" is on (#199, charger_properties.
+# charger_control_on()): while Node-RED runs the chargers, only what they
+# actually do may lock the battery (#33's lock on the measured charger
+# power) -- an order on the charger card (#201) must have no effect
+# (Claus 2026-12-16).
 # Issue #33: how long a charger's power sensor may be unavailable/unknown
 # while the last known "car charging" is kept -- a Wallbox drops out for a
 # minute or two now and then, and each unlock/relock is an inverter write.
@@ -2139,9 +2139,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
 
     def _charger_state_entity_ids(self) -> list[str]:
         """Each charger's State sensor (data/charger_data.py),
-        looked up by unique_id -- none while _READ_CHARGER_STATES is off."""
-        if not _READ_CHARGER_STATES:
-            return []
+        looked up by unique_id."""
         registry = er.async_get(self.hass)
         entity_ids = []
         for charger in installed_chargers(self._entry):
@@ -2355,7 +2353,9 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
                 state.state
                 for entity_id in self._charger_state_entity_ids()
                 if (state := self.hass.states.get(entity_id)) is not None
-            ],
+            ]
+            if charger_properties.charger_control_on(self.hass, self._entry)
+            else [],
             battery_min_soc=battery_min_soc,
             car_charging_lock=self._update_car_charging_lock(),
             grid_feeds_battery=grid_feeds_battery(

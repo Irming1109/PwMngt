@@ -6151,6 +6151,8 @@ const PWM_EV_TEXTS = {
       tonight_charge: "Charge tonight is running",
       daily_charge: "The daily charge is running",
       external_charge: "A charge started outside PwMngt",
+      external_stopped: "Stopped – a charge started outside PwMngt",
+      fuse_limit: "Turned down – the main fuse is near its limit",
       km_reached: "The ordered km are reached",
       car_full: "The connected car is full",
       order_reset: "The order was cancelled",
@@ -6261,6 +6263,8 @@ const PWM_EV_TEXTS = {
       tonight_charge: "Lad i nat er i gang",
       daily_charge: "Daglig opladning er i gang",
       external_charge: "Ladning startet uden for PwMngt",
+      external_stopped: "Stoppet – ladning startet uden for PwMngt",
+      fuse_limit: "Skruet ned – hovedsikringen er tæt på grænsen",
       km_reached: "De bestilte km er nået",
       car_full: "Den tilsluttede bil er fuld",
       order_reset: "Bestillingen er annulleret",
@@ -6356,8 +6360,8 @@ const PWM_EV_STATUS_TONES = {
   ok: ["surplus", "start_surplus", "start_battery_full", "startup", "unstable_sun", "phase_down", "phase_up",
     "phase_retry", "phase_switching", "manual_charge", "tonight_charge", "daily_charge", "external_charge"],
   wait: ["waiting_for_surplus", "waiting_for_priority", "stopped_recently", "ordered_tonight",
-    "charger_offline_hold", "deferred"],
-  stop: ["price_above_max", "battery_below_buffer", "pv_share_too_low", "charger_offline"],
+    "charger_offline_hold", "deferred", "fuse_limit"],
+  stop: ["price_above_max", "battery_below_buffer", "pv_share_too_low", "charger_offline", "external_stopped"],
 };
 const PWM_EV_TONE_COLORS = {
   ok: "var(--success-color, #43a047)",

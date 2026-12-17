@@ -101,6 +101,13 @@ CHARGER_ROLE_SESSION_ENERGY = "session_energy"
 CHARGER_ROLE_SET_CURRENT = "set_current"
 CHARGER_ROLE_PHASE_CURRENT = "phase_current"
 CHARGER_ROLE_ENABLED = "enabled"
+# Issue #199: the Wallbox entities charger/wallbox.py writes to -- Node-RED's
+# "Indstil Wallbox til ny styrke", "Wallbox unpause"/"Wallbox Pause" and
+# "Wallbox lås op". An Easee is written through its device
+# (easee.set_circuit_dynamic_limit), not an entity.
+CHARGER_ROLE_CURRENT_SETTING = "current_setting"
+CHARGER_ROLE_PAUSE_RESUME = "pause_resume"
+CHARGER_ROLE_LOCK = "lock"
 CHARGER_ENTITY_TRANSLATION_KEYS: dict[str, dict[str, tuple[str, str]]] = {
     "easee": {
         CHARGER_ROLE_STATUS: ("sensor", "easee_status"),
@@ -115,6 +122,9 @@ CHARGER_ENTITY_TRANSLATION_KEYS: dict[str, dict[str, tuple[str, str]]] = {
         CHARGER_ROLE_POWER: ("sensor", "charging_power"),
         CHARGER_ROLE_SESSION_ENERGY: ("sensor", "added_energy"),
         CHARGER_ROLE_SET_CURRENT: ("sensor", "max_charging_current"),
+        CHARGER_ROLE_CURRENT_SETTING: ("number", "maximum_charging_current"),
+        CHARGER_ROLE_PAUSE_RESUME: ("switch", "pause_resume"),
+        CHARGER_ROLE_LOCK: ("lock", "lock"),
     },
 }
 # Easee's per-phase current attributes on its "current" sensor, L1-L3.

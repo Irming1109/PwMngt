@@ -75,7 +75,7 @@ def charger_entities(hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -
     its consumption source -- on (platform, translation_key)."""
     platform = CHARGER_TYPE_INTEGRATION_DOMAINS.get(charger_type(hass, entry, charger_id) or "")
     keys = CHARGER_ENTITY_TRANSLATION_KEYS.get(platform or "")
-    device_id = _charger_device_id(hass, entry, charger_id)
+    device_id = charger_device_id(hass, entry, charger_id)
     if keys is None or device_id is None:
         return ChargerEntities(platform, {}, {})
     registry = er.async_get(hass)
@@ -97,9 +97,10 @@ def charger_entities(hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -
     return ChargerEntities(platform, entity_ids, disabled)
 
 
-def _charger_device_id(hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -> str | None:
+def charger_device_id(hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -> str | None:
     """The device registry id of the charger itself: the wizard's
-    "Charging device" text, else the device of its consumption source."""
+    "Charging device" text, else the device of its consumption source.
+    Also what charger/easee.py writes to (issue #199)."""
     state = hass.states.get(_pwm_entity_id(hass, entry, "text", f"{charger_id}_charging_device_id") or "")
     if state is not None and state.state not in ("", "unknown", "unavailable"):
         return state.state
@@ -108,6 +109,13 @@ def _charger_device_id(hass: HomeAssistant, entry: ConfigEntry, charger_id: str)
             source_entry = er.async_get(hass).async_get(source)
             return source_entry.device_id if source_entry is not None else None
     return None
+
+
+def charger_control_on(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Issue #199: whether "Charger control" on PwM EV is on -- PwMngt
+    writes the Charger commands to the chargers (charger/control.py)."""
+    state = hass.states.get(_pwm_entity_id(hass, entry, "switch", "ev_charger_control") or "")
+    return state is not None and state.state == "on"
 
 
 def _pwm_entity_id(hass: HomeAssistant, entry: ConfigEntry, domain: str, suffix: str) -> str | None:

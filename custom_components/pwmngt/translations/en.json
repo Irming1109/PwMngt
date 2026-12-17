@@ -377,6 +377,10 @@
     "charger_phase_current_disabled": {
       "title": "PwMngt: {charger} has its per-phase current sensor disabled",
       "description": "The sensor **{entity_id}** on the charger behind {charger} is disabled. It shows the current on each phase, which PwMngt uses to see how many phases a car charges on (1, 2 or 3). Without it, the phases are only estimated from the charging power, which can mistake a car that slows down near full for a 1-phase car.\n\nTo fix: Settings -> Devices & services -> Entities -> find **{entity_id}** -> Enable. This warning clears itself once the sensor is enabled."
+    },
+    "charger_not_following": {
+      "title": "{charger} doesn't follow the charger command",
+      "description": "PwMngt's Charger control has sent \"{command}\" to {charger} 3 times, but the charger's own entities don't show it -- or the writes failed.\n\nCheck the charger and its integration (connection, Easee's cloud and its limit on API calls, the Wallbox portal), and whether something else (Node-RED, the charger's app, another automation) controls the charger. This warning clears itself when the charger follows again."
     }
   },
   "entity": {
@@ -663,7 +667,9 @@
               "km_reached": "Ordered km reached",
               "car_full": "Car is full",
               "order_reset": "Order reset",
-              "ordered_tonight": "Ordered for tonight"
+              "ordered_tonight": "Ordered for tonight",
+              "external_stopped": "Charge started outside PwMngt stopped",
+              "fuse_limit": "Turned down for the main fuse"
             }
           },
           "stage": {
@@ -732,6 +738,24 @@
       },
       "skip_daily_charge_tonight": {
         "name": "Skip daily charge tonight"
+      },
+      "charger_control": {
+        "name": "Charger control",
+        "state_attributes": {
+          "status": {
+            "name": "Status",
+            "state": {
+              "off": "Off",
+              "active": "Active",
+              "no_writer": "No charger PwMngt can write to",
+              "write_failed": "Last write to a charger failed",
+              "not_following": "A charger doesn't follow its command"
+            }
+          },
+          "written": {
+            "name": "Written"
+          }
+        }
       }
     }
   },

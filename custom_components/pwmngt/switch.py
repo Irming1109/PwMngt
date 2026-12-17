@@ -11,8 +11,8 @@
   the coming night -- PwMngt turns it off at 06 (data/charger_command.py).
   Node-RED's "efterfyld", which had no reset of its own.
 - Charger control (PwM EV, issue #192): one switch for every charger --
-  will let PwMngt talk to the chargers itself (issue #199). Off by
-  default; until then nothing reads it.
+  lets PwMngt write each charger's Charger command to the charger itself
+  (issue #199) -- see charger/control.py. Off by default.
 """
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
@@ -23,7 +23,8 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import use_description_key_as_translation_key
 from .const import CONF_ENTITY_MAP, ENTITY_KEY_MAIN_METER_POWER
-from .devices import charger_device_info, ev_device_info, ev_installed, installed_chargers, pv_device_info
+from .devices import charger_device_info, ev_installed, installed_chargers, pv_device_info
+from .charger.control import PwMngtChargerControlSwitch
 from .inverter.control import PwMngtInverterControlSwitch
 
 # New (issue #124) -- no Node-RED counterpart: in Node-RED the translator
@@ -45,9 +46,9 @@ TENANTS_COVER_DESCRIPTION = SwitchEntityDescription(
 )
 
 
-# Issue #192 -- no Node-RED counterpart (#195 adds a selector in Node-RED
-# itself). Like Inverter control, a control rather than a setting. Nothing
-# reads it yet: turning it on has no effect until #199 (Claus 2026-12-16).
+# Issue #192/#199 -- no Node-RED counterpart: Node-RED checks the switch
+# and sends nothing to the chargers while it is on. Like Inverter control,
+# a control rather than a setting.
 CHARGER_CONTROL_DESCRIPTION = SwitchEntityDescription(
     key="charger_control",
     name="Charger control",
@@ -101,14 +102,6 @@ class PwMngtTenantsCoverSwitch(PwMngtSettingSwitch):
 
     def __init__(self, description: SwitchEntityDescription, entry: ConfigEntry) -> None:
         super().__init__(description, f"{entry.entry_id}_pv_{description.key}", pv_device_info(entry))
-
-
-class PwMngtChargerControlSwitch(PwMngtSettingSwitch):
-    """Issue #192: shared by every charger, on PwM EV. Not shown on the
-    charger card (#201) -- only under PwM EV."""
-
-    def __init__(self, description: SwitchEntityDescription, entry: ConfigEntry) -> None:
-        super().__init__(description, f"{entry.entry_id}_ev_{description.key}", ev_device_info(entry))
 
 
 class PwMngtSkipDailyChargeSwitch(PwMngtSettingSwitch):
