@@ -1668,6 +1668,16 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                     tenants = None
                 else:
                     tenants_kwh = max(tenants[0], 0.0)
+        # With tenants, the purchase is the main meter's and the consumption
+        # the house's plus the tenants'. The grid charge below must use the
+        # same pair: the house counter alone left the tenants' kWh in
+        # "bought for the battery", and so out of the purchase -- own
+        # production rose by the tenants' use in every grid charge hour
+        # (Claus 2026-12-17, ~1.7 kr/h).
+        purchase_consumption, purchase_import = household_consumption, grid_import
+        if tenants is not None and purchase_ready:
+            purchase_consumption = household_consumption + tenants_kwh
+            purchase_import = tenants[1]
         battery_grid_charge, battery_grid_charge_state = self._read_counter(
             self._battery_grid_charge_entity_id, counters.battery_grid_charge
         )
@@ -1691,8 +1701,8 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                 last_hour_real_price,
                 grid_bought_for_battery(
                     battery_grid_charge,
-                    grid_import,
-                    None if household_fresh else household_consumption,
+                    purchase_import,
+                    None if household_fresh else purchase_consumption,
                 ),
                 battery_discharge,
                 grid_discharge_pct_cum,
@@ -1726,10 +1736,6 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                 self.hass, self._entry
             )
             current_tax_period_id = self._current_tax_period_id()
-            purchase_consumption, purchase_import = household_consumption, grid_import
-            if tenants is not None:
-                purchase_consumption = household_consumption + tenants_kwh
-                purchase_import = tenants[1]
             self._ledger.purchase = calculate_purchase_prices(
                 self._ledger.purchase,
                 last_hour_real_price,
