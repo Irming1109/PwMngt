@@ -214,7 +214,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import event
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
 from ..const import CONF_ENTITY_MAP, DOMAIN, ENTITY_KEY_BATTERY_POWER, ENTITY_KEY_BATTERY_SOC
@@ -233,6 +233,7 @@ from ..select import (
     signal_manual_charge,
     signal_set_battery_command,
 )
+from .power_budget import BatteryWish, get_budget, signal_power_budget
 from .battery_charge_decision import (
     HOUR_MARK_CHARGED,
     HOUR_MARK_EXTENDED,
@@ -974,6 +975,12 @@ class PwMngtBatteryChargeLevelController:
                 timedelta(seconds=_MANUAL_CHECK_SECONDS),
             )
         )
+        # Issue #196: the battery's share of the power budget changed.
+        self._unsubscribers.append(
+            async_dispatcher_connect(
+                self.hass, signal_power_budget(self._entry.entry_id), self._handle_budget_changed
+            )
+        )
 
     @callback
     def async_stop(self) -> None:
@@ -1100,6 +1107,54 @@ class PwMngtBatteryChargeLevelController:
         self._run_charge_level()
 
     @callback
+    def _handle_budget_changed(self) -> None:
+        """Issue #196: check again when the battery's share of the power
+        budget changes -- only while it wants to charge from the grid."""
+        if get_budget(self._entry.entry_id).battery(dt_util.utcnow()) is not None:
+            self._schedule_rate_limited_run()
+
+    def _clear_budget_wish(self) -> None:
+        get_budget(self._entry.entry_id).set_battery(None, dt_util.utcnow())
+
+    def _apply_budget(
+        self,
+        result: str,
+        wants: bool,
+        levels: tuple[int, ...],
+        loads: tuple[float | None, float | None, float | None],
+        max_charge_raw: float | None,
+        own_w: float,
+        current_pct: int,
+    ) -> str:
+        """Issue #196: while "Charger control" is on, the battery's grid
+        charge shares the main fuse with the ordered car charges -- the
+        cars first. Tells the budget what the battery wants and returns
+        result lowered to the battery's share (never raised)."""
+        budget = get_budget(self._entry.entry_id)
+        now = dt_util.utcnow()
+        if not budget.active or not wants or not levels:
+            budget.set_battery(None, now)
+            return result
+        budget.set_battery(
+            BatteryWish(
+                levels=levels,
+                max_charge_w=_battery_max_charge_full(max_charge_raw),
+                own_w=max(own_w, 0.0),
+                current_pct=current_pct,
+            ),
+            now,
+        )
+        allocation = budget.allocate(self._read_tariff_fuse_size(), loads, now)
+        if allocation is None or result not in _ACTIVE_CHARGE_COMMANDS:
+            return result
+        if allocation.battery_pct is None:
+            LOGGER.debug("PwMngt: battery grid charge paused -- the cars use the fuse (power budget)")
+            return _COMMAND_INTERNAL
+        if charge_level_pct(result) > allocation.battery_pct:
+            return f"charge_now_{allocation.battery_pct}"
+        return result
+
+    @callback
     def _handle_soc_trigger(self, state_event) -> None:
         old_state = state_event.data.get("old_state")
         new_state = state_event.data.get("new_state")
@@ -1155,6 +1210,7 @@ class PwMngtBatteryChargeLevelController:
             self._read_charge_status() or "unknown",
         )
         self._today_charge_start = None
+        self._clear_budget_wish()
         self._apply_result(_COMMAND_INTERNAL)
 
     def _fuse_phase_stands_still(self) -> bool:
@@ -1181,12 +1237,14 @@ class PwMngtBatteryChargeLevelController:
         if pv_properties.is_battery_mode_manual(self.hass, self._entry):
             # select.battery_mode (select.py) is "manual" -- see module
             # docstring. battery_command is left exactly as it is.
+            self._clear_budget_wish()
             return
         today_hours = self._today_charge_hours()
         today_hour = dt_util.now().hour in today_hours
         if not today_hour and self._read_charge_status() != _STATUS_YES_TODAY:
             # Issue #75: no plan for this hour -- only a charge today's
             # hours started is stopped (Node-RED wrote nothing here).
+            self._clear_budget_wish()
             self._stop_today_charge()
             return
         battery_target = self._today_charge_target() if today_hour else self._read_target()
@@ -1227,7 +1285,24 @@ class PwMngtBatteryChargeLevelController:
         )
         result, night_plan = calculate_battery_charge_level(inputs)
         if result is None:
+            self._clear_budget_wish()
             return
+        # Issue #196: the cars' share of the fuse first.
+        result = self._apply_budget(
+            result,
+            wants=fuse_limited(
+                result,
+                night_plan,
+                inputs.hour_is_cheap,
+                inputs.battery_soc is not None and inputs.battery_soc >= battery_target,
+            )
+            or result in _ACTIVE_CHARGE_COMMANDS,
+            levels=_AUTOMATIC_LEVELS,
+            loads=(inputs.fuse_load_l1, inputs.fuse_load_l2, inputs.fuse_load_l3),
+            max_charge_raw=inputs.battery_max_charge_raw,
+            own_w=inputs.battery_charge_power,
+            current_pct=inputs.current_pct,
+        )
         if result in _ACTIVE_CHARGE_COMMANDS:
             self._charge_hour = this_hour
         if night_plan == _NIGHT_SKIP and self._skip_logged != this_hour:
@@ -1372,6 +1447,18 @@ class PwMngtBatteryChargeLevelController:
             current_pct=charge_level_pct(self._read_battery_command()),
         )
         result = calculate_manual_charge_level(inputs)
+        if result is not None:
+            # Issue #196: the cars' share of the fuse first.
+            requested_pct = charge_level_pct(requested)
+            result = self._apply_budget(
+                result,
+                wants=True,
+                levels=tuple(pct for pct in _MANUAL_LEVELS if pct <= requested_pct),
+                loads=(inputs.fuse_load_l1, inputs.fuse_load_l2, inputs.fuse_load_l3),
+                max_charge_raw=inputs.battery_max_charge_raw,
+                own_w=inputs.battery_charge_power,
+                current_pct=inputs.current_pct,
+            )
         if result is None or result == self._read_battery_command():
             return
         unreadable = any(
@@ -1435,6 +1522,7 @@ class PwMngtBatteryChargeLevelController:
     def _end_manual_charge(self, reason: str) -> None:
         LOGGER.info("PwMngt: manual battery charge ended -- %s", reason)
         self._manual_idle_since = None
+        self._clear_budget_wish()
         async_dispatcher_send(self.hass, signal_manual_charge(self._entry.entry_id), None)
 
     # -- charge watchdog (issue #37) -----------------------------------------
@@ -1675,6 +1763,9 @@ class PwMngtBatteryChargeLevelController:
         reached_target: float | None = None,
         fuse_check: dict | None = None,
     ) -> None:
+        if reached_target is not None:
+            # Issue #196: a reached target wants nothing more from the fuse.
+            self._clear_budget_wish()
         if result == _COMMAND_INTERNAL and not currently_charging(self._read_battery_command()):
             # Node-RED's "Lader vi ?" gate: only actually stop a charge
             # that's active -- see module docstring.

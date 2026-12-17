@@ -48,6 +48,7 @@ from .const import (
 from .devices import charger_device_info, installed_chargers, hub_device_info, pv_device_info
 from .data.balance_data import PwM_BALANCE_DATA_SENSORS, PwMngtBalanceDataSensor
 from .data.charger_command import ChargerCommandController, PwMngtChargerCommandSensor
+from .data.power_budget import PwMngtPowerBudgetSensor
 from .data.charger_data import ChargerTracker, charger_data_entities
 from .data.consumption_data import (
     PwM_CONSUMPTION_DATA_SENSORS,
@@ -311,6 +312,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         sensors.append(PwMngtChargerCommandSensor(entry, charger, charger_command))
         for description in PwM_CHARGER_SENSORS:
             sensors.append(PwMngtChargerSensor(description, entry, charger))
+    if chargers:
+        # Issue #196: the shared power budget between battery and cars.
+        sensors.append(PwMngtPowerBudgetSensor(entry))
 
     use_description_key_as_translation_key(sensors)
     async_add_entities(sensors)

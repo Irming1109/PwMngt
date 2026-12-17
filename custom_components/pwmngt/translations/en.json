@@ -709,6 +709,16 @@
             "name": "Charge tonight full"
           }
         }
+      },
+      "power_budget": {
+        "name": "Power budget",
+        "state": {
+          "idle": "Idle",
+          "battery": "Battery only",
+          "cars": "Cars only",
+          "shared": "Battery and cars",
+          "cars_first": "Cars first, battery paused"
+        }
       }
     },
     "switch": {

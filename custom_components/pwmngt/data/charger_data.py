@@ -358,6 +358,9 @@ class ChargerData:
     # since its last report -- SessionEnergy).
     reported_session_kwh: float | None = None
     phase_session: PhaseSession = field(default_factory=PhaseSession)
+    # Issue #196: the current on each of the charger's phases (P1-P3) --
+    # Easee's own per phase, else the power on the phases it charges on.
+    phase_currents: tuple[float, float, float] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -492,25 +495,49 @@ class ChargerTracker:
         data.km = km_charged(data.session_kwh, self._select_float("driving_distance_km_per_kwh"))
         data.remaining = remaining_km(self._select_option("daily_charge_limit"), data.km)
 
+        easee_currents = self._easee_phase_currents(ids)
+        data.phase_currents = self._phase_currents(easee_currents, power_w, data.phase_session.phases)
         if data.state == STATE_NO_CAR:
             data.phase_session = PhaseSession()
             return
-        reading, source = self._phase_reading(ids, power_w, current_a)
+        reading, source = self._phase_reading(easee_currents, power_w, current_a)
         data.phase_session.update(reading, source, now)
 
+    def _easee_phase_currents(self, ids: dict[str, str]) -> tuple[float, float, float] | None:
+        current_state = self.hass.states.get(ids.get(CHARGER_ROLE_PHASE_CURRENT, ""))
+        if current_state is None or current_state.state in ("unknown", "unavailable"):
+            return None
+        currents = [_float(current_state.attributes.get(name)) for name in EASEE_PHASE_CURRENT_ATTRIBUTES]
+        if any(value is None for value in currents):
+            return None
+        return tuple(currents)
+
+    @staticmethod
+    def _phase_currents(
+        easee_currents: tuple[float, float, float] | None, power_w: float | None, phases: int | None
+    ) -> tuple[float, float, float] | None:
+        """Issue #196: the charger's current per phase, for learning which
+        house phase it is on. Without Easee's own, the power is put on P1
+        (or spread over three phases when the session measured three)."""
+        if easee_currents is not None:
+            return easee_currents
+        if power_w is None:
+            return None
+        if phases == 3:
+            return (power_w / 3 / 230,) * 3
+        return (max(power_w, 0.0) / 230, 0.0, 0.0)
+
     def _phase_reading(
-        self, ids: dict[str, str], power_w: float | None, current_a: float | None
+        self,
+        easee_currents: tuple[float, float, float] | None,
+        power_w: float | None,
+        current_a: float | None,
     ) -> tuple[int | None, str | None]:
         """The phases the car draws right now, and from what."""
         if power_w is None or power_w < CHARGING_MIN_W:
             return None, None
-        current_state = self.hass.states.get(ids.get(CHARGER_ROLE_PHASE_CURRENT, ""))
-        if current_state is not None and current_state.state not in ("unknown", "unavailable"):
-            currents = [
-                _float(current_state.attributes.get(name)) for name in EASEE_PHASE_CURRENT_ATTRIBUTES
-            ]
-            if all(value is not None for value in currents):
-                return phases_from_current(currents), PHASE_SOURCE_CURRENT
+        if easee_currents is not None:
+            return phases_from_current(list(easee_currents)), PHASE_SOURCE_CURRENT
         return phases_from_power(power_w, current_a), PHASE_SOURCE_POWER
 
     def _select_option(self, key: str) -> str | None:

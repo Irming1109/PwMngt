@@ -604,6 +604,15 @@
             "name": "Lad i nat fuld"
           }
         }
+      },
+      "power_budget": {
+        "state": {
+          "idle": "Ingen",
+          "battery": "Kun batteri",
+          "cars": "Kun biler",
+          "shared": "Batteri og biler",
+          "cars_first": "Biler først, batteri på pause"
+        }
       }
     },
     "switch": {

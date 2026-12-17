@@ -49,10 +49,15 @@ Differences from Node-RED (#40, #193):
   stopped while it is on (issue #199, Claus 2026-12-17): an ordered charge
   on the card is then the way to charge from the grid.
 - Issue #199 (Claus 2026-12-17): besides Node-RED's fuse check at each
-  adjustment (fuse x 0.8, every 45 s), every 10 s check turns a running
+  adjustment (fuse x FUSE_FACTOR, every 45 s), every 10 s check turns a running
   charge down at once by what a phase is above fuse x FUSE_CUT_FACTOR --
   the battery's limit (data/battery_charge_level.py) -- to 6 A at the
   least.
+- Issue #196 (Claus 2026-12-17): the ordered charges and the battery's
+  grid charge share one power budget (data/power_budget.py) while
+  "Charger control" is on -- the cars first; the fuse margin is the
+  battery's 0.85 (Node-RED: 0.8), and a charge known to be on one house
+  phase is checked on that phase only.
 - Orders (#194, Claus 2026-12-15): km (10-490) or full -- until the car
   stops, not Node-RED's 1000 km. An order placed before the car is plugged
   in waits; unplugging ends it. "Charge tonight" that hasn't started by 06
@@ -75,6 +80,7 @@ Differences from Node-RED (#40, #193):
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -86,7 +92,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import dt as dt_util
@@ -106,6 +112,14 @@ from ..const import (
 from ..devices import charger_device_info, installed_chargers
 from ..helpers.state_helper import read_float_state
 from ..properties import charger_properties, hub_properties, pv_properties
+from .power_budget import (
+    BUDGET_FACTOR,
+    CarWish,
+    HousePhaseLearner,
+    get_budget,
+    phase_name,
+    signal_power_budget,
+)
 from .charger_data import (
     STATE_ACTIVE_MANUAL,
     STATE_ACTIVE_SOLAR,
@@ -115,6 +129,8 @@ from .charger_data import (
     STATE_PAUSED,
     ChargerTracker,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 COMMAND_CHARGE = "charge"
 COMMAND_STOP = "stop"
@@ -256,8 +272,9 @@ START_CHECK_MIN_W = 100.0
 # "Ladeboks X parameter check": the surplus must exceed the minimum
 # power x the minimum PV share x 1.1.
 START_CHECK_MARGIN = 1.1
-# Node-RED's tariff fuse margin.
-FUSE_FACTOR = 0.8
+# The tariff fuse margin -- Node-RED's was 0.8; issue #196 (Claus
+# 2026-12-17) gives the battery and the cars one limit, the battery's 0.85.
+FUSE_FACTOR = BUDGET_FACTOR
 # Issue #199: the fast fuse cut -- a phase above fuse x FUSE_CUT_FACTOR
 # turns the charges down at once; the next cut waits FUSE_CUT_HOLD, so the
 # chargers can follow before the phases are read again.
@@ -365,6 +382,10 @@ class SharedInputs:
     # "Charger control" is on (PwMngt writes to the chargers).
     fuse_a: float | None = None
     charger_control: bool = False
+    # Issue #196: the power budget for the ordered charges -- charger id ->
+    # (amps, the house phases it is counted on, None = all three). None
+    # while the budget isn't in use ("Charger control" off).
+    budget: dict[str, tuple[int, tuple[int, ...] | None]] | None = None
 
 
 @dataclass
@@ -527,15 +548,21 @@ def pv_share_ok(balance_30_sec: float, charging_w: float, min_share: float) -> b
 
 
 def fuse_limit(
-    new_a: float, current_a: float, shared: SharedInputs, reduce: bool = True
+    new_a: float,
+    current_a: float,
+    shared: SharedInputs,
+    reduce: bool = True,
+    house_phases: tuple[int, ...] | None = None,
 ) -> float:
     """Node-RED's tariff fuse check on all three phases: the new current
-    is lowered when it would take a phase above fuse x 0.8, and further
-    by how much a phase already is above it."""
+    is lowered when it would take a phase above fuse x FUSE_FACTOR, and
+    further by how much a phase already is above it. Issue #196: only on
+    house_phases when the charge is known to load just those."""
     if shared.fuse_limit_a is None:
         return new_a
     limit = shared.fuse_limit_a
-    for load in shared.fuse_loads_a:
+    phases = range(3) if house_phases is None else house_phases
+    for load in (shared.fuse_loads_a[i] for i in phases):
         total = new_a - current_a + load
         if total > limit:
             new_a -= total - limit
@@ -632,9 +659,28 @@ def pair_currents(
         if split is not None:
             p_new, o_new = split
 
-    p_new = fuse_limit(p_new, p_set, shared)
-    o_new = fuse_limit(o_new, o_set, shared, reduce=False)
+    p_new = budget_limit(p, p_ctl, fuse_limit(p_new, p_set, shared, house_phases=_budget_phases(p, p_ctl, shared)), shared)
+    o_new = budget_limit(
+        o, o_ctl, fuse_limit(o_new, o_set, shared, reduce=False, house_phases=_budget_phases(o, o_ctl, shared)), shared
+    )
     return int(p_new), int(o_new), share_ok
+
+
+def _budget_phases(charger: ChargerInputs, control: ChargerControl, shared: SharedInputs) -> tuple[int, ...] | None:
+    """Issue #196: the house phases an ordered charge is counted on."""
+    if control.mode not in ORDER_MODES or not shared.budget or charger.charger_id not in shared.budget:
+        return None
+    return shared.budget[charger.charger_id][1]
+
+
+def budget_limit(charger: ChargerInputs, control: ChargerControl, new_a: float, shared: SharedInputs) -> float:
+    """Issue #196: an ordered charge gets at most its share of the power
+    budget -- a phase-up request (17) passes."""
+    if control.mode not in ORDER_MODES or not shared.budget or charger.charger_id not in shared.budget:
+        return new_a
+    if new_a == CHARGER_MAX_CURRENT_A + 1:
+        return new_a
+    return min(new_a, shared.budget[charger.charger_id][0])
 
 
 def _clamp_request(new_a: float) -> int:
@@ -872,7 +918,10 @@ def order_request(charger: ChargerInputs, control: ChargerControl, shared: Share
     phases = calc_phases(charger, control)
     if can_switch_phases(charger) and phases == 1 and control.phases != 3:
         return CHARGER_MAX_CURRENT_A + 1
-    return int(fuse_limit(charger.manual_max_a, charger.current_a or 0, shared))
+    limited = fuse_limit(
+        charger.manual_max_a, charger.current_a or 0, shared, house_phases=_budget_phases(charger, control, shared)
+    )
+    return int(budget_limit(charger, control, limited, shared))
 
 
 # ---------------------------------------------------------------------------
@@ -1323,6 +1372,11 @@ class ChargerCommandController:
         self._listeners: dict[str, Callable[[], None]] = {}
         self._names: dict[str, str] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
+        # Issue #196: which house phase each charger is on, and the shared
+        # power budget with the battery.
+        self.learners: dict[str, HousePhaseLearner] = {c["id"]: HousePhaseLearner() for c in self._chargers}
+        self._budget = get_budget(entry.entry_id)
+        self._battery_pct_told: object = None
 
     @callback
     def async_register(self, charger_id: str, name: str, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -1359,12 +1413,15 @@ class ChargerCommandController:
             self.controls[charger_id] = control_from_dict(control)
         until = data.get("deferred_until")
         self.deferred_until[charger_id] = dt_util.parse_datetime(until) if until else None
+        if charger_id in self.learners:
+            self.learners[charger_id].restore(data.get("house_phase_learning"))
 
     def stored_data(self, charger_id: str) -> dict:
         until = self.deferred_until.get(charger_id)
         return {
             "control": control_to_dict(self.controls[charger_id]),
             "deferred_until": until.isoformat() if until else None,
+            "house_phase_learning": self.learners[charger_id].as_dict() if charger_id in self.learners else None,
         }
 
     async def _async_setting_changed(self) -> None:
@@ -1417,6 +1474,9 @@ class ChargerCommandController:
         chargers = {c["id"]: self._charger_inputs(c["id"]) for c in self._chargers}
         await self._async_end_deferrals(shared.now)
         await self._async_end_skip_tonight(shared.now)
+        loads = self._raw_fuse_loads()
+        self._learn_house_phases(shared.now, loads)
+        shared.budget = self._allocate_budget(chargers, shared, loads)
         result = run(chargers, self.controls, shared)
         self.controls = result.controls
         for event in result.events:
@@ -1442,6 +1502,71 @@ class ChargerCommandController:
                 await self.hass.services.async_call(
                     "select", "select_option", {"entity_id": entity_id, "option": _DEFER_INACTIVE}
                 )
+
+    def _learn_house_phases(self, now: datetime, loads: tuple[float | None, float | None, float | None]) -> None:
+        """Issue #196: one sample per charger for learning its house phase."""
+        for charger_id, learner in self.learners.items():
+            message = learner.add(now, self.trackers[charger_id].data.phase_currents, loads)
+            if message:
+                LOGGER.info("PwMngt %s: %s", charger_id, message)
+                self._log(Event_(charger_id, message))
+
+    def _allocate_budget(
+        self,
+        chargers: dict[str, ChargerInputs],
+        shared: SharedInputs,
+        loads: tuple[float | None, float | None, float | None],
+    ) -> dict[str, tuple[int, tuple[int, ...] | None]] | None:
+        """Issue #196: the ordered charges' share of the power budget, with
+        what the battery last wanted. The battery is told to check again
+        when its own share changes."""
+        budget = self._budget
+        budget.active = shared.charger_control
+        cars: list[CarWish] = []
+        for cid in sorted(chargers, key=lambda cid: cid != shared.priority):
+            charger, control = chargers[cid], self.controls[cid]
+            running = control.command == COMMAND_CHARGE and control.mode in ORDER_MODES
+            wanted = (
+                charger.installed
+                and charger.state in (*_IDLE_STATES, *_ACTIVE_STATES)
+                and wanted_order(charger, control, shared.now) is not None
+            )
+            if not (running or wanted):
+                continue
+            phases = calc_phases(charger, control)
+            drawing = charger.state in _ACTIVE_STATES and (charger.power_w or 0) > 0
+            data = self.trackers[cid].data
+            cars.append(
+                CarWish(
+                    charger_id=cid,
+                    want_a=charger.manual_max_a,
+                    current_a=(charger.power_w or 0) / (VOLTAGE * phases) if drawing else 0.0,
+                    phases=phases,
+                    house_phase=self.learners[cid].for_charge(data.phase_currents) if phases == 1 else None,
+                )
+            )
+        budget.cars = cars
+        allocation = budget.allocate(shared.fuse_a, loads, shared.now)
+        if allocation is None:
+            return None
+        told = allocation.battery_pct if allocation.battery_wanted else None
+        if allocation.battery_wanted and told != self._battery_pct_told:
+            async_dispatcher_send(self.hass, signal_power_budget(self.entry.entry_id))
+        self._battery_pct_told = told
+        return {
+            cid: (amps, allocation.car_phases.get(cid))
+            for cid, amps in allocation.cars_a.items()
+        }
+
+    def _raw_fuse_loads(self) -> tuple[float | None, float | None, float | None]:
+        """The main fuse's phase loads -- 0 for a phase not picked in the
+        wizard, None for a picked one that can't be read."""
+        entity_map = self.entry.options.get(CONF_ENTITY_MAP, {})
+        loads = []
+        for key in (ENTITY_KEY_MAIN_FUSE_LOAD_L1, ENTITY_KEY_MAIN_FUSE_LOAD_L2, ENTITY_KEY_MAIN_FUSE_LOAD_L3):
+            entity_id = entity_map.get(key)
+            loads.append(_float(self._state(entity_id)) if entity_id else 0.0)
+        return tuple(loads)
 
     def _log(self, event: Event_) -> None:
         name = self._names.get(event.charger_id, event.charger_id)
@@ -1637,6 +1762,13 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             "phase_attempts": control.phase_attempts,
             "last_phases": control.last_phases,
             "deferred_until": until.isoformat() if until else None,
+            # Issue #196: the house phase each charger phase is learned to
+            # be on, e.g. {"P1": "L2"}.
+            "house_phases": {
+                f"P{cp + 1}": phase_name(hp)
+                for cp, hp in sorted(self._controller.learners[self._charger["id"]].house_phase.items())
+            }
+            or None,
             # For the card: what the charger's max sale price is held against.
             "sale_price": hub_properties.sale_price_now(self.hass, dt_util.now())[0],
         }
