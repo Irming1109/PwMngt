@@ -6113,6 +6113,8 @@ const PWM_EV_TEXTS = {
     kmCharged: (km, kwh) => `${km} km charged${kwh ? ` (${kwh} kWh)` : ""}`,
     kmPerKwh: (value) => `${value} km/kWh`,
     kmRemaining: (km) => `${km} km to go`,
+    kmOfOrder: (done, ordered) => `${done} of ${ordered} km`,
+    kmBefore: (before, total) => `+${before} km charged before the order · ${total} km in all`,
     fillCar: "Until the car is full",
     byMorning: "reached by 06:00",
     modes: { pv: "☀ Solar", manual: "⚡ Charge now", tonight: "🌙 Tonight", daily: "📅 Daily", external: "🔌 External" },
@@ -6227,6 +6229,8 @@ const PWM_EV_TEXTS = {
     kmCharged: (km, kwh) => `${km} km ladet${kwh ? ` (${kwh} kWh)` : ""}`,
     kmPerKwh: (value) => `${value} km/kWh`,
     kmRemaining: (km) => `mangler ${km} km`,
+    kmOfOrder: (done, ordered) => `${done} af ${ordered} km`,
+    kmBefore: (before, total) => `+${before} km ladet før bestillingen · ${total} km i alt`,
     fillCar: "Til bilen er fuld",
     byMorning: "nås kl. 06",
     modes: { pv: "☀ PV", manual: "⚡ Lad nu", tonight: "🌙 I nat", daily: "📅 Daglig", external: "🔌 Ekstern" },
@@ -6754,21 +6758,30 @@ class PwMEvCard extends HTMLElement {
     const charged = Math.max(0, Math.round(this._number("km") || 0));
     const remaining = Number(this._commandAttr("km_remaining"));
     if (!full && !(remaining > 0)) return null;
+    // An order for km counts from the km charged when it was made, while
+    // the session's km may include an earlier charge with the car still
+    // plugged in: the bar shows the order, and the earlier km below it
+    // (Claus 2026-12-17). The daily charge counts the whole session.
+    const ordered = ordering && !full ? Number(this._commandAttr(mode === "manual" ? "charge_now_km" : "charge_tonight_km")) : NaN;
+    const byOrder = ["manual", "tonight"].includes(mode) && ordered > 0;
+    const done = byOrder ? Math.max(0, Math.round(ordered - remaining)) : charged;
+    const before = byOrder ? Math.max(0, charged - done) : 0;
     const box = document.createElement("div");
     box.className = "km";
     const label = document.createElement("div");
     label.className = "km-label";
     label.append(
-      this._div("", t.kmCharged(charged, this._sessionKwh())),
+      this._div("", byOrder ? t.kmOfOrder(done, Math.round(ordered)) : t.kmCharged(charged, this._sessionKwh())),
       this._div("", full ? t.fillCar : t.kmRemaining(Math.round(remaining)))
     );
     const bar = document.createElement("div");
     bar.className = "km-bar";
     const fill = document.createElement("div");
     fill.className = full ? "km-fill full" : "km-fill";
-    if (!full) fill.style.width = `${Math.min(100, (charged / (charged + remaining)) * 100)}%`;
+    if (!full) fill.style.width = `${Math.min(100, (done / (done + remaining)) * 100)}%`;
     bar.appendChild(fill);
     box.append(label, bar);
+    if (before > 0) box.appendChild(this._div("km-note", t.kmBefore(before, charged)));
     if (mode === "daily" || (!ordering && daily && daily.state !== "None")) box.appendChild(this._div("km-note", t.byMorning));
     return box;
   }
