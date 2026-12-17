@@ -6213,8 +6213,11 @@ const PWM_EV_TEXTS = {
       text_size: "Text size (%)",
       general: "Card",
       colors: "Colours",
-      colorsHint: "Any CSS colour, e.g. #ffb300 or var(--warning-color). Empty = standard.",
-      status_color: "Status line - empty = by state (green/yellow/red/grey)",
+      colorsHint: "Pick one of Home Assistant's colours. Empty = standard. A colour code set in YAML still works.",
+      ok_color: "Status: charging",
+      wait_color: "Status: waiting",
+      stop_color: "Status: stopped by a rule",
+      idle_color: "Status: no car / car full",
       solar_color: "Sun - its share of the gauge, and solar charging",
       grid_color: "Grid - its share of the gauge, and ordered charging",
       battery_color: "House battery - its share of the gauge",
@@ -6330,8 +6333,11 @@ const PWM_EV_TEXTS = {
       text_size: "Tekststørrelse (%)",
       general: "Kort",
       colors: "Farver",
-      colorsHint: "Enhver CSS-farve, fx #ffb300 eller var(--warning-color). Tom = standard.",
-      status_color: "Statuslinje - tom = efter tilstand (grøn/gul/rød/grå)",
+      colorsHint: "Vælg en af Home Assistants farver. Tom = standard. En farvekode sat i YAML virker stadig.",
+      ok_color: "Status: lader",
+      wait_color: "Status: venter",
+      stop_color: "Status: stoppet af en regel",
+      idle_color: "Status: ingen bil / bilen fuld",
       solar_color: "Sol - dens del af måleren, og solladning",
       grid_color: "Net - dets del af måleren, og bestilt ladning",
       battery_color: "Husbatteri - dets del af måleren",
@@ -6378,21 +6384,41 @@ const PWM_EV_STATUS_TONES = {
   wait: ["waiting_for_surplus", "waiting_for_priority", "stopped_recently", "ordered_tonight",
     "charger_offline_hold", "deferred", "fuse_limit"],
   stop: ["price_above_max", "battery_below_buffer", "pv_share_too_low", "charger_offline", "external_stopped"],
+  idle: ["no_car", "no_demand", "car_full", "km_reached", "order_reset", "not_installed"],
 };
 const PWM_EV_TONE_COLORS = {
   ok: "var(--success-color, #43a047)",
   wait: "var(--warning-color, #ffa000)",
   stop: "var(--error-color, #e53935)",
+  idle: "var(--secondary-text-color)",
 };
-// Card options for colours (any CSS colour) -> the CSS variable they set.
+// Card options for colours -> the CSS variable they set (null: used in
+// code). A value is one of Home Assistant's colour names (the editor's
+// colour picker) or, set in YAML, any CSS colour. status_color (one colour
+// for every state) is no longer in the editor, but still works.
 const PWM_EV_COLOR_OPTIONS = {
-  status_color: "--pwm-ev-status",
+  ok_color: null,
+  wait_color: null,
+  stop_color: null,
+  idle_color: null,
   solar_color: "--pwm-ev-solar",
   grid_color: "--pwm-ev-grid",
   battery_color: "--pwm-ev-battery",
   warn_color: "--pwm-ev-warn",
   note_color: "--pwm-ev-note",
 };
+const PWM_EV_CSS_COLOR_OPTIONS = { ...PWM_EV_COLOR_OPTIONS, status_color: "--pwm-ev-status" };
+// Home Assistant's colour names (the ui_color selector) -> its CSS variable.
+const PWM_HA_COLOR_NAMES = ["primary", "accent", "red", "pink", "purple", "deep-purple", "indigo", "blue",
+  "light-blue", "cyan", "teal", "green", "light-green", "lime", "yellow", "amber", "orange", "deep-orange",
+  "brown", "light-grey", "grey", "dark-grey", "blue-grey", "black", "white", "disabled"];
+
+/** A colour option as CSS: a Home Assistant colour name becomes its
+ * theme variable, anything else is used as it is. */
+function pwmCssColor(value) {
+  if (!value) return "";
+  return PWM_HA_COLOR_NAMES.includes(value) ? `var(--${value}-color)` : value;
+}
 
 const PWM_EV_CARD_STYLE = `
   ha-card { padding: 12px 12px 14px; overflow: hidden; }
@@ -6588,15 +6614,16 @@ class PwMEvCard extends HTMLElement {
   /** Solar yellow for a solar charge, blue for any other (grid) charge. */
   _color() {
     return this._commandAttr("mode") === "pv"
-      ? this._config.solar_color || PWM_EV_SOLAR_COLOR
-      : this._config.grid_color || PWM_EV_GRID_COLOR;
+      ? pwmCssColor(this._config.solar_color) || PWM_EV_SOLAR_COLOR
+      : pwmCssColor(this._config.grid_color) || PWM_EV_GRID_COLOR;
   }
 
   /** The status line's colour for Charger command's reason (none: grey). */
   _toneColor() {
     const reason = this._commandAttr("reason");
     const tone = Object.keys(PWM_EV_STATUS_TONES).find((key) => PWM_EV_STATUS_TONES[key].includes(reason));
-    return tone ? PWM_EV_TONE_COLORS[tone] : "";
+    if (!tone) return "";
+    return pwmCssColor(this._config[`${tone}_color`]) || PWM_EV_TONE_COLORS[tone];
   }
 
   _render(t) {
@@ -6604,8 +6631,9 @@ class PwMEvCard extends HTMLElement {
     const scale = Math.max(50, Math.min(100, Number(this._config.scale) || 100));
     content.style.width = `${scale}%`;
     content.style.setProperty("--pwm-ev-color", this._color());
-    for (const [option, variable] of Object.entries(PWM_EV_COLOR_OPTIONS)) {
-      if (this._config[option]) content.style.setProperty(variable, this._config[option]);
+    for (const [option, variable] of Object.entries(PWM_EV_CSS_COLOR_OPTIONS)) {
+      if (!variable) continue;
+      if (this._config[option]) content.style.setProperty(variable, pwmCssColor(this._config[option]));
       else content.style.removeProperty(variable);
     }
     const tone = this._toneColor();
@@ -6783,9 +6811,9 @@ class PwMEvCard extends HTMLElement {
    * PWM_EV_MIN_SOURCE_SHARE left out). */
   _sourceParts(sources, carW) {
     const colors = {
-      sun: this._config.solar_color || PWM_EV_SOLAR_COLOR,
-      battery: this._config.battery_color || PWM_EV_BATTERY_COLOR,
-      grid: this._config.grid_color || PWM_EV_GRID_COLOR,
+      sun: pwmCssColor(this._config.solar_color) || PWM_EV_SOLAR_COLOR,
+      battery: pwmCssColor(this._config.battery_color) || PWM_EV_BATTERY_COLOR,
+      grid: pwmCssColor(this._config.grid_color) || PWM_EV_GRID_COLOR,
     };
     return ["sun", "battery", "grid"]
       .map((key) => ({ key, share: carW > 0 ? sources[key] / carW : 0, color: colors[key] }))
@@ -7317,13 +7345,16 @@ class PwMEvCardEditor extends PwMPowerFlowCardEditor {
     this.querySelector("#chint").textContent = t.editor.colorsHint;
     const colorKeys = Object.keys(PWM_EV_COLOR_OPTIONS);
     this._form(this.querySelector("#colors"),
-      colorKeys.map((name) => ({ name, selector: { text: {} } })),
+      colorKeys.map((name) => ({ name, selector: { ui_color: {} } })),
       Object.fromEntries(colorKeys.map((key) => [key, c[key]])),
       t.editor,
       (v) => {
         colorKeys.forEach((key) => {
           if (v[key] === undefined || v[key] === "") delete c[key]; else c[key] = v[key];
         });
+        // One colour for every state (before the four status colours)
+        // would hide them -- dropped once a colour is picked here.
+        delete c.status_color;
         this._fire();
       });
     const keys = ["charger", "title", "name", "header_size", "scale", "text_size"];
