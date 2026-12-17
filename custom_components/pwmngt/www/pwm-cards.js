@@ -6215,8 +6215,9 @@ const PWM_EV_TEXTS = {
       colors: "Colours",
       colorsHint: "Any CSS colour, e.g. #ffb300 or var(--warning-color). Empty = standard.",
       status_color: "Status line - empty = by state (green/yellow/red/grey)",
-      solar_color: "Solar charging (gauge and chip)",
-      grid_color: "Ordered charging (gauge and chip)",
+      solar_color: "Sun - its share of the gauge, and solar charging",
+      grid_color: "Grid - its share of the gauge, and ordered charging",
+      battery_color: "House battery - its share of the gauge",
       warn_color: "Warning chips",
       note_color: "Notes (daily charge, sale price)",
     },
@@ -6331,8 +6332,9 @@ const PWM_EV_TEXTS = {
       colors: "Farver",
       colorsHint: "Enhver CSS-farve, fx #ffb300 eller var(--warning-color). Tom = standard.",
       status_color: "Statuslinje - tom = efter tilstand (grøn/gul/rød/grå)",
-      solar_color: "Solladning (måler og chip)",
-      grid_color: "Bestilt ladning (måler og chip)",
+      solar_color: "Sol - dens del af måleren, og solladning",
+      grid_color: "Net - dets del af måleren, og bestilt ladning",
+      battery_color: "Husbatteri - dets del af måleren",
       warn_color: "Advarselschips",
       note_color: "Noter (daglig opladning, salgspris)",
     },
@@ -6364,6 +6366,10 @@ const PWM_EV_NO_CAR_STATE = "No car connected";
 const PWM_EV_NO_KM_STATES = [PWM_EV_CAR_FULL_STATE, PWM_EV_NO_CAR_STATE];
 const PWM_EV_SOLAR_COLOR = "#ffb300";
 const PWM_EV_GRID_COLOR = "#1e88e5";
+// The battery's colour in pwm-power-flow-card.
+const PWM_EV_BATTERY_COLOR = "#9ccc65";
+// A source below this share of the car's power gets no part of the ring.
+const PWM_EV_MIN_SOURCE_SHARE = 0.02;
 // The status line's colour follows Charger command's reason: charging,
 // waiting, stopped by a rule, or nothing to do (no car, full).
 const PWM_EV_STATUS_TONES = {
@@ -6383,6 +6389,7 @@ const PWM_EV_COLOR_OPTIONS = {
   status_color: "--pwm-ev-status",
   solar_color: "--pwm-ev-solar",
   grid_color: "--pwm-ev-grid",
+  battery_color: "--pwm-ev-battery",
   warn_color: "--pwm-ev-warn",
   note_color: "--pwm-ev-note",
 };
@@ -6405,6 +6412,7 @@ const PWM_EV_CARD_STYLE = `
   .chip.solar { background: color-mix(in srgb, var(--pwm-ev-solar, ${PWM_EV_SOLAR_COLOR}) 18%, transparent); }
   .chip.net { background: color-mix(in srgb, var(--pwm-ev-grid, ${PWM_EV_GRID_COLOR}) 18%, transparent); }
   .chip.warn { background: color-mix(in srgb, var(--pwm-ev-warn, #e53935) 15%, transparent); }
+  .mix { margin-top:-6px; text-align:center; font-size:.85em; color: var(--secondary-text-color); }
   .reason { margin-top:8px; text-align:center; font-size:.9em;
             color: var(--pwm-ev-status, var(--pwm-ev-tone, var(--secondary-text-color))); }
   .km { margin-top:12px; }
@@ -6515,6 +6523,11 @@ class PwMEvCard extends HTMLElement {
       maxPrice: find(charger, "select", "pv_max_price"),
       // "Charger max load": the current an ordered charge uses (#194).
       maxLoad: find(charger, "select", "charger_max_load"),
+      // PwM PV's powers (W, grid + = import, battery + = discharge) -- where
+      // the car's power comes from (_carSources()).
+      pvPower: find("pv", "sensor", "pv_total"),
+      gridPower: find("pv", "sensor", "grid_power"),
+      batteryPower: find("pv", "sensor", "battery_power"),
       daily: find(charger, "select", "daily_charge_limit"),
       skip: find(charger, "switch", "skip_daily_charge_tonight"),
       efficiency: find(charger, "select", "driving_distance_km_per_kwh"),
@@ -6667,6 +6680,7 @@ class PwMEvCard extends HTMLElement {
     const max = PWM_EV_VOLT * PWM_EV_MAX_A * carPhases;
     const share = Math.min(100, (power / max) * 100);
     const color = this._color();
+    const sources = charging ? this._carSources(power) : null;
     const current = this._number("current");
     const phases = Number(this._number("phases"));
     const details = [];
@@ -6688,7 +6702,7 @@ class PwMEvCard extends HTMLElement {
     wrap.innerHTML = `
       <svg viewBox="0 0 200 ${efficiency ? 190 : 175}">
         ${pwmRingSegment(0, 100, "var(--divider-color)", "", "round")}
-        ${pwmRingSegment(0, share, color, charging ? "live" : "")}
+        ${sources ? this._sourceSegments(sources, power, share) : pwmRingSegment(0, share, color, charging ? "live" : "")}
         <text x="100" y="92" text-anchor="middle" font-size="36" font-weight="600"
           fill="var(--primary-text-color)">${charging ? pwmFormatKw(power) : "0"}<tspan font-size="16"> kW</tspan></text>
         <text x="100" y="114" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${
@@ -6698,6 +6712,7 @@ class PwMEvCard extends HTMLElement {
         ${efficiency ? `<text x="100" y="187" text-anchor="middle" font-size="11" class="efficiency-link"
           role="link" tabindex="0">${pwmEscape(efficiency)}</text>` : ""}
       </svg>`;
+    if (sources) wrap.appendChild(this._div("mix", this._mixText(sources, power)));
     // The car's km per kWh on its own line under the name -- every km on
     // the card is kWh times this -- opens its setting, like the daily
     // limit's link (Claus 2026-12-16).
@@ -6735,6 +6750,64 @@ class PwMEvCard extends HTMLElement {
     const attempts = Number(this._commandAttr("phase_attempts"));
     if (attempts > 0 && !this._carFull() && !this._noCar()) add("warn", t.phaseAttempts(attempts, PWM_EV_PHASE_ATTEMPTS));
     return chips;
+  }
+
+  /**
+   * Where the car's power comes from now, in W. The car is an extra
+   * consumer on top of the house: the house takes the sun first, then the
+   * battery, and the car gets only what is left of them -- the rest is
+   * grid (Claus 2026-12-17). With 500 W of sun, a house of 2000 W and a
+   * car of 3500 W, all of the car is grid. The battery's part also covers
+   * charging the car from the house battery. null when PwM PV's powers
+   * cannot be read -- the gauge is then coloured by the charge's mode.
+   */
+  _carSources(carW) {
+    const pv = this._number("pvPower");
+    const grid = this._number("gridPower");
+    const battery = this._number("batteryPower");
+    if (![pv, grid, battery].every(Number.isFinite)) return null;
+    const split = pwmFlowSplit(pv, grid, battery);
+    // The house's own use: all that reaches the house minus the car. The
+    // car's power and PwM PV's update apart, so never below 0.
+    const house = Math.max(0, split.pvToHouse + split.batteryToHouse + split.gridToHouse - carW);
+    const sun = Math.min(carW, Math.max(0, split.pvToHouse - house));
+    const houseAfterSun = Math.max(0, house - split.pvToHouse);
+    const fromBattery = Math.min(carW - sun, Math.max(0, split.batteryToHouse - houseAfterSun));
+    return { sun, battery: fromBattery, grid: Math.max(0, carW - sun - fromBattery) };
+  }
+
+  /** The source shares, in order sun, battery, grid (a share under
+   * PWM_EV_MIN_SOURCE_SHARE left out). */
+  _sourceParts(sources, carW) {
+    const colors = {
+      sun: this._config.solar_color || PWM_EV_SOLAR_COLOR,
+      battery: this._config.battery_color || PWM_EV_BATTERY_COLOR,
+      grid: this._config.grid_color || PWM_EV_GRID_COLOR,
+    };
+    return ["sun", "battery", "grid"]
+      .map((key) => ({ key, share: carW > 0 ? sources[key] / carW : 0, color: colors[key] }))
+      .filter((part) => part.share >= PWM_EV_MIN_SOURCE_SHARE);
+  }
+
+  /** The filled part of the ring, split by source. */
+  _sourceSegments(sources, carW, filled) {
+    const parts = this._sourceParts(sources, carW);
+    const total = parts.reduce((sum, part) => sum + part.share, 0) || 1;
+    let from = 0;
+    return parts.map((part) => {
+      const to = from + (filled * part.share) / total;
+      const segment = pwmRingSegment(from, to, part.color, "live");
+      from = to;
+      return segment;
+    }).join("");
+  }
+
+  /** "☀ 57 % · ⚡ 43 %" under the ring. */
+  _mixText(sources, carW) {
+    const icons = { sun: "☀", battery: "🔋", grid: "⚡" };
+    const parts = this._sourceParts(sources, carW);
+    const total = parts.reduce((sum, part) => sum + part.share, 0) || 1;
+    return parts.map((part) => `${icons[part.key]} ${Math.round((part.share / total) * 100)} %`).join(" · ");
   }
 
   _time(iso) {
