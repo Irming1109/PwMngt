@@ -340,6 +340,8 @@ class SharedInputs:
     min_pv_share: float
     priority: str
     max_combined_a: int
+    # PwM PV's PV total (W) -- the sun's production now.
+    pv_power_w: float = 0.0
 
 
 @dataclass
@@ -475,6 +477,21 @@ def battery_reserve_w(soc: float) -> float | None:
         if above_low and soc <= high:
             return reserve
     return None
+
+
+def outside_charge_on_surplus(
+    charger: ChargerInputs, control: ChargerControl, shared: SharedInputs
+) -> bool:
+    """Whether a charge started outside PwMngt runs on solar surplus.
+
+    The balance alone isn't enough: it is a 30-second average, while the
+    charger's power is read live. When Node-RED starts its night charge,
+    the balance still holds the samples from before the car, so balance +
+    charger power looks like surplus (at Claus's 2026-12-17 00:00:41:
+    -2968 W + 4078 W, no sun, battery idle). The sun must also produce at
+    least the charger's minimum power."""
+    balance_ok = (shared.balance_30_sec or 0) + (charger.power_w or 0) >= 0
+    return balance_ok and shared.pv_power_w >= minimum_power_w(charger, control)
 
 
 def pv_share_ok(balance_30_sec: float, charging_w: float, min_share: float) -> bool:
@@ -1012,7 +1029,7 @@ def run(
             continue
 
         if not charging and control.stage == STAGE_IDLE and charger.state in _ACTIVE_STATES:
-            surplus = (shared.balance_30_sec or 0) + (charger.power_w or 0) >= 0
+            surplus = outside_charge_on_surplus(charger, control, shared)
             control.command = COMMAND_CHARGE
             control.current_a = int(charger.current_a or MIN_CURRENT_A)
             control.phases = calc_phases(charger, control)
@@ -1421,6 +1438,7 @@ class ChargerCommandController:
             min_pv_share=_float(self._option("select", "minimum_solar_power_to_charge")) or 90.0,
             priority=priority.lower(),
             max_combined_a=int(_float(self._option("select", "chargers_max_load_combined")) or 16),
+            pv_power_w=_float(self._state(pv_properties.pv_total_entity_id(hass, entry))) or 0.0,
         )
 
     def _balance_attributes(self) -> dict:
