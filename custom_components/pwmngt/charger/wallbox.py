@@ -9,16 +9,31 @@ pause/resume switch is on while the charger may charge.
 A Wallbox can't switch phases (data/charger_command.py never asks it
 to), so the phases are not written. Node-RED's "Lås ladeboks X" (lock
 the charger) has no counterpart: PwMngt only pauses.
+
+A stop is followed whenever the Wallbox doesn't charge, and only a
+charging Wallbox is paused (Kasper's HA 2026-12-17): its cloud refuses to
+pause a charger that doesn't charge ("Waiting for car demand" -- a full
+car), and with no car the pause/resume switch is unavailable. Before, that
+was taken as a charger that doesn't follow, and raised a Repair. A car
+that starts drawing under a stop is caught by the follow check, which then
+pauses it.
 """
 
 from __future__ import annotations
 
 from homeassistant.const import STATE_OFF, STATE_ON
 
-from ..const import CHARGER_ROLE_CURRENT_SETTING, CHARGER_ROLE_LOCK, CHARGER_ROLE_PAUSE_RESUME
+from ..const import (
+    CHARGER_ROLE_CURRENT_SETTING,
+    CHARGER_ROLE_LOCK,
+    CHARGER_ROLE_PAUSE_RESUME,
+    CHARGER_ROLE_POWER,
+)
 from .writer import ChargerWriter, WantedCharge
 
 _STATE_LOCKED = "locked"
+# Below this the Wallbox counts as not charging (W).
+_CHARGING_MIN_W = 100.0
 
 
 class WallboxWriter(ChargerWriter):
@@ -30,7 +45,10 @@ class WallboxWriter(ChargerWriter):
         ids = self._entity_ids()
         pause_resume = ids[CHARGER_ROLE_PAUSE_RESUME]
         if not wanted.charge:
-            await self._async_call("switch", "turn_off", pause_resume)
+            # Paused also when its power can't be read -- only a Wallbox
+            # known not to charge is left alone.
+            if self._charging() is not False:
+                await self._async_call("switch", "turn_off", pause_resume)
             return
         lock = ids.get(CHARGER_ROLE_LOCK)
         if self._state(lock) == _STATE_LOCKED:
@@ -44,14 +62,29 @@ class WallboxWriter(ChargerWriter):
     def follows(self, wanted: WantedCharge) -> bool | None:
         ids = self._entity_ids()
         resumed = self._state(ids.get(CHARGER_ROLE_PAUSE_RESUME))
+        if not wanted.charge:
+            charging = self._charging()
+            if charging is None:
+                return None if resumed not in (STATE_ON, STATE_OFF) else resumed == STATE_OFF
+            return not charging
         if resumed not in (STATE_ON, STATE_OFF):
             return None
-        if not wanted.charge:
-            return resumed == STATE_OFF
         current = self._float(ids.get(CHARGER_ROLE_CURRENT_SETTING))
         if current is None:
             return None
         return resumed == STATE_ON and round(current) == wanted.current_a
+
+    def _charging(self) -> bool | None:
+        """Whether the Wallbox charges now -- None when its power can't be
+        read. Its charging power is in kW."""
+        entity_id = self._entity_ids().get(CHARGER_ROLE_POWER)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        power = self._float(entity_id)
+        if state is None or power is None:
+            return None
+        if state.attributes.get("unit_of_measurement") == "kW":
+            power *= 1000
+        return power >= _CHARGING_MIN_W
 
     async def _async_call(self, domain: str, service: str, entity_id: str, data: dict | None = None) -> None:
         await self.hass.services.async_call(
