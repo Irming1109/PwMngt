@@ -34,6 +34,11 @@ Differences from Node-RED (#40):
 - A car just plugged in starts at 0 km: the last session's energy, which an
   Easee keeps showing until the new session reports its own, isn't
   counted again (session_kwh(), #192). Node-RED showed the last car's km.
+- Km charged follows the charge between the charger's own energy reports:
+  an Easee sends its session energy in steps of about 1 kWh (6 km), so an
+  order for 20 km could run up to a step too long. The measured power is
+  added since the last report, and each report sets the count again; it
+  never goes down within a session (SessionEnergy, Claus 2026-12-17).
 
 New -- the phases a car charges on, measured per session, since cars move
 between chargers and charge on 1, 2 or 3 phases (#192): from the current
@@ -82,6 +87,11 @@ from ..properties import charger_properties
 
 # Node-RED's inject "Opdater 10. sek".
 UPDATE_INTERVAL = timedelta(seconds=10)
+# SessionEnergy: the power is added for at most this long between two
+# reads (a missed update), and at most this far ahead of the charger's own
+# session energy -- an Easee reports about every 1 kWh.
+MAX_ADD_GAP = timedelta(minutes=1)
+MAX_ADDED_KWH = 2.0
 # Node-RED holds the last state for 18 runs of a Wallbox "Disconnected"
 # (a short drop-out of its cloud), i.e. 18 x 10 s.
 DISCONNECTED_HOLD = timedelta(seconds=180)
@@ -196,6 +206,47 @@ def session_kwh(
     return energy_kwh
 
 
+class SessionEnergy:
+    """The session energy between the charger's own reports.
+
+    reported_kwh (session_kwh()) is the truth, but an Easee sends it in
+    steps of about 1 kWh; between them the measured power is added (power
+    x time -- the power last read holds until the next, as an Easee only
+    sends it when it changes). A new report sets the estimate to it again.
+    The estimate never goes down within a session: a report below it
+    (the power added a bit too much) is held until the report catches up.
+    A report that falls is a new session and starts over. At most
+    MAX_ADDED_KWH ahead of the report, should the reports stop coming."""
+
+    def __init__(self) -> None:
+        self.reported_kwh: float | None = None
+        self.added_kwh = 0.0
+        self.shown_kwh: float | None = None
+        self._power_w: float | None = None
+        self._at: datetime | None = None
+
+    def update(self, reported_kwh: float | None, power_w: float | None, now: datetime) -> float | None:
+        """The session energy now (kWh), or None when none is reported."""
+        if reported_kwh is None:
+            self.__init__()
+            return None
+        if self.reported_kwh is None or reported_kwh < self.reported_kwh:
+            # The first report, or a new session.
+            self.shown_kwh = reported_kwh
+            self.added_kwh = 0.0
+        elif reported_kwh != self.reported_kwh:
+            self.added_kwh = 0.0
+        elif self._at is not None and self._power_w:
+            seconds = min((now - self._at).total_seconds(), MAX_ADD_GAP.total_seconds())
+            if seconds > 0:
+                self.added_kwh = min(MAX_ADDED_KWH, self.added_kwh + self._power_w * seconds / 3_600_000)
+        self.reported_kwh = reported_kwh
+        self._power_w = power_w if power_w and power_w > 0 else None
+        self._at = now
+        self.shown_kwh = max(self.shown_kwh or 0.0, reported_kwh + self.added_kwh)
+        return self.shown_kwh
+
+
 def km_charged(energy_kwh: float | None, km_per_kwh: float | None) -> int | None:
     """km charged this session: energy x km per kWh."""
     if energy_kwh is None or km_per_kwh is None:
@@ -274,6 +325,9 @@ class ChargerData:
     km: int | None = None
     remaining: int | None = None
     session_kwh: float | None = None
+    # The charger's own session energy (session_kwh is it plus the power
+    # since its last report -- SessionEnergy).
+    reported_session_kwh: float | None = None
     phase_session: PhaseSession = field(default_factory=PhaseSession)
 
 
@@ -297,6 +351,8 @@ class ChargerTracker:
         # The session energy left over from the last session -- see
         # session_kwh(). Not kept over a restart.
         self._ended_kwh: float | None = None
+        # Not kept over a restart: it starts again from the charger's report.
+        self._session_energy = SessionEnergy()
         self._unsub: CALLBACK_TYPE | None = None
 
     @callback
@@ -396,7 +452,9 @@ class ChargerTracker:
             elif energy != self._ended_kwh:
                 # The new session's own energy has arrived.
                 self._ended_kwh = None
-        data.session_kwh = session_kwh(status, energy, self._ended_kwh) if status_state is not None else None
+        reported = session_kwh(status, energy, self._ended_kwh) if status_state is not None else None
+        data.reported_session_kwh = reported
+        data.session_kwh = self._session_energy.update(reported, power_w, now)
         data.km = km_charged(data.session_kwh, self._select_float("driving_distance_km_per_kwh"))
         data.remaining = remaining_km(self._select_option("daily_charge_limit"), data.km)
 
@@ -520,7 +578,10 @@ PwM_CHARGER_DATA_SENSORS: list[ChargerDataSensorDescription] = [
         icon="mdi:map-marker-distance",
         native_unit_of_measurement="km",
         value_fn=lambda data: data.km,
-        attributes_fn=lambda data: {"session_energy_kwh": data.session_kwh},
+        attributes_fn=lambda data: {
+            "session_energy_kwh": None if data.session_kwh is None else round(data.session_kwh, 3),
+            "reported_session_energy_kwh": data.reported_session_kwh,
+        },
     ),
     # Old key="ladeboks_1_mangler" (ladeboks_2_... equivalent for Charger2)
     # Old name="Ladeboks 1 mangler" (Ladeboks 2 ... equivalent for Charger2)
