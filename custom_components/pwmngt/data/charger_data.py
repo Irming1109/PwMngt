@@ -216,24 +216,53 @@ class SessionEnergy:
     The estimate never goes down within a session: a report below it
     (the power added a bit too much) is held until the report catches up.
     A report that falls is a new session and starts over. At most
-    MAX_ADDED_KWH ahead of the report, should the reports stop coming."""
+    MAX_ADDED_KWH ahead of the report, should the reports stop coming.
+
+    The estimate survives a restart (restore()): an Easee doesn't send the
+    session's last kWh while the car stays plugged in, so a charge that
+    stopped between two reports would otherwise fall back to the last
+    report -- 26 km became 20 (Claus 2026-12-17)."""
 
     def __init__(self) -> None:
+        self._reset()
+        # (reported, shown) from before a restart, until the first report.
+        self._restored: tuple[float, float] | None = None
+
+    def _reset(self) -> None:
         self.reported_kwh: float | None = None
         self.added_kwh = 0.0
         self.shown_kwh: float | None = None
         self._power_w: float | None = None
         self._at: datetime | None = None
 
+    def restore(self, reported_kwh: float | None, shown_kwh: float | None) -> None:
+        """The estimate from before a restart. Used only if the charger
+        still reports the same session energy -- else a report came in
+        between, or a new session began."""
+        if reported_kwh is None or shown_kwh is None or shown_kwh < reported_kwh:
+            return
+        if self.reported_kwh is None:
+            self._restored = (reported_kwh, shown_kwh)
+        elif self.reported_kwh == reported_kwh and (self.shown_kwh or 0.0) < shown_kwh:
+            # The first update ran before the restore.
+            self.shown_kwh = shown_kwh
+            self.added_kwh = min(MAX_ADDED_KWH, shown_kwh - reported_kwh)
+
     def update(self, reported_kwh: float | None, power_w: float | None, now: datetime) -> float | None:
         """The session energy now (kWh), or None when none is reported."""
         if reported_kwh is None:
-            self.__init__()
+            # Also while the charger is unknown just after a restart -- a
+            # restored estimate waits for its first report.
+            self._reset()
             return None
         if self.reported_kwh is None or reported_kwh < self.reported_kwh:
             # The first report, or a new session.
             self.shown_kwh = reported_kwh
             self.added_kwh = 0.0
+            restored, self._restored = self._restored, None
+            if self.reported_kwh is None and restored is not None and restored[0] == reported_kwh:
+                self.shown_kwh = restored[1]
+                self.added_kwh = min(MAX_ADDED_KWH, restored[1] - reported_kwh)
         elif reported_kwh != self.reported_kwh:
             self.added_kwh = 0.0
         elif self._at is not None and self._power_w:
@@ -387,6 +416,11 @@ class ChargerTracker:
         self.data.state = STATE_ACTIVE_MANUAL if manual else STATE_ACTIVE_SOLAR
         for listener in list(self._listeners):
             listener()
+
+    @callback
+    def restore_session_energy(self, reported_kwh: float | None, shown_kwh: float | None) -> None:
+        """km charged from before a restart (SessionEnergy.restore())."""
+        self._session_energy.restore(reported_kwh, shown_kwh)
 
     @callback
     def restore_car_phases(self, car_phases: int | None) -> None:
@@ -632,6 +666,14 @@ class PwMngtChargerDataSensor(RestoreEntity, SensorEntity):
             last_state = await self.async_get_last_state()
             if last_state is not None:
                 self._tracker.restore_car_phases(last_state.attributes.get("car_phases"))
+        if self.entity_description.key == "km_charged":
+            # The estimate between the charger's energy reports (SessionEnergy).
+            last_state = await self.async_get_last_state()
+            if last_state is not None:
+                self._tracker.restore_session_energy(
+                    _float(last_state.attributes.get("reported_session_energy_kwh")),
+                    _float(last_state.attributes.get("session_energy_kwh")),
+                )
         self.async_on_remove(self._tracker.async_add_listener(self._handle_update))
 
     @callback
