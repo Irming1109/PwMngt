@@ -6394,6 +6394,12 @@ const PWM_EV_TONE_COLORS = {
   stop: "var(--error-color, #e53935)",
   idle: "var(--secondary-text-color)",
 };
+// The State chips that take a colour of their own (see _render()).
+const PWM_EV_STATE_CHIP_CLASSES = {
+  Inactive: "connected",
+  "No car connected": "idle",
+  "No demand": "idle",
+};
 // Card options for colours -> the CSS variable they set (null: used in
 // code). A value is one of Home Assistant's colour names (the editor's
 // colour picker) or, set in YAML, any CSS colour. status_color (one colour
@@ -6442,7 +6448,10 @@ const PWM_EV_CARD_STYLE = `
   .chip.solar { background: color-mix(in srgb, var(--pwm-ev-solar, ${PWM_EV_SOLAR_COLOR}) 18%, transparent); }
   .chip.net { background: color-mix(in srgb, var(--pwm-ev-grid, ${PWM_EV_GRID_COLOR}) 18%, transparent); }
   .chip.warn { background: color-mix(in srgb, var(--pwm-ev-warn, #e53935) 15%, transparent); }
-  .chip.connected { background: var(--pwm-ev-connected-bg, var(--secondary-background-color)); }
+  .chip.connected { background: var(--pwm-ev-connected-bg, var(--secondary-background-color));
+                    color: var(--pwm-ev-connected-fg, inherit); }
+  .chip.idle { background: var(--pwm-ev-idle-bg, var(--secondary-background-color));
+               color: var(--pwm-ev-idle-fg, inherit); }
   .mix { margin-top:-6px; text-align:center; font-size:.85em; color: var(--secondary-text-color); }
   .reason { margin-top:8px; text-align:center; font-size:.9em;
             color: var(--pwm-ev-status, var(--pwm-ev-tone, var(--secondary-text-color))); }
@@ -6641,9 +6650,20 @@ class PwMEvCard extends HTMLElement {
       if (this._config[option]) content.style.setProperty(variable, pwmCssColor(this._config[option]));
       else content.style.removeProperty(variable);
     }
-    const connected = pwmCssColor(this._config.connected_color);
-    if (connected) content.style.setProperty("--pwm-ev-connected-bg", `color-mix(in srgb, ${connected} 18%, transparent)`);
-    else content.style.removeProperty("--pwm-ev-connected-bg");
+    // The state chips with their own colour: "Car connected", and "No car
+    // connected" / "The car is full" -- for those the status line is left
+    // out (it would say the same), so its "no car / car full" colour goes
+    // on the chip. Text in the colour on a light tint of it.
+    for (const [option, name] of [["connected_color", "connected"], ["idle_color", "idle"]]) {
+      const color = pwmCssColor(this._config[option]);
+      if (color) {
+        content.style.setProperty(`--pwm-ev-${name}-bg`, `color-mix(in srgb, ${color} 18%, transparent)`);
+        content.style.setProperty(`--pwm-ev-${name}-fg`, color);
+      } else {
+        content.style.removeProperty(`--pwm-ev-${name}-bg`);
+        content.style.removeProperty(`--pwm-ev-${name}-fg`);
+      }
+    }
     const tone = this._toneColor();
     if (tone) content.style.setProperty("--pwm-ev-tone", tone);
     else content.style.removeProperty("--pwm-ev-tone");
@@ -6776,7 +6796,7 @@ class PwMEvCard extends HTMLElement {
     const mode = this._commandAttr("mode");
     if (command.state === "charge" && t.modes[mode]) add(mode === "pv" ? "solar" : "net", t.modes[mode]);
     const state = this._state("state");
-    if (state && t.states[state.state]) add(state.state === "Inactive" ? "connected" : "", t.states[state.state]);
+    if (state && t.states[state.state]) add(PWM_EV_STATE_CHIP_CLASSES[state.state] || "", t.states[state.state]);
     const km = this._number("km");
     if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km), this._sessionKwh())}`);
     const carPhases = Number(this._commandAttr("car_phases"));
