@@ -6748,7 +6748,10 @@ class PwMEvCard extends HTMLElement {
     // The phase attempts belong to a charge -- noise once the car is full
     // or gone (the car's phases above stay: they are what it can take).
     const attempts = Number(this._commandAttr("phase_attempts"));
-    if (attempts > 0 && !this._carFull() && !this._noCar()) add("warn", t.phaseAttempts(attempts, PWM_EV_PHASE_ATTEMPTS));
+    // A session from before the limit was lowered may have made more.
+    if (attempts > 0 && !this._carFull() && !this._noCar()) {
+      add("warn", t.phaseAttempts(Math.min(attempts, PWM_EV_PHASE_ATTEMPTS), PWM_EV_PHASE_ATTEMPTS));
+    }
     return chips;
   }
 
