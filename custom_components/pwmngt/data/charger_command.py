@@ -718,7 +718,14 @@ def after_request(
     the current."""
     now = shared.now
     phases = calc_phases(charger, control)
-    set_a = charger.current_a or 0
+    # The step down to 6 A and to 1 phase is judged from what PwMngt last
+    # decided, not from the charger: the command is a shadow that never
+    # reaches it, so the charger keeps Node-RED's (or its own) current and
+    # phases -- a solar charge PwMngt follows would step down to 6 A
+    # forever and never stop (Claus 2026-12-17: Node-RED's night charge
+    # held "charge" all night after the car was full).
+    set_a = control.current_a or charger.current_a or 0
+    decided_phases = control.phases or phases
     if request > MIN_CURRENT_A - 1:
         control.wait_since = None
     if request == MIN_CURRENT_A - 1:
@@ -731,7 +738,7 @@ def after_request(
         control.wait_since = None
         if set_a != MIN_CURRENT_A:
             return MIN_CURRENT_A, REASON_SURPLUS
-        if can_switch_phases(charger) and phases != 1:
+        if can_switch_phases(charger) and decided_phases != 1:
             return MIN_CURRENT_A - 1, REASON_PHASE_DOWN
         if control.stage == STAGE_STARTUP:
             return MIN_CURRENT_A, REASON_STARTUP
