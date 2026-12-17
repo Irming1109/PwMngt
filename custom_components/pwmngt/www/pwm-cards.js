@@ -6120,7 +6120,7 @@ const PWM_EV_TEXTS = {
     modes: { pv: "☀ Solar", manual: "⚡ Charge now", tonight: "🌙 Tonight", daily: "📅 Daily", external: "🔌 External" },
     states: {
       "No car connected": "No car connected",
-      Inactive: "Ready",
+      Inactive: "Car connected",
       Paused: "Paused",
       "Active - solar": "Charging on solar",
       "Active - manual": "Charging",
@@ -6218,6 +6218,7 @@ const PWM_EV_TEXTS = {
       wait_color: "Status: waiting",
       stop_color: "Status: stopped by a rule",
       idle_color: "Status: no car / car full",
+      connected_color: "Car connected (not charging)",
       solar_color: "Sun - its share of the gauge, and solar charging",
       grid_color: "Grid - its share of the gauge, and ordered charging",
       battery_color: "House battery - its share of the gauge",
@@ -6241,7 +6242,7 @@ const PWM_EV_TEXTS = {
     modes: { pv: "☀ PV", manual: "⚡ Lad nu", tonight: "🌙 I nat", daily: "📅 Daglig", external: "🔌 Ekstern" },
     states: {
       "No car connected": "Ingen bil tilsluttet",
-      Inactive: "Klar",
+      Inactive: "Bil tilsluttet",
       Paused: "Pause",
       "Active - solar": "Lader på solstrøm",
       "Active - manual": "Ladning i gang",
@@ -6338,6 +6339,7 @@ const PWM_EV_TEXTS = {
       wait_color: "Status: venter",
       stop_color: "Status: stoppet af en regel",
       idle_color: "Status: ingen bil / bilen fuld",
+      connected_color: "Bil tilsluttet (lader ikke)",
       solar_color: "Sol - dens del af måleren, og solladning",
       grid_color: "Net - dets del af måleren, og bestilt ladning",
       battery_color: "Husbatteri - dets del af måleren",
@@ -6401,6 +6403,8 @@ const PWM_EV_COLOR_OPTIONS = {
   wait_color: null,
   stop_color: null,
   idle_color: null,
+  // The "Car connected" chip (the charger's "Inactive") -- its background.
+  connected_color: null,
   solar_color: "--pwm-ev-solar",
   grid_color: "--pwm-ev-grid",
   battery_color: "--pwm-ev-battery",
@@ -6438,6 +6442,7 @@ const PWM_EV_CARD_STYLE = `
   .chip.solar { background: color-mix(in srgb, var(--pwm-ev-solar, ${PWM_EV_SOLAR_COLOR}) 18%, transparent); }
   .chip.net { background: color-mix(in srgb, var(--pwm-ev-grid, ${PWM_EV_GRID_COLOR}) 18%, transparent); }
   .chip.warn { background: color-mix(in srgb, var(--pwm-ev-warn, #e53935) 15%, transparent); }
+  .chip.connected { background: var(--pwm-ev-connected-bg, var(--secondary-background-color)); }
   .mix { margin-top:-6px; text-align:center; font-size:.85em; color: var(--secondary-text-color); }
   .reason { margin-top:8px; text-align:center; font-size:.9em;
             color: var(--pwm-ev-status, var(--pwm-ev-tone, var(--secondary-text-color))); }
@@ -6636,6 +6641,9 @@ class PwMEvCard extends HTMLElement {
       if (this._config[option]) content.style.setProperty(variable, pwmCssColor(this._config[option]));
       else content.style.removeProperty(variable);
     }
+    const connected = pwmCssColor(this._config.connected_color);
+    if (connected) content.style.setProperty("--pwm-ev-connected-bg", `color-mix(in srgb, ${connected} 18%, transparent)`);
+    else content.style.removeProperty("--pwm-ev-connected-bg");
     const tone = this._toneColor();
     if (tone) content.style.setProperty("--pwm-ev-tone", tone);
     else content.style.removeProperty("--pwm-ev-tone");
@@ -6768,7 +6776,7 @@ class PwMEvCard extends HTMLElement {
     const mode = this._commandAttr("mode");
     if (command.state === "charge" && t.modes[mode]) add(mode === "pv" ? "solar" : "net", t.modes[mode]);
     const state = this._state("state");
-    if (state && t.states[state.state]) add("", t.states[state.state]);
+    if (state && t.states[state.state]) add(state.state === "Inactive" ? "connected" : "", t.states[state.state]);
     const km = this._number("km");
     if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km), this._sessionKwh())}`);
     const carPhases = Number(this._commandAttr("car_phases"));
