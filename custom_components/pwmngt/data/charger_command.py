@@ -63,8 +63,16 @@ Differences from Node-RED (#40, #193):
   in waits; unplugging ends it. "Charge tonight" that hasn't started by 06
   is dropped; a night charge running at 06 goes on until it is done.
   "Skip daily charge tonight" replaces "efterfyld" and is turned off at 06.
-  An ordered charge never stops for want of sun or for the fuse -- it
-  stays at 6 A, as Node-RED did for charger 2.
+  An ordered charge never stops for want of sun.
+- Issue #202 (Claus 2026-12-18): a charge is paused when a main fuse phase
+  it loads stays above fuse x FUSE_CUT_FACTOR for FUSE_PAUSE_AFTER with
+  the charge already at 6 A (Node-RED stayed at 6 A) -- the charger
+  without priority first. Its order and km are kept, and it goes on when
+  there has been room for 6 A below fuse x FUSE_FACTOR for
+  FUSE_RESUME_AFTER.
+- Issue #202: what a charger run by its operator draws counts in "Chargers
+  max load (Combined)" -- the other charger gets the rest, and is paused
+  when that is below 6 A.
 - Only Node-RED's "Auto" battery share (no "Ladebokse PV styring").
 - Issue #202 (Claus 2026-12-18): while the charger's operator (Enkel
   Energi) runs it, PwMngt only watches -- reason "operator_control", no
@@ -121,6 +129,7 @@ from .power_budget import (
     BUDGET_FACTOR,
     CarWish,
     HousePhaseLearner,
+    amps_per_phase,
     get_budget,
     phase_name,
     signal_power_budget,
@@ -193,6 +202,8 @@ REASON_ORDERED_TONIGHT = "ordered_tonight"
 REASON_EXTERNAL_STOPPED = "external_stopped"
 REASON_FUSE = "fuse_limit"
 REASON_OPERATOR = "operator_control"
+REASON_FUSE_PAUSED = "fuse_paused"
+REASON_COMBINED = "combined_limit"
 _ORDER_REASONS = {MODE_MANUAL: REASON_MANUAL, MODE_TONIGHT: REASON_TONIGHT, MODE_DAILY: REASON_DAILY}
 REASONS = [
     REASON_NOT_INSTALLED,
@@ -226,6 +237,9 @@ REASONS = [
     REASON_ORDERED_TONIGHT,
     REASON_EXTERNAL_STOPPED,
     REASON_FUSE,
+    REASON_OPERATOR,
+    REASON_FUSE_PAUSED,
+    REASON_COMBINED,
 ]
 
 # Start checks run on every balance update (Node-RED's trigger-state on
@@ -286,6 +300,12 @@ FUSE_FACTOR = BUDGET_FACTOR
 # chargers can follow before the phases are read again.
 FUSE_CUT_FACTOR = 0.95
 FUSE_CUT_HOLD = timedelta(seconds=30)
+# Issue #202: how long a phase may stay above that with the charge at 6 A
+# before it is paused -- time for the house battery to give way first (a
+# Growatt takes a new command only every 30 s) -- and how long there must
+# be room before it goes on, so the car isn't switched on and off.
+FUSE_PAUSE_AFTER = timedelta(seconds=60)
+FUSE_RESUME_AFTER = timedelta(minutes=5)
 # Two chargers above the combined maximum: the prioritized and the other
 # charger's current (A) per maximum.
 COMBINED_SPLIT = {16: (10, 6), 20: (14, 6), 25: (16, 9), 30: (16, 14)}
@@ -358,6 +378,8 @@ class ChargerInputs:
     skip_tonight: bool = False  # "Skip daily charge tonight"
     # Issue #202: the charger's operator runs it (None: can't be read now).
     operator_controlled: bool | None = False
+    # Issue #196: the house phase (0-2) learned for a 1-phase charge.
+    house_phase: int | None = None
 
 
 @dataclass
@@ -390,6 +412,11 @@ class SharedInputs:
     # "Charger control" is on (PwMngt writes to the chargers).
     fuse_a: float | None = None
     charger_control: bool = False
+    # Issue #202: whether every phase picked can be read -- a paused charge
+    # waits while not -- and the battery's grid charge (W), which gives way
+    # to an ordered charge (#196).
+    fuse_readable: bool = True
+    battery_grid_w: float = 0.0
     # Issue #196: the power budget for the ordered charges -- charger id ->
     # (amps, the house phases it is counted on, None = all three). None
     # while the budget isn't in use ("Charger control" off).
@@ -439,6 +466,13 @@ class ChargerControl:
     # Issue #202: the operator (Enkel Energi) runs the charger. Kept, so a
     # restart doesn't write to it before its operator can be read.
     operator: bool = False
+    # Issue #202: paused for the fuses -- since when, the charge that goes
+    # on afterwards, since when there has been room again, and (before a
+    # pause) since when the fuse has been over its limit at 6 A.
+    fuse_pause_since: datetime | None = None
+    fuse_paused_mode: str | None = None
+    fuse_room_since: datetime | None = None
+    fuse_over_since: datetime | None = None
 
 
 _DATE_FIELDS = ("tonight_night", "daily_done_night")
@@ -922,6 +956,68 @@ def wanted_order(
     return None
 
 
+def order_target(
+    charger: ChargerInputs, mode: str, km: int | None, full: bool
+) -> tuple[int | None, bool]:
+    """What an order charges to: (km this session, full)."""
+    if full:
+        return None, True
+    if mode == MODE_DAILY:
+        # The daily limit counts this session's km (Node-RED's "mangler").
+        return charger.daily_km, False
+    return (charger.km_charged or 0) + (km or 0), False
+
+
+def clear_fuse_pause(control: ChargerControl) -> None:
+    control.fuse_pause_since = None
+    control.fuse_paused_mode = None
+    control.fuse_room_since = None
+    control.fuse_over_since = None
+
+
+def _paused_order_reset(control: ChargerControl) -> bool:
+    """The order behind a paused charge was cancelled."""
+    if control.fuse_paused_mode == MODE_MANUAL:
+        return not has_now_order(control)
+    return control.fuse_paused_mode == MODE_TONIGHT and not has_tonight_order(control)
+
+
+def combined_room_a(
+    chargers: dict[str, ChargerInputs], ctl: dict[str, ChargerControl], shared: SharedInputs
+) -> int | None:
+    """Issue #202: what is left of "Chargers max load (Combined)" next to a
+    charge its operator runs -- None when no such charge draws power."""
+    drawn = 0.0
+    for cid, charger in chargers.items():
+        if charger.installed and ctl[cid].operator and charger.state in _ACTIVE_STATES:
+            drawn += (charger.power_w or 0) / (VOLTAGE * calc_phases(charger, ctl[cid]))
+    if drawn < 1:
+        return None
+    return max(shared.max_combined_a - js_round(drawn), 0)
+
+
+def fuse_room(
+    charger: ChargerInputs,
+    control: ChargerControl,
+    shared: SharedInputs,
+    combined_a: int | None,
+    factor: float,
+) -> bool:
+    """Issue #202: whether a stopped charge can run at 6 A with every phase
+    it may load below fuse x factor, and within the combined maximum."""
+    if combined_a is not None and combined_a < MIN_CURRENT_A:
+        return False
+    if not shared.fuse_a:
+        return True
+    if not shared.fuse_readable:
+        return False
+    battery_a = amps_per_phase(shared.battery_grid_w)
+    return all(
+        shared.fuse_loads_a[i] - battery_a + MIN_CURRENT_A <= shared.fuse_a * factor
+        for i in _fuse_phases(charger, control)
+    )
+
+
 def order_request(charger: ChargerInputs, control: ChargerControl, shared: SharedInputs) -> int:
     """A charge the user ordered: "Charger max load", within the fuse --
     17 (3 phases) first when the car charges on 1 phase and the charger
@@ -988,18 +1084,24 @@ def run(
         control.target_full = False
         stop(cid, reason)
 
-    def start_order(cid: str, charger: ChargerInputs, mode: str, km: int | None, full: bool) -> None:
+    def pause(cid: str) -> None:
+        """Issue #202: stop for the fuses -- the order and what it charges
+        to are kept."""
+        control = ctl[cid]
+        control.fuse_paused_mode = control.mode
+        control.fuse_pause_since = now
+        control.fuse_room_since = None
+        control.fuse_over_since = None
+        stop(cid, REASON_FUSE_PAUSED, STAGE_IDLE)
+
+    def start_order(
+        cid: str, charger: ChargerInputs, mode: str, km: int | None, full: bool, resume: bool = False
+    ) -> None:
         control = ctl[cid]
         control.command = COMMAND_CHARGE
         control.mode = mode
-        control.target_full = full
-        if full:
-            control.target_km = None
-        elif mode == MODE_DAILY:
-            # The daily limit counts this session's km (Node-RED's "mangler").
-            control.target_km = charger.daily_km
-        else:
-            control.target_km = (charger.km_charged or 0) + (km or 0)
+        if not resume:
+            control.target_km, control.target_full = order_target(charger, mode, km, full)
         control.current_a = MIN_CURRENT_A
         control.phases = 1 if can_switch_phases(charger) else calc_phases(charger, control)
         control.stage = STAGE_STARTUP
@@ -1007,7 +1109,10 @@ def run(
         control.reason = _ORDER_REASONS[mode]
         control.last_adjust = now
         control.wait_since = None
-        log(cid, f"start {mode} ({'full' if full else f'{km} km'}), {control.phases} phase(s)")
+        amount = "full" if control.target_full else f"{km} km" if not resume else f"to {control.target_km} km"
+        log(cid, f"{'resume' if resume else 'start'} {mode} ({amount}), {control.phases} phase(s)")
+
+    combined_a = combined_room_a(chargers, ctl, shared)
 
     # Pass 1: no car, not installed, orders, deferral, price, stop hold,
     # phase attempts.
@@ -1026,6 +1131,7 @@ def run(
             control.tonight_night is not None
             and (now.date() > control.tonight_night or (now.date() == control.tonight_night and not in_night(now)))
             and not (charging and control.mode == MODE_TONIGHT)
+            and control.fuse_paused_mode != MODE_TONIGHT
         ):
             clear_order(control, WHEN_TONIGHT)
         if charger.state == STATE_NO_CAR:
@@ -1034,6 +1140,7 @@ def run(
                 clear_order(control, WHEN_NOW)
                 clear_order(control, WHEN_TONIGHT)
             control.car_connected = False
+            clear_fuse_pause(control)
             control.target_km = None
             control.target_full = False
             if control.mode == MODE_EXTERNAL:
@@ -1058,6 +1165,37 @@ def run(
         if control.stage == STAGE_STARTUP and control.stage_since and now - control.stage_since >= STARTUP_FOR:
             control.stage = STAGE_RUNNING
             control.stage_since = now
+
+        if control.fuse_pause_since is not None:
+            if _paused_order_reset(control):
+                control.mode = control.fuse_paused_mode
+                clear_fuse_pause(control)
+                finish(cid, REASON_ORDER_RESET)
+                continue
+            # An order placed meanwhile waits for the same room.
+            order = wanted_order(charger, control, now)
+            if order is not None and (
+                control.fuse_paused_mode not in ORDER_MODES
+                or (order[0] == MODE_MANUAL and control.fuse_paused_mode != MODE_MANUAL)
+            ):
+                control.fuse_paused_mode = order[0]
+                control.target_km, control.target_full = order_target(charger, *order)
+            if not fuse_room(charger, control, shared, combined_a, FUSE_FACTOR):
+                control.fuse_room_since = None
+            elif control.fuse_room_since is None:
+                control.fuse_room_since = now
+            if (
+                control.fuse_room_since is None
+                or now - control.fuse_room_since < FUSE_RESUME_AFTER
+                or charger.state not in (*_IDLE_STATES, *_ACTIVE_STATES, STATE_NO_DEMAND)
+            ):
+                control.reason = REASON_FUSE_PAUSED
+                continue
+            mode = control.fuse_paused_mode
+            clear_fuse_pause(control)
+            if mode in ORDER_MODES:
+                start_order(cid, charger, mode, None, control.target_full, resume=True)
+                charging = True
 
         # Issue #194: a charge the user ordered -- no price, sun, buffer or
         # deferral; it stops when the km are reached or the car is full.
@@ -1091,6 +1229,12 @@ def run(
             if charger.state in _IDLE_STATES or charger.state in _ACTIVE_STATES:
                 # A new order takes over whatever charges now; "Charge now"
                 # also over tonight's and the daily charge.
+                if not charging and not fuse_room(charger, control, shared, combined_a, FUSE_CUT_FACTOR):
+                    # Issue #202: no room for even 6 A -- wait for it.
+                    control.target_km, control.target_full = order_target(charger, mode, km, full)
+                    control.mode = mode
+                    pause(cid)
+                    continue
                 start_order(cid, charger, mode, km, full)
                 charging = True
         if charging and control.mode in ORDER_MODES:
@@ -1238,9 +1382,20 @@ def run(
         if control.phases is None:
             control.phases = calc_phases(charger, control)
 
-    _cut_for_fuse(
-        [cid for cid in active if ctl[cid].command == COMMAND_CHARGE], ctl, shared
-    )
+    running = [cid for cid in active if ctl[cid].command == COMMAND_CHARGE]
+    if combined_a is not None:
+        for cid in running:
+            control = ctl[cid]
+            if combined_a < MIN_CURRENT_A:
+                pause(cid)
+            elif control.current_a > combined_a:
+                control.current_a = combined_a
+                control.reason = REASON_COMBINED
+        running = [cid for cid in running if ctl[cid].command == COMMAND_CHARGE]
+    _cut_for_fuse(running, ctl, shared)
+    overloaded = _fuse_pause_due(running, chargers, ctl, shared)
+    if overloaded is not None:
+        pause(overloaded)
 
     # Pass 3: starts.
     for cid, charger in chargers.items():
@@ -1255,7 +1410,10 @@ def run(
             if cid in installed and charger.state == STATE_NO_DEMAND and control.command != COMMAND_CHARGE:
                 control.reason = REASON_NO_DEMAND
             continue
-        if control.stage != STAGE_IDLE:
+        if control.stage != STAGE_IDLE or control.fuse_pause_since is not None:
+            continue
+        if combined_a is not None and combined_a < MIN_CURRENT_A:
+            control.reason = REASON_FUSE_PAUSED
             continue
         other_ids = [o for o in installed if o != cid]
         other = (chargers[other_ids[0]], ctl[other_ids[0]]) if other_ids else None
@@ -1302,6 +1460,7 @@ def _watch_operator(charger: ChargerInputs, control: ChargerControl, now: dateti
     control.car_connected = charger.state not in (None, STATE_NO_CAR)
     if not control.car_connected:
         control.car_phases = None
+    clear_fuse_pause(control)
     control.target_km = None
     control.target_full = False
     control.phase_attempts = 0
@@ -1341,6 +1500,43 @@ def _cut_for_fuse(running: list[str], ctl: dict[str, ChargerControl], shared: Sh
         excess -= cut
         if excess <= 0:
             return
+
+
+def _fuse_phases(charger: ChargerInputs, control: ChargerControl) -> tuple[int, ...]:
+    """The house phases a charge loads -- all it may be on, when a 1-phase
+    charge's phase isn't learned yet."""
+    if calc_phases(charger, control) == 1 and charger.house_phase is not None:
+        return (charger.house_phase,)
+    return (0, 1, 2)
+
+
+def _fuse_pause_due(
+    running: list[str],
+    chargers: dict[str, ChargerInputs],
+    ctl: dict[str, ChargerControl],
+    shared: SharedInputs,
+) -> str | None:
+    """Issue #202: the charge to pause now, see the module docstring --
+    one at a time, so its effect shows before the next."""
+    limit = shared.fuse_a * FUSE_CUT_FACTOR if shared.fuse_a else None
+    due = None
+    waiting = False
+    for cid in sorted(running, key=lambda cid: cid == shared.priority):
+        control = ctl[cid]
+        over = limit is not None and any(
+            shared.fuse_loads_a[i] > limit for i in _fuse_phases(chargers[cid], control)
+        )
+        # A charge before it in line still has current to give.
+        if not over or waiting or due is not None or control.current_a > MIN_CURRENT_A:
+            waiting = waiting or over
+            control.fuse_over_since = None
+            continue
+        waiting = True
+        if control.fuse_over_since is None:
+            control.fuse_over_since = shared.now
+        elif shared.now - control.fuse_over_since >= FUSE_PAUSE_AFTER:
+            due = cid
+    return due
 
 
 def _order_phases(
@@ -1524,6 +1720,9 @@ class ChargerCommandController:
         await self._async_end_skip_tonight(shared.now)
         loads = self._raw_fuse_loads()
         self._learn_house_phases(shared.now, loads)
+        shared.fuse_readable = all(load is not None for load in loads)
+        if self._budget.battery(dt_util.utcnow()) is not None:
+            shared.battery_grid_w = max(-(shared.battery_power_w or 0.0), 0.0)
         shared.budget = self._allocate_budget(chargers, shared, loads)
         result = run(chargers, self.controls, shared)
         self.controls = result.controls
@@ -1571,6 +1770,7 @@ class ChargerCommandController:
         budget = self._budget
         budget.active = shared.charger_control
         cars: list[CarWish] = []
+        combined_a = combined_room_a(chargers, self.controls, shared)
         for cid in sorted(chargers, key=lambda cid: cid != shared.priority):
             charger, control = chargers[cid], self.controls[cid]
             running = control.command == COMMAND_CHARGE and control.mode in ORDER_MODES
@@ -1579,9 +1779,16 @@ class ChargerCommandController:
                 and not control.operator
                 and charger.operator_controlled is not True
                 and charger.state in (*_IDLE_STATES, *_ACTIVE_STATES)
-                and wanted_order(charger, control, shared.now) is not None
+                and (
+                    wanted_order(charger, control, shared.now) is not None
+                    # Issue #202: paused for the fuse -- the battery gives way.
+                    or control.fuse_paused_mode in ORDER_MODES
+                )
             )
             if not (running or wanted):
+                continue
+            if combined_a is not None and combined_a < MIN_CURRENT_A:
+                # Issue #202: no room next to the operator's charge.
                 continue
             phases = calc_phases(charger, control)
             drawing = charger.state in _ACTIVE_STATES and (charger.power_w or 0) > 0
@@ -1589,7 +1796,7 @@ class ChargerCommandController:
             cars.append(
                 CarWish(
                     charger_id=cid,
-                    want_a=charger.manual_max_a,
+                    want_a=charger.manual_max_a if combined_a is None else min(charger.manual_max_a, combined_a),
                     current_a=(charger.power_w or 0) / (VOLTAGE * phases) if drawing else 0.0,
                     phases=phases,
                     house_phase=self.learners[cid].for_charge(data.phase_currents) if phases == 1 else None,
@@ -1651,6 +1858,7 @@ class ChargerCommandController:
             pv_max_price=None if price in (None, _CHARGE_ALWAYS) else _float(price),
             deferred_until=self.deferred_until.get(charger_id),
             operator_controlled=charger_properties.operator_controlled(self.hass, self.entry, charger_id),
+            house_phase=self.learners[charger_id].for_charge(data.phase_currents),
         )
 
     def _shared_inputs(self) -> SharedInputs:

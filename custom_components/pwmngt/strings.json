@@ -670,7 +670,9 @@
               "ordered_tonight": "Ordered for tonight",
               "external_stopped": "Charge started outside PwMngt stopped",
               "fuse_limit": "Turned down for the main fuse",
-              "operator_control": "Run by Enkel Energi"
+              "operator_control": "Run by Enkel Energi",
+              "fuse_paused": "Paused, no room on the fuses",
+              "combined_limit": "Turned down for the chargers' combined maximum"
             }
           },
           "stage": {

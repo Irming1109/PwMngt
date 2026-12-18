@@ -565,7 +565,9 @@
               "ordered_tonight": "Bestilt til i nat",
               "external_stopped": "Ladning startet uden for PwMngt stoppet",
               "fuse_limit": "Skruet ned for hovedsikringen",
-              "operator_control": "Styres af Enkel Energi"
+              "operator_control": "Styres af Enkel Energi",
+              "fuse_paused": "På pause, ikke plads på sikringerne",
+              "combined_limit": "Skruet ned for ladernes samlede max"
             }
           },
           "stage": {
