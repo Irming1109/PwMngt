@@ -14,6 +14,7 @@ DeviceInfo builders from here rather than constructing DeviceInfo inline.
   installed_chargers() the ones set up in the wizard (issue #203), which
   the platforms and the data modules loop over. To scaffold another
   charger, add a dict to CHARGERS.
+- car_device_info(): one device per car (issue #206), also under PwM EV.
 - pv_device_info(): the single "PwM PV" Solar PV Plant device, also
   nested under the hub.
 
@@ -41,6 +42,7 @@ from .const import (
     CONF_SEGMENTS,
     DOMAIN,
     SEGMENT_EV_CHARGING,
+    SUBENTRY_TYPE_CAR,
 )
 
 # Issue #78: Home Assistant deprecated DeviceInfo's via_device (the hub's
@@ -108,6 +110,19 @@ def charger_device_info(entry: ConfigEntry, charger: dict) -> DeviceInfo:
         name=charger["name"],
         manufacturer=_MANUFACTURER,
         model="Charger",
+        **_via_ev(entry),
+    )
+
+
+def car_device_info(entry: ConfigEntry, car_id: str, name: str) -> DeviceInfo:
+    """Build the DeviceInfo for a car (issue #206), nested under PwM EV.
+    Its entities are added with the car's config subentry, so deleting the
+    car removes the device."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, _car_identifier(car_id))},
+        name=name,
+        manufacturer=_MANUFACTURER,
+        model="Car",
         **_via_ev(entry),
     )
 
@@ -201,11 +216,20 @@ def _async_remove_uninstalled_devices(hass: HomeAssistant, entry: ConfigEntry) -
     ]
     if not ev_installed(entry):
         identifiers.append(_ev_identifier(entry))
+        identifiers += [
+            _car_identifier(subentry.subentry_id)
+            for subentry in entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_TYPE_CAR
+        ]
     for identifier in identifiers:
         device = registry.async_get_device(identifiers={(DOMAIN, identifier)})
         if device is not None:
             LOGGER.info("Removing device %s - not set up in the wizard", device.name)
             registry.async_remove_device(device.id)
+
+
+def _car_identifier(car_id: str) -> str:
+    return f"car_{car_id}"
 
 
 def _ev_identifier(entry: ConfigEntry) -> str:

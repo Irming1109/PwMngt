@@ -13,7 +13,7 @@ from homeassistant.data_entry_flow import SectionConfig, section
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.translation import async_get_translations
 
-from . import async_setup_entry, async_unload_entry
+from .car_flow import PwMngtCarSubentryFlow
 from .data.inverter_derived_data import derivable_entity_map_keys
 from .devices import CHARGERS
 from .helpers.charger_options_helper import charger_option
@@ -29,6 +29,7 @@ from .const import (
     CHARGER_OPTION_KEYS,
     CHARGER_OPTION_TYPE,
     CONF_ENTITY_MAP,
+    SUBENTRY_TYPE_CAR,
     CONF_ELECTRICITY_PRICE_SURCHARGE,
     ENTITY_KEY_BATTERY_SOC,
     ENTITY_KEY_BATTERY_PV_CHARGED,
@@ -757,12 +758,14 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
             self.config_entry, options=self._collected_options()
         )
 
-    async def _do_update(
-        self, *args, **kwargs  # pylint: disable=unused-argument
-    ) -> None:
-        """Update after settings change."""
-        await async_unload_entry(self.hass, self.config_entry)
-        await async_setup_entry(self.hass, self.config_entry)
+    @callback
+    def _do_update(self, _now=None) -> None:
+        """Reload after settings change. Through Home Assistant, never by
+        calling async_unload_entry()/async_setup_entry() directly: only its
+        own reload runs the entry's async_on_unload() callbacks, which stop
+        the battery control's timers and listeners -- without them, every
+        finished wizard left another set running until a restart."""
+        self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
 
     async def async_step_init(self, user_input: Any | None = None):
         """Page 1: which optional segments are enabled."""
@@ -1581,7 +1584,8 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
         return self._finish()
 
     def _finish(self):
-        """Write out the collected options and trigger a reload."""
+        """Write out the collected options and trigger a reload -- a moment
+        later, so the options are stored and the dialog is closed first."""
         async_call_later(self.hass, 2, self._do_update)
         title = self.config_entry.data.get(CONF_NAME, self.config_entry.title)
         return self.async_create_entry(
@@ -1607,6 +1611,15 @@ class PwMngtConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> PwMngtOptionsFlow:
         """Make the options flow (the "Configure" button) reachable."""
         return PwMngtOptionsFlow()
+
+    @classmethod
+    @callback
+    def async_get_supported_subentry_types(
+        cls, config_entry: config_entries.ConfigEntry
+    ) -> dict[str, type[config_entries.ConfigSubentryFlow]]:
+        """Issue #206: "Add car". Always offered -- Home Assistant asks
+        only once -- and the dialog itself says when no charger is set up."""
+        return {SUBENTRY_TYPE_CAR: PwMngtCarSubentryFlow}
 
     async def async_step_user(self, user_input=None):
         """Handle a config flow for PwMngt.

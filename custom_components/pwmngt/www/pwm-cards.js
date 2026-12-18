@@ -265,6 +265,12 @@ function pwmFindDeviceId(hass, deviceRef) {
   return undefined;
 }
 
+/** The address of a PwMngt device's page in HA, or "" when there is none. */
+function pwmDevicePath(hass, deviceRef) {
+  const deviceId = deviceRef ? pwmFindDeviceId(hass, deviceRef) : undefined;
+  return deviceId ? `/config/devices/device/${deviceId}` : "";
+}
+
 /** entity_id of the PwMngt entity with this device/domain/description key. */
 function pwmFindEntityId(hass, deviceRef, domain, key) {
   const deviceId = pwmFindDeviceId(hass, deviceRef);
@@ -786,7 +792,11 @@ class PwMngtBaseCard extends HTMLElement {
           for (const option of options) {
             const optionEl = document.createElement("option");
             optionEl.value = option;
-            optionEl.textContent = option;
+            // "guest" among the cars' names (#206) is a translated state.
+            optionEl.textContent =
+              option === "guest" && typeof this._hass.formatEntityState === "function"
+                ? this._hass.formatEntityState(state, option)
+                : option;
             row.controlEl.appendChild(optionEl);
           }
         }
@@ -832,15 +842,9 @@ class PwMChargerCard extends PwMngtBaseCard {
     this.settingsDevice = charger;
 
     this.fields = [
-      chargerField(
-        charger,
-        "select",
-        "driving_distance_km_per_kwh",
-        "Driving distance in Km per KwH",
-        "mdi:gauge"
-      ),
-      chargerField(charger, "select", "daily_charge_limit", "Daily charge limit", "mdi:battery-clock"),
-      chargerField(charger, "select", "charge_period", "Charge period", "mdi:calendar-clock"),
+      // Km per kWh, the daily limit and the period are the car's (#206).
+      chargerField(charger, "select", "car", "Car", "mdi:car-electric"),
+      chargerField(charger, "select", "standard_car", "Standard car", "mdi:car-cog"),
       chargerField(
         charger,
         "select",
@@ -6208,6 +6212,18 @@ const PWM_EV_TEXTS = {
     dailyNone: (none) => `Daily charge: ${none}`,
     noneLower: "none",
     monitoredOnly: "The charger is only monitored – PwMngt cannot control it",
+    carMissing: "No car created",
+    carMissingNote: "Until then the charger charges on sun and when you order it, but there is no daily charge.",
+    carCreate: "Create car",
+    carAdd: "Add car",
+    carGuest: "Guest car",
+    carStandard: "standard",
+    carChange: "Change",
+    carChangeNote: "Holds until the car is unplugged – then back to the standard car.",
+    carData: (time) => `Data from the car: ${time}`,
+    carDataOld: (time) => `The car's data is from ${time}, before it was plugged in`,
+    carNoData: "No data from the car",
+    carSettings: "Car settings",
     chargerSettings: "Charger settings",
     evSettings: "Shared EV settings",
     missing: "PwMngt's charger entities were not found – is the charger set up?",
@@ -6336,6 +6352,18 @@ const PWM_EV_TEXTS = {
     dailyNone: (none) => `Daglig opladning: ${none}`,
     noneLower: "ingen",
     monitoredOnly: "Laderen overvåges kun – PwMngt kan ikke styre den",
+    carMissing: "Ingen bil oprettet",
+    carMissingNote: "Indtil da lader laderen på sol, og når du bestiller, men der er ingen daglig opladning.",
+    carCreate: "Opret bil",
+    carAdd: "Tilføj bil",
+    carGuest: "Gæstebil",
+    carStandard: "standard",
+    carChange: "Skift",
+    carChangeNote: "Gælder, til bilen kobles fra – derefter standardbilen igen.",
+    carData: (time) => `Data fra bilen: ${time}`,
+    carDataOld: (time) => `Bilens data er fra ${time}, før den blev sat til`,
+    carNoData: "Ingen data fra bilen",
+    carSettings: "Bilens indstillinger",
     chargerSettings: "Laderens indstillinger",
     evSettings: "Fælles EV-indstillinger",
     missing: "PwMngt's lader-entities blev ikke fundet – er laderen sat op?",
@@ -6379,6 +6407,13 @@ const PWM_EV_QUICK_KM = [50, 100, 200];
 const PWM_EV_VOLT = 230;
 const PWM_EV_MAX_A = 16;
 const PWM_EV_IDLE_W = 50;
+// const.py's CAR_DAILY_NONE / CAR_DAILY_FULL and CAR_GUEST (#206).
+const PWM_EV_DAILY_NONE = "none";
+const PWM_EV_DAILY_FULL = "full";
+const PWM_EV_GUEST = "guest";
+// PwMngt's page under Devices & services, with "Add car". Its dialog can't
+// be opened from a card: Home Assistant has no address for it.
+const PWM_INTEGRATION_PATH = "/config/integrations/integration/pwmngt";
 // data/charger_command.py's REASON_OPERATOR: Enkel Energi runs the charger (#202).
 const PWM_EV_OPERATOR_REASON = "operator_control";
 // data/charger_command.py's PHASE_MAX_ATTEMPTS.
@@ -6474,6 +6509,23 @@ const PWM_EV_CARD_STYLE = `
             color: var(--pwm-ev-status, var(--pwm-ev-tone, var(--secondary-text-color))); }
   .operator { margin-top:10px; padding:10px 8px; border-radius:8px; text-align:center; font-weight:500;
               background: color-mix(in srgb, var(--pwm-ev-grid, ${PWM_EV_GRID_COLOR}) 18%, transparent); }
+  .car { margin-top:10px; }
+  .car > button { width:100%; padding:8px 10px; display:flex; align-items:center; gap:8px; text-align:left; }
+  .car > button .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  .car > button .change { font-size:.85em; color: var(--primary-color); }
+  .car > button.open { border-color: var(--primary-color); }
+  .car .daily-note { margin-top:4px; }
+  .car .list { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+  .car .list button { padding:10px; text-align:left; }
+  .car .list button.active { border-color: var(--primary-color);
+           background: color-mix(in srgb, var(--primary-color) 12%, var(--secondary-background-color)); }
+  .car .list button.add { color: var(--primary-color); }
+  .car.missing { padding:12px; border-radius:8px; text-align:center;
+                 border:1px solid var(--warning-color, #ffa000);
+                 background: color-mix(in srgb, var(--warning-color, #ffa000) 12%, transparent); }
+  .car.missing .panel-title { margin:0 0 4px; }
+  .car.missing button { display:block; width:100%; text-align:center; margin-top:10px; padding:10px; font-weight:500;
+                 background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
   .km { margin-top:12px; }
   .km-label { display:flex; justify-content:space-between; gap:8px; font-size:.9em; margin-bottom:4px; }
   .km-bar { height:10px; border-radius:5px; background: var(--divider-color); overflow:hidden; }
@@ -6512,6 +6564,7 @@ const PWM_EV_CARD_STYLE = `
   .daily { width:100%; margin-top:8px; padding:10px 8px; }
   .daily.off { border-color: var(--warning-color, #ffa600); }
   .text-link { color: var(--primary-color); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
+  text.efficiency { fill: var(--secondary-text-color); }
   text.efficiency-link { fill: var(--primary-color); cursor: pointer; }
   .daily-note { margin-top:8px; text-align:center; font-size:.9em; color: var(--pwm-ev-note, var(--secondary-text-color)); }
   .links { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px; margin-top:12px; font-size:.85em; }
@@ -6534,7 +6587,7 @@ class PwMEvCard extends HTMLElement {
         <div class="header"><span class="title"></span><div class="pwm-hs"></div></div>
         <div class="content"></div>
       </ha-card>`;
-    // Which panel is open ("now" | "tonight" | "defer") and the slider's value.
+    // Which panel is open ("now" | "tonight" | "defer" | "car") and the slider's value.
     this._panel = null;
     this._value = PWM_EV_DEFAULT_KM;
   }
@@ -6589,9 +6642,9 @@ class PwMEvCard extends HTMLElement {
       pvPower: find("pv", "sensor", "pv_total"),
       gridPower: find("pv", "sensor", "grid_power"),
       batteryPower: find("pv", "sensor", "battery_power"),
-      daily: find(charger, "select", "daily_charge_limit"),
+      // The car at the charger; its settings and figures are attributes (#206).
+      car: find(charger, "select", "car"),
       skip: find(charger, "switch", "skip_daily_charge_tonight"),
-      efficiency: find(charger, "select", "driving_distance_km_per_kwh"),
       // On PwM EV: "Other" is a charger only measured by an energy meter (#89).
       type: find("ev", "select", `${charger}_type`),
     };
@@ -6612,6 +6665,28 @@ class PwMEvCard extends HTMLElement {
   _commandAttr(name) {
     const command = this._state("command");
     return command ? command.attributes[name] : undefined;
+  }
+
+  _carAttr(name) {
+    const car = this._state("car");
+    return car ? car.attributes[name] : undefined;
+  }
+
+  /** The car's daily charge limit: km, "full" or "none" -- undefined for
+   * a guest car, which has no daily charge. */
+  _dailyLimit() {
+    return this._carAttr("daily_charge_limit") || undefined;
+  }
+
+  /** The car's own device ("car_<id>", devices.py), where it is changed. */
+  _carDevice() {
+    const id = this._carAttr("car_id");
+    return id ? `car_${id}` : undefined;
+  }
+
+  _dailyEntityId() {
+    const device = this._carDevice();
+    return device ? pwmFindEntityId(this._hass, device, "select", "daily_charge_limit") : undefined;
   }
 
   _update() {
@@ -6739,6 +6814,8 @@ class PwMEvCard extends HTMLElement {
     const shown = [...chips.children].map((chip) => chip.textContent);
     const carFull = (this._state("state") || {}).state === PWM_EV_CAR_FULL_STATE;
     if (reason && !carFull && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
+    const car = this._carBox(t);
+    if (car) content.appendChild(car);
     const km = this._kmBar(t);
     if (km) content.appendChild(km);
     // While an ordered charge runs, its current can be limited at once,
@@ -6792,10 +6869,11 @@ class PwMEvCard extends HTMLElement {
     if (charging && Number.isFinite(current)) details.push(`${Math.round(current)} A`);
     if (charging && phases > 0) details.push(t.phases(phases));
     const name = this._config.name || t.title(String(this._config.charger).replace("charger", ""));
-    const kmPerKwh = Number(this._state("efficiency") ? this._state("efficiency").state : NaN);
+    const kmPerKwh = Number(this._carAttr("km_per_kwh"));
     const efficiency = Number.isFinite(kmPerKwh)
       ? t.kmPerKwh(kmPerKwh.toLocaleString(pwmLanguage(this._hass)))
       : "";
+    const carPage = pwmDevicePath(this._hass, this._carDevice());
     // The phases the car charges on (measured, #192) as L1/L2/L3 in the
     // phase load card's colours.
     const bars = PWM_PHASES.map((phase, i) => {
@@ -6814,20 +6892,17 @@ class PwMEvCard extends HTMLElement {
           details.length ? details.join(" · ") : t.idle}</text>
         ${bars}
         <text x="100" y="170" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${pwmEscape(name)}</text>
-        ${efficiency ? `<text x="100" y="187" text-anchor="middle" font-size="11" class="efficiency-link"
-          role="link" tabindex="0">${pwmEscape(efficiency)}</text>` : ""}
+        ${efficiency ? `<text x="100" y="187" text-anchor="middle" font-size="11" class="${carPage ? "efficiency-link" : "efficiency"}"
+          ${carPage ? 'role="link" tabindex="0"' : ""}>${pwmEscape(efficiency)}</text>` : ""}
       </svg>`;
     if (sources) wrap.appendChild(this._div("mix", this._mixText(sources, power)));
     // The car's km per kWh on its own line under the name -- every km on
-    // the card is kWh times this -- opens its setting, like the daily
-    // limit's link (Claus 2026-12-16).
+    // the card is kWh times this -- opens the car (#206).
     const link = wrap.querySelector(".efficiency-link");
     if (link) {
       const open = (event) => {
         event.stopPropagation();
-        this.dispatchEvent(new CustomEvent("hass-more-info", {
-          detail: { entityId: this._ids.efficiency }, bubbles: true, composed: true,
-        }));
+        pwmNavigate(carPage);
       };
       link.addEventListener("click", open);
       link.addEventListener("keydown", (event) => {
@@ -6940,8 +7015,8 @@ class PwMEvCard extends HTMLElement {
     const ordering = this._ordering();
     // A daily charge of "Full" reads as Node-RED's 1000 km on Remaining
     // (charger_data.DAILY_FULL_KM) -- shown as "until the car is full".
-    const daily = this._state("daily");
-    const full = ordering ? this._orderFull(mode) : Boolean(daily && daily.state === "Full");
+    const daily = this._dailyLimit();
+    const full = ordering ? this._orderFull(mode) : daily === PWM_EV_DAILY_FULL;
     const charged = Math.max(0, Math.round(this._number("km") || 0));
     const remaining = Number(this._commandAttr("km_remaining"));
     if (!full && !(remaining > 0)) return null;
@@ -6969,7 +7044,7 @@ class PwMEvCard extends HTMLElement {
     bar.appendChild(fill);
     box.append(label, bar);
     if (before > 0) box.appendChild(this._div("km-note", t.kmBefore(before, charged)));
-    if (mode === "daily" || (!ordering && daily && daily.state !== "None")) box.appendChild(this._div("km-note", t.byMorning));
+    if (mode === "daily" || (!ordering && daily && daily !== PWM_EV_DAILY_NONE)) box.appendChild(this._div("km-note", t.byMorning));
     return box;
   }
 
@@ -7046,10 +7121,7 @@ class PwMEvCard extends HTMLElement {
   _orderFull(mode) {
     if (mode === "manual") return Boolean(this._commandAttr("charge_now_full"));
     if (mode === "tonight") return Boolean(this._commandAttr("charge_tonight_full"));
-    if (mode === "daily") {
-      const daily = this._state("daily");
-      return Boolean(daily && daily.state === "Full");
-    }
+    if (mode === "daily") return this._dailyLimit() === PWM_EV_DAILY_FULL;
     return false;
   }
 
@@ -7281,15 +7353,80 @@ class PwMEvCard extends HTMLElement {
     return panel;
   }
 
+  /**
+   * The car at the charger (#206): its name, percent and km, and -- opened
+   * -- the cars to change to by hand until it is unplugged. With no car
+   * created, a clear way to create one (Claus 2026-12-18).
+   */
+  _carBox(t) {
+    const select = this._state("car");
+    if (!select) return null;
+    const box = document.createElement("div");
+    const admin = Boolean(this._hass.user && this._hass.user.is_admin);
+    if (!(Number(this._carAttr("cars")) > 0)) {
+      box.className = "car missing";
+      box.append(this._div("panel-title", t.carMissing), this._div("", t.carMissingNote));
+      if (admin) box.appendChild(this._button(t.carCreate, () => pwmNavigate(PWM_INTEGRATION_PATH)));
+      return box;
+    }
+    box.className = "car";
+    const name = (option) => (option === PWM_EV_GUEST ? t.carGuest : option);
+    const figures = [];
+    const battery = this._carAttr("battery");
+    const range = this._carAttr("range_km");
+    if (Number.isFinite(battery)) figures.push(`${battery} %`);
+    if (Number.isFinite(range)) figures.push(t.km(range));
+    const line = document.createDocumentFragment();
+    line.append(
+      this._div("name", [`🚗 ${name(select.state)}`, ...figures].join(" · ")),
+      this._div("change", t.carChange)
+    );
+    const open = this._panel === "car";
+    box.appendChild(this._button(line, () => this._toggle("car"), open ? "open" : ""));
+    // How old the car's own figures are: from before it was plugged in,
+    // they don't say what is on it now.
+    const updated = this._carAttr("data_updated");
+    if (updated && figures.length) {
+      const text = this._carAttr("data_known") || this._noCar() ? t.carData : t.carDataOld;
+      box.appendChild(this._div("daily-note", text(this._dayTime(updated))));
+    } else if (this._carAttr("intelligent") && !figures.length) {
+      box.appendChild(this._div("daily-note", t.carNoData));
+    }
+    if (!open) return box;
+    const list = document.createElement("div");
+    list.className = "list";
+    // The guest car last.
+    const options = [...(select.attributes.options || [])].sort((a, b) => (a === PWM_EV_GUEST) - (b === PWM_EV_GUEST));
+    for (const option of options) {
+      const standard = option === (this._carAttr("standard_car") || PWM_EV_GUEST);
+      list.appendChild(this._button(standard ? `${name(option)} (${t.carStandard})` : name(option), () => {
+        this._panel = null;
+        this._callHa("select", "select_option", { entity_id: this._ids.car, option });
+      }, option === select.state ? "active" : ""));
+    }
+    if (admin) list.appendChild(this._button(`+ ${t.carAdd}`, () => pwmNavigate(PWM_INTEGRATION_PATH), "add"));
+    box.append(list, this._div("daily-note", t.carChangeNote));
+    return box;
+  }
+
+  /** "14:05" today, else "17/12 14:05". */
+  _dayTime(iso) {
+    const date = new Date(iso);
+    if (date.toDateString() === new Date().toDateString()) return this._time(iso);
+    const day = date.toLocaleDateString(pwmLanguage(this._hass), { day: "numeric", month: "numeric" });
+    return `${day} ${this._time(iso)}`;
+  }
+
   /** Node-RED's "Bil efterfyldes i nat / IKKE i nat" -- only with a daily charge. */
   _dailyButton(t) {
-    const daily = this._state("daily");
+    const daily = this._dailyLimit();
     const skip = this._state("skip");
     if (!daily || !skip) return null;
+    const dailyId = this._dailyEntityId();
     // No daily charge: the word "none" opens the setting to choose one.
-    if (daily.state === "None") {
+    if (daily === PWM_EV_DAILY_NONE) {
       const note = this._div("daily-note", t.dailyNone(t.noneLower));
-      pwmLinkText(this, note, t.noneLower, this._ids.daily, "text-link");
+      pwmLinkText(this, note, t.noneLower, dailyId, "text-link");
       return note;
     }
     const charger = this._state("state");
@@ -7300,31 +7437,31 @@ class PwMEvCard extends HTMLElement {
     const line = (text) => (target) => {
       const note = this._div("daily-note", text(target, skipped));
       // The limit comes last ("The car is full - daily charge: full").
-      pwmLinkText(this, note, target, this._ids.daily, "text-link", true);
+      pwmLinkText(this, note, target, dailyId, "text-link", true);
       return note;
     };
-    const target = daily.state === "Full" ? t.fullLower : t.km(daily.state);
+    const target = daily === PWM_EV_DAILY_FULL ? t.fullLower : t.km(daily);
     if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return line(t.dailyCarFull)(target);
     if (charger && charger.state === PWM_EV_NO_CAR_STATE) return line(t.dailyNoCar)(target);
-    const limit = daily.state === "Full" ? t.full : t.km(daily.state);
+    const limit = daily === PWM_EV_DAILY_FULL ? t.full : t.km(daily);
     const button = this._button(skipped ? t.dailyOff : t.dailyOn(limit),
       () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
       skipped ? "daily off" : "daily");
     // Like the battery card's price (#143): the km open "Daily charge
     // limit" to be changed -- the rest of the button still toggles tonight.
-    if (!skipped) pwmLinkText(this, button, limit, this._ids.daily, "text-link");
+    if (!skipped) pwmLinkText(this, button, limit, dailyId, "text-link");
     return button;
   }
 
-  /** The charger's and PwM EV's device pages, like "All settings" (#143). */
+  /** The car's, the charger's and PwM EV's device pages, like "All settings" (#143). */
   _links(t) {
     const links = document.createElement("div");
     links.className = "links";
-    for (const [device, text] of [[this._config.charger, t.chargerSettings], ["ev", t.evSettings]]) {
-      const deviceId = pwmFindDeviceId(this._hass, device);
-      if (!deviceId) continue;
+    const pages = [[this._carDevice(), t.carSettings], [this._config.charger, t.chargerSettings], ["ev", t.evSettings]];
+    for (const [device, text] of pages) {
+      const path = pwmDevicePath(this._hass, device);
+      if (!path) continue;
       const link = document.createElement("a");
-      const path = `/config/devices/device/${deviceId}`;
       link.href = path;
       link.innerHTML = `<ha-icon icon="mdi:cog"></ha-icon>`;
       link.appendChild(document.createTextNode(text));

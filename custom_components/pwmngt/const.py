@@ -650,3 +650,31 @@ DEFAULT_BATTERY_MIN_SOC = 5.0
 DEFAULT_BATTERY_FACTOR = 1.07
 BATTERY_FACTOR_MIN = 0.75
 BATTERY_FACTOR_MAX = 1.25
+
+# Issue #206: the cars -- one config subentry each ("Add car"). See
+# properties/car_properties.py.
+SUBENTRY_TYPE_CAR = "car"
+CAR_NAME = "name"
+CAR_BATTERY_KWH = "battery_kwh"
+CAR_CHARGE_LIMIT = "charge_limit"
+CAR_KM_PER_KWH = "km_per_kwh"
+CAR_DAILY_LIMIT = "daily_charge_limit"
+CAR_CHARGE_PERIOD = "charge_period"
+CAR_STANDARD_CHARGERS = "standard_chargers"
+CAR_SOC_ENTITY = "soc_entity"
+CAR_RANGE_ENTITY = "range_entity"
+CAR_DATA_UPDATED_ENTITY = "data_updated_entity"
+CAR_REFRESH_ENTITY = "refresh_entity"
+# Measured by PwMngt, not a field in the dialog.
+CAR_PHASES = "phases"
+# "Daily charge limit": km, or one of these two.
+CAR_DAILY_NONE = "none"
+CAR_DAILY_FULL = "full"
+CAR_DAILY_LIMITS = [
+    CAR_DAILY_NONE, "20", "40", "50", "60", "70", "80", "90", "100", "125", "150", "175", CAR_DAILY_FULL,
+]
+CAR_PERIOD_WEEKDAYS = "weekdays"
+CAR_PERIOD_EVERY_DAY = "every_day"
+CAR_PERIODS = [CAR_PERIOD_WEEKDAYS, CAR_PERIOD_EVERY_DAY]
+# The option for "no car of ours" in a charger's car selects.
+CAR_GUEST = "guest"

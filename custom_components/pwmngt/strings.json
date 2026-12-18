@@ -309,6 +309,77 @@
       "duplicate_charger_device": "This device is already selected for another charger."
     }
   },
+  "config_subentries": {
+    "car": {
+      "entry_type": "Car",
+      "initiate_flow": {
+        "user": "Add car",
+        "reconfigure": "Change car"
+      },
+      "step": {
+        "user": {
+          "title": "Add car",
+          "description": "The last four fields are for a car that is in Home Assistant. Leave them empty for any other car - it charges as before.",
+          "data": {
+            "name": "Name",
+            "battery_kwh": "Battery size (usable)",
+            "charge_limit": "Charge limit",
+            "km_per_kwh": "Km per kWh",
+            "daily_charge_limit": "Daily charge limit",
+            "charge_period": "Daily charge on",
+            "standard_chargers": "Standard car for",
+            "soc_entity": "Battery percent (optional)",
+            "range_entity": "Range (optional)",
+            "data_updated_entity": "Last updated (optional)",
+            "refresh_entity": "Request new data (optional)"
+          },
+          "data_description": {
+            "charge_limit": "The percent the car itself stops at. 100 % unless you have set a limit in the car.",
+            "daily_charge_limit": "Km the car is topped up to every night between 00 and 06.",
+            "standard_chargers": "PwMngt takes this car to be the one plugged in to these chargers. Another car is picked on the charger card.",
+            "soc_entity": "The car's own sensor for the battery in percent. With this or the range, PwMngt knows how much is on the car.",
+            "range_entity": "The car's own sensor for the range. Percent is used when both are filled in.",
+            "data_updated_entity": "The sensor with the time of the car's latest data.",
+            "refresh_entity": "A button or script that makes the car send new data. Used at most 3 times per plug-in, since it wakes the car. If your integration has an action instead, put it in a script."
+          }
+        },
+        "reconfigure": {
+          "title": "Change car",
+          "data": {
+            "name": "Name",
+            "battery_kwh": "Battery size (usable)",
+            "charge_limit": "Charge limit",
+            "km_per_kwh": "Km per kWh",
+            "daily_charge_limit": "Daily charge limit",
+            "charge_period": "Daily charge on",
+            "standard_chargers": "Standard car for",
+            "soc_entity": "Battery percent (optional)",
+            "range_entity": "Range (optional)",
+            "data_updated_entity": "Last updated (optional)",
+            "refresh_entity": "Request new data (optional)"
+          },
+          "data_description": {
+            "charge_limit": "The percent the car itself stops at. 100 % unless you have set a limit in the car.",
+            "daily_charge_limit": "Km the car is topped up to every night between 00 and 06.",
+            "standard_chargers": "PwMngt takes this car to be the one plugged in to these chargers. Another car is picked on the charger card.",
+            "soc_entity": "The car's own sensor for the battery in percent. With this or the range, PwMngt knows how much is on the car.",
+            "range_entity": "The car's own sensor for the range. Percent is used when both are filled in.",
+            "data_updated_entity": "The sensor with the time of the car's latest data.",
+            "refresh_entity": "A button or script that makes the car send new data. Used at most 3 times per plug-in, since it wakes the car. If your integration has an action instead, put it in a script."
+          }
+        }
+      },
+      "error": {
+        "car_name_taken": "There is already a car with this name.",
+        "car_name_invalid": "Choose another name.",
+        "car_refresh_without_state": "Also fill in battery percent or range, otherwise there is nothing to ask for."
+      },
+      "abort": {
+        "no_chargers": "Set up a charger first: Configure - EV Charging.",
+        "reconfigure_successful": "The car is saved."
+      }
+    }
+  },
   "issues": {
     "missing_solcast_solar": {
       "title": "Solcast PV Forecast is not installed",
@@ -407,6 +478,39 @@
           "discharge_now_75": "Discharge now - 75% power",
           "discharge_now_100": "Discharge now - 100% power",
           "hold_min_soc": "Hold min SoC"
+        }
+      },
+      "car": {
+        "state": {
+          "guest": "Guest car"
+        }
+      },
+      "standard_car": {
+        "state": {
+          "guest": "Guest car"
+        }
+      },
+      "daily_charge_limit": {
+        "state": {
+          "none": "None",
+          "20": "20 km",
+          "40": "40 km",
+          "50": "50 km",
+          "60": "60 km",
+          "70": "70 km",
+          "80": "80 km",
+          "90": "90 km",
+          "100": "100 km",
+          "125": "125 km",
+          "150": "150 km",
+          "175": "175 km",
+          "full": "Full"
+        }
+      },
+      "charge_period": {
+        "state": {
+          "weekdays": "Weekdays",
+          "every_day": "Every day"
         }
       }
     },
@@ -873,6 +977,29 @@
         "battery_charging_export_today": "Battery charging export today",
         "battery_charging_export_month": "Battery charging export this month",
         "battery_charging_export_year": "Battery charging export this year"
+      }
+    },
+    "car_daily_limit": {
+      "options": {
+        "none": "None",
+        "20": "20 km",
+        "40": "40 km",
+        "50": "50 km",
+        "60": "60 km",
+        "70": "70 km",
+        "80": "80 km",
+        "90": "90 km",
+        "100": "100 km",
+        "125": "125 km",
+        "150": "150 km",
+        "175": "175 km",
+        "full": "Full"
+      }
+    },
+    "car_charge_period": {
+      "options": {
+        "weekdays": "Weekdays",
+        "every_day": "Every day"
       }
     }
   },

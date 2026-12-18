@@ -47,6 +47,7 @@ from .const import (
 )
 from .devices import charger_device_info, installed_chargers, hub_device_info, pv_device_info
 from .data.balance_data import PwM_BALANCE_DATA_SENSORS, PwMngtBalanceDataSensor
+from .data.car_data import car_sensors
 from .data.charger_command import ChargerCommandController, PwMngtChargerCommandSensor
 from .data.power_budget import PwMngtPowerBudgetSensor
 from .data.charger_data import ChargerTracker, charger_data_entities
@@ -106,6 +107,7 @@ from .base import use_description_key_as_translation_key
 from .helpers.last_period_helper import LastPeriodMixin
 from .helpers.state_helper import read_float_state
 from .properties import hub_properties, pv_properties
+from .properties.car_properties import cars
 
 LOGGER = logging.getLogger(__name__)
 
@@ -318,6 +320,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
     use_description_key_as_translation_key(sensors)
     async_add_entities(sensors)
+
+    # Issue #206: a readable car's own figures, on its device.
+    if chargers:
+        for car in cars(entry):
+            if entities := car_sensors(entry, car):
+                async_add_entities(entities, config_subentry_id=car.car_id)
 
 
 def _derived_pv_sensor(

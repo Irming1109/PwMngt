@@ -1,0 +1,415 @@
+"""Which car is plugged in to each charger, and what the car itself says
+(issue #206).
+
+Port of the car part of Claus's Node-RED tab "Ladebokse" (export
+30-10-2026): "Update (minut)" (the age of the car's data) and the
+kia_uvo.force_update request in "Beregninger på nat ladning" -- there only
+for one car and only with "minimum rækkeevne" picked.
+
+    Node-RED sensor                     PwMngt (the car's device)
+    sensor.niro_last_updated_at         the car's "Last updated" field
+    "Update (minut)"                    sensor data_updated
+    kia_uvo.force_update                the car's "Request new data" field
+
+Rules (Claus 2026-12-18):
+- A charger's standard car is taken to be the one plugged in. Another car,
+  or "Guest car", is only picked by hand, and unplugging goes back to the
+  standard car.
+- The car's battery percent or range counts when it is from after the car
+  was plugged in; what the charger has delivered since is added, so the
+  car needn't be asked again. Anything older is "not known" -- the car is
+  then treated like one PwMngt can't read.
+- A car with "Request new data" is asked when it is plugged in, and again
+  before the night when the answer is missing: at most every 15 minutes
+  (as Node-RED) and 3 times per plug-in, since it wakes the car and some
+  brands have a daily limit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timedelta
+
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, EntityCategory
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.util import dt as dt_util
+
+from ..const import CAR_GUEST, DOMAIN
+from ..devices import car_device_info
+from ..helpers.state_helper import read_float_state
+from ..properties.car_properties import Car, car_by_id, standard_car
+
+REQUEST_EVERY = timedelta(minutes=15)
+REQUESTS_MAX = 3
+# When the night is about to be planned: a missing answer is asked for
+# again from 23:30 until 06.
+NIGHT_REQUEST_FROM = (23, 30)
+NIGHT_REQUEST_TO_HOUR = 6
+# A car's own time is often without seconds, so data from the minute it
+# was plugged in still counts as after it.
+DATA_TIME_MARGIN = timedelta(minutes=1)
+# The part of the charger's kWh that ends in the car's battery.
+CHARGE_EFFICIENCY = 0.9
+KM_PER_MILE = 1.609344
+
+# Refresh entity domain -> the service that triggers it.
+_REFRESH_SERVICES = {"button": "press", "input_button": "press", "script": "turn_on"}
+
+
+def signal_cars(entry_id: str) -> str:
+    """Something about a charger's car changed -- its select and the cars'
+    sensors read it again."""
+    return f"{DOMAIN}_{entry_id}_cars"
+
+
+@dataclass
+class CarSession:
+    """A charger's car from plug-in to unplug -- kept over a restart."""
+
+    # The car picked by hand: a car id, CAR_GUEST, or None: the standard
+    # car. A pick made before the car is plugged in waits for it.
+    pick: str | None = None
+    connected_since: datetime | None = None
+    # The time of the car's newest data from this session, and the
+    # session's kWh when it came.
+    data_at: datetime | None = None
+    base_kwh: float = 0.0
+    # The figure it gave (percent, else km).
+    data_figure: float | None = None
+    requests: int = 0
+    last_request_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class CarReading:
+    """What the car's own entities say right now."""
+
+    soc: float | None = None
+    range_km: float | None = None
+    updated_at: datetime | None = None
+    # Whether updated_at is the car's own time ("Last updated").
+    own_time: bool = True
+
+    @property
+    def figure(self) -> float | None:
+        return self.soc if self.soc is not None else self.range_km
+
+
+@dataclass(frozen=True)
+class CarState:
+    """The car's battery now -- known only with data from this session."""
+
+    known: bool = False
+    soc: float | None = None
+    range_km: float | None = None
+    updated_at: datetime | None = None
+
+
+def session_to_dict(session: CarSession) -> dict:
+    return {
+        key: value.isoformat() if isinstance(value, datetime) else value
+        for key, value in asdict(session).items()
+    }
+
+
+def session_from_dict(data: dict | None) -> CarSession:
+    session = CarSession()
+    if not isinstance(data, dict):
+        return session
+    for item in fields(CarSession):
+        if item.name not in data:
+            continue
+        value = data[item.name]
+        if item.name in ("connected_since", "data_at", "last_request_at"):
+            value = dt_util.parse_datetime(value) if isinstance(value, str) else None
+        setattr(session, item.name, value)
+    return session
+
+
+def update_session(
+    session: CarSession, connected: bool | None, reading: CarReading, session_kwh: float | None, now: datetime
+) -> None:
+    """One look at the charger: connected is None while it can't be read."""
+    if connected is None:
+        return
+    if not connected:
+        if session.connected_since is not None:
+            # Unplugged: back to the standard car.
+            change_car(session, None)
+            session.connected_since = None
+        return
+    if session.connected_since is None:
+        session.connected_since = now
+    if (
+        reading.updated_at is not None
+        and reading.updated_at >= session.connected_since - DATA_TIME_MARGIN
+        and reading.updated_at != session.data_at
+    ):
+        # Without the car's own time, the same figure reported again is
+        # most likely the old one: what was charged since still counts.
+        same = not reading.own_time and session.data_at is not None and reading.figure == session.data_figure
+        session.data_at = reading.updated_at
+        if not same:
+            session.base_kwh = session_kwh or 0.0
+            session.data_figure = reading.figure
+
+
+def change_car(session: CarSession, pick: str | None) -> None:
+    """Another car is picked: what was read and asked was the old one's."""
+    session.pick = pick
+    session.data_at = None
+    session.base_kwh = 0.0
+    session.data_figure = None
+    session.requests = 0
+    session.last_request_at = None
+
+
+def car_state(car: Car, session: CarSession, reading: CarReading, session_kwh: float | None) -> CarState:
+    """The car's percent and km now: its own figures, the one it doesn't
+    give worked out from the other, plus what was charged since."""
+    soc, range_km = reading.soc, reading.range_km
+    full_km = car.battery_kwh * car.km_per_kwh if car.battery_kwh else None
+    if soc is None and range_km is not None and full_km:
+        soc = range_km / full_km * 100
+    if range_km is None and soc is not None and full_km:
+        range_km = full_km * soc / 100
+    if soc is None and range_km is None:
+        return CarState(updated_at=reading.updated_at)
+    known = (
+        session.connected_since is not None
+        and session.data_at is not None
+        and session.data_at == reading.updated_at
+    )
+    if known:
+        delivered = max(0.0, (session_kwh or 0.0) - session.base_kwh) * CHARGE_EFFICIENCY
+        if soc is not None and car.battery_kwh:
+            soc += delivered / car.battery_kwh * 100
+        if range_km is not None:
+            range_km += delivered * car.km_per_kwh
+    return CarState(
+        known=known,
+        soc=None if soc is None else min(100.0, max(0.0, soc)),
+        range_km=range_km,
+        updated_at=reading.updated_at,
+    )
+
+
+def should_request(car: Car, session: CarSession, known: bool, now: datetime) -> bool:
+    """Whether to ask the car for new data now. now is local time."""
+    if car.refresh_entity is None or not car.intelligent or known:
+        return False
+    if session.connected_since is None or session.requests >= REQUESTS_MAX:
+        return False
+    if session.last_request_at is None:
+        return True
+    if now - session.last_request_at < REQUEST_EVERY:
+        return False
+    return (now.hour, now.minute) >= NIGHT_REQUEST_FROM or now.hour < NIGHT_REQUEST_TO_HOUR
+
+
+# ---------------------------------------------------------------------------
+# Home Assistant wiring.
+# ---------------------------------------------------------------------------
+
+
+def read_car(hass: HomeAssistant, car: Car) -> CarReading:
+    """The car's own entities. Percent wins over range when both are
+    picked. Without "Last updated", the time Home Assistant last got the
+    figure is used -- less certain: a car integration may report an old
+    figure again."""
+    soc_state = hass.states.get(car.soc_entity) if car.soc_entity else None
+    range_state = hass.states.get(car.range_entity) if car.range_entity else None
+    soc = read_float_state(soc_state)
+    if soc is not None and not 0 <= soc <= 100:
+        soc = None
+    range_km = read_float_state(range_state)
+    if range_km is not None and range_state.attributes.get("unit_of_measurement") == "mi":
+        range_km *= KM_PER_MILE
+    if car.data_updated_entity:
+        updated_at = _time(hass.states.get(car.data_updated_entity))
+    else:
+        source = soc_state if soc is not None else range_state if range_km is not None else None
+        updated_at = source.last_reported if source is not None else None
+    return CarReading(soc, range_km, updated_at, own_time=bool(car.data_updated_entity))
+
+
+def _time(state) -> datetime | None:
+    if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
+        return None
+    parsed = dt_util.parse_datetime(state.state)
+    # A time without a time zone is taken as local time.
+    return None if parsed is None else dt_util.as_local(parsed)
+
+
+class CarSessions:
+    """Each charger's car session, shared by the charger command (which
+    runs it), the chargers' car selects and the cars' sensors."""
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, CarSession] = {}
+        self.states: dict[str, CarState] = {}
+
+    def session(self, charger_id: str) -> CarSession:
+        return self.sessions.setdefault(charger_id, CarSession())
+
+    def current_car(self, entry: ConfigEntry, charger_id: str) -> Car | None:
+        """The car taken to be plugged in, None for a guest car. A picked
+        car that has been deleted falls back to the standard car."""
+        pick = self.session(charger_id).pick
+        if pick == CAR_GUEST:
+            return None
+        return car_by_id(entry, pick) or standard_car(entry, charger_id)
+
+    def state_of(self, entry: ConfigEntry, car_id: str) -> CarState | None:
+        """A car's state at the charger it is plugged in to, if any."""
+        for charger_id, session in self.sessions.items():
+            if session.connected_since is None:
+                continue
+            car = self.current_car(entry, charger_id)
+            if car is not None and car.car_id == car_id:
+                return self.states.get(charger_id)
+        return None
+
+    def update(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        charger_id: str,
+        connected: bool | None,
+        session_kwh: float | None,
+        now: datetime,
+    ) -> Car | None:
+        """One run for a charger; returns the car to ask for new data."""
+        session = self.session(charger_id)
+        car = self.current_car(entry, charger_id)
+        reading = read_car(hass, car) if car is not None else CarReading()
+        update_session(session, connected, reading, session_kwh, now)
+        # Unplugging may have gone back to the standard car.
+        after = self.current_car(entry, charger_id)
+        if after != car:
+            car = after
+            reading = read_car(hass, car) if car is not None else CarReading()
+        if car is None:
+            self.states[charger_id] = CarState()
+            return None
+        state = car_state(car, session, reading, session_kwh)
+        self.states[charger_id] = state
+        return car if connected and should_request(car, session, state.known, now) else None
+
+
+_SESSIONS: dict[str, CarSessions] = {}
+
+
+def get_car_sessions(entry_id: str) -> CarSessions:
+    if entry_id not in _SESSIONS:
+        _SESSIONS[entry_id] = CarSessions()
+    return _SESSIONS[entry_id]
+
+
+async def async_request_data(hass: HomeAssistant, car: Car, session: CarSession, now: datetime) -> bool:
+    """Press the car's "Request new data". False when it can't be pressed
+    now (its integration is loading) -- that doesn't count as a request."""
+    entity_id = car.refresh_entity or ""
+    domain = entity_id.split(".")[0]
+    service = _REFRESH_SERVICES.get(domain)
+    state = hass.states.get(entity_id)
+    if service is None or state is None or state.state == STATE_UNAVAILABLE:
+        return False
+    session.requests += 1
+    session.last_request_at = now
+    await hass.services.async_call(domain, service, {"entity_id": entity_id}, blocking=False)
+    return True
+
+
+class PwMngtCarSensor(SensorEntity):
+    """One of a car's own figures on its device."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(self, entry: ConfigEntry, car: Car, key: str, name: str, icon: str) -> None:
+        self._attr_translation_key = key
+        self._attr_name = name
+        self._attr_icon = icon
+        self._attr_unique_id = f"{entry.entry_id}_{car.car_id}_{key}"
+        self._attr_device_info = car_device_info(entry, car.car_id, car.name)
+        self._entry = entry
+        self._car_id = car.car_id
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, signal_cars(self._entry.entry_id), self._handle_update)
+        )
+        self._read()
+
+    @callback
+    def _handle_update(self) -> None:
+        self._read()
+        self.async_write_ha_state()
+
+    def _read(self) -> None:
+        car = car_by_id(self._entry, self._car_id)
+        if car is None:
+            return
+        state = get_car_sessions(self._entry.entry_id).state_of(self._entry, self._car_id)
+        if state is None:
+            # Not plugged in: the car's own figures as they are.
+            state = car_state(car, CarSession(), read_car(self.hass, car), None)
+        self._show(state)
+
+    def _show(self, state: CarState) -> None:
+        raise NotImplementedError
+
+
+class PwMngtCarBatterySensor(PwMngtCarSensor):
+    """The car's battery percent, with what was charged since its data."""
+
+    _attr_device_class = SensorDeviceClass.BATTERY
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "%"
+
+    def __init__(self, entry: ConfigEntry, car: Car) -> None:
+        super().__init__(entry, car, "car_battery", "Battery", "mdi:car-electric")
+
+    def _show(self, state: CarState) -> None:
+        self._attr_native_value = None if state.soc is None else round(state.soc)
+        self._attr_extra_state_attributes = {"from_this_session": state.known}
+
+
+class PwMngtCarRangeSensor(PwMngtCarSensor):
+    _attr_native_unit_of_measurement = "km"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, entry: ConfigEntry, car: Car) -> None:
+        super().__init__(entry, car, "car_range", "Range", "mdi:map-marker-distance")
+
+    def _show(self, state: CarState) -> None:
+        self._attr_native_value = None if state.range_km is None else round(state.range_km)
+
+
+class PwMngtCarDataUpdatedSensor(PwMngtCarSensor):
+    """When the car's data is from -- Node-RED's "Update (minut)"."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, entry: ConfigEntry, car: Car) -> None:
+        super().__init__(entry, car, "car_data_updated", "Data updated", "mdi:clock-check-outline")
+
+    def _show(self, state: CarState) -> None:
+        self._attr_native_value = state.updated_at
+
+
+def car_sensors(entry: ConfigEntry, car: Car) -> list[PwMngtCarSensor]:
+    """Only for a car PwMngt can read."""
+    if not car.intelligent:
+        return []
+    return [
+        PwMngtCarBatterySensor(entry, car),
+        PwMngtCarRangeSensor(entry, car),
+        PwMngtCarDataUpdatedSensor(entry, car),
+    ]

@@ -309,6 +309,77 @@
       "duplicate_charger_device": "Denne enhed er allerede valgt til en anden lader."
     }
   },
+  "config_subentries": {
+    "car": {
+      "entry_type": "Bil",
+      "initiate_flow": {
+        "user": "Tilføj bil",
+        "reconfigure": "Ret bil"
+      },
+      "step": {
+        "user": {
+          "title": "Tilføj bil",
+          "description": "De sidste fire felter er til en bil, der er i Home Assistant. Lad dem stå tomme for andre biler – de lader som hidtil.",
+          "data": {
+            "name": "Navn",
+            "battery_kwh": "Batteristørrelse (brugbar)",
+            "charge_limit": "Ladegrænse",
+            "km_per_kwh": "Km pr. kWh",
+            "daily_charge_limit": "Dagligt mål",
+            "charge_period": "Daglig opladning på",
+            "standard_chargers": "Standardbil på",
+            "soc_entity": "Batteriprocent (valgfri)",
+            "range_entity": "Rækkevidde (valgfri)",
+            "data_updated_entity": "Sidst opdateret (valgfri)",
+            "refresh_entity": "Anmod om nye data (valgfri)"
+          },
+          "data_description": {
+            "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
+            "daily_charge_limit": "Km, som bilen fyldes op til hver nat mellem kl. 00 og 06.",
+            "standard_chargers": "PwMngt går ud fra, at det er denne bil, der sættes til på disse ladere. En anden bil vælges på ladekortet.",
+            "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
+            "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
+            "data_updated_entity": "Sensoren med tidspunktet for bilens seneste data.",
+            "refresh_entity": "En knap eller et script, der får bilen til at sende nye data. Bruges højst 3 gange pr. tilslutning, fordi det vækker bilen. Har din integration en handling i stedet, så læg den i et script."
+          }
+        },
+        "reconfigure": {
+          "title": "Ret bil",
+          "data": {
+            "name": "Navn",
+            "battery_kwh": "Batteristørrelse (brugbar)",
+            "charge_limit": "Ladegrænse",
+            "km_per_kwh": "Km pr. kWh",
+            "daily_charge_limit": "Dagligt mål",
+            "charge_period": "Daglig opladning på",
+            "standard_chargers": "Standardbil på",
+            "soc_entity": "Batteriprocent (valgfri)",
+            "range_entity": "Rækkevidde (valgfri)",
+            "data_updated_entity": "Sidst opdateret (valgfri)",
+            "refresh_entity": "Anmod om nye data (valgfri)"
+          },
+          "data_description": {
+            "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
+            "daily_charge_limit": "Km, som bilen fyldes op til hver nat mellem kl. 00 og 06.",
+            "standard_chargers": "PwMngt går ud fra, at det er denne bil, der sættes til på disse ladere. En anden bil vælges på ladekortet.",
+            "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
+            "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
+            "data_updated_entity": "Sensoren med tidspunktet for bilens seneste data.",
+            "refresh_entity": "En knap eller et script, der får bilen til at sende nye data. Bruges højst 3 gange pr. tilslutning, fordi det vækker bilen. Har din integration en handling i stedet, så læg den i et script."
+          }
+        }
+      },
+      "error": {
+        "car_name_taken": "Der er allerede en bil med det navn.",
+        "car_name_invalid": "Vælg et andet navn.",
+        "car_refresh_without_state": "Udfyld også batteriprocent eller rækkevidde, ellers er der intet at spørge efter."
+      },
+      "abort": {
+        "no_chargers": "Sæt først en lader op: Konfigurer – EV Charging.",
+        "reconfigure_successful": "Bilen er gemt."
+      }
+    }
+  },
   "entity": {
     "select": {
       "battery_mode": {
@@ -330,6 +401,39 @@
           "discharge_now_75": "Aflad nu - 75% effekt",
           "discharge_now_100": "Aflad nu - 100% effekt",
           "hold_min_soc": "Hold min. SoC"
+        }
+      },
+      "car": {
+        "state": {
+          "guest": "Gæstebil"
+        }
+      },
+      "standard_car": {
+        "state": {
+          "guest": "Gæstebil"
+        }
+      },
+      "daily_charge_limit": {
+        "state": {
+          "none": "Ingen",
+          "20": "20 km",
+          "40": "40 km",
+          "50": "50 km",
+          "60": "60 km",
+          "70": "70 km",
+          "80": "80 km",
+          "90": "90 km",
+          "100": "100 km",
+          "125": "125 km",
+          "150": "150 km",
+          "175": "175 km",
+          "full": "Fuld"
+        }
+      },
+      "charge_period": {
+        "state": {
+          "weekdays": "Hverdage",
+          "every_day": "Alle dage"
         }
       }
     },
@@ -837,6 +941,29 @@
         "battery_charging_export_today": "Batteriladning solgt i dag",
         "battery_charging_export_month": "Batteriladning solgt denne måned",
         "battery_charging_export_year": "Batteriladning solgt i år"
+      }
+    },
+    "car_daily_limit": {
+      "options": {
+        "none": "Ingen",
+        "20": "20 km",
+        "40": "40 km",
+        "50": "50 km",
+        "60": "60 km",
+        "70": "70 km",
+        "80": "80 km",
+        "90": "90 km",
+        "100": "100 km",
+        "125": "125 km",
+        "150": "150 km",
+        "175": "175 km",
+        "full": "Fuld"
+      }
+    },
+    "car_charge_period": {
+      "options": {
+        "weekdays": "Hverdage",
+        "every_day": "Alle dage"
       }
     }
   },

@@ -6,15 +6,18 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.components.lovelace.resources import ResourceStorageCollection
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.loader import async_get_integration
 
 from .config_check import async_start_config_check
+from .data.car_data import signal_cars
 from .devices import CHARGERS, async_register_hub_device
 from .helpers.charger_options_helper import async_migrate_charger_options
+from .properties.car_properties import structure as car_structure
 from .services import async_setup_services
 from .const import (
     DOMAIN,
@@ -44,6 +47,10 @@ _RETIRED_ENTITIES = (
     # Issue #194: orders go through pwmngt.charge_car (the card's slider,
     # #201) and are kept by the charger command.
     ("select", "{charger}_phase_switch"),
+    # Issue #206: the car's settings, now on the car (a config subentry).
+    ("select", "{charger}_driving_distance_km_per_kwh"),
+    ("select", "{charger}_daily_charge_limit"),
+    ("select", "{charger}_charge_period"),
     ("number", "{charger}_charge_now_amount"),
     ("number", "{charger}_charge_tonight_amount"),
     *(
@@ -92,6 +99,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if async_migrate_charger_options(hass, entry, [c["id"] for c in CHARGERS]):
         hass.config_entries.async_schedule_reload(entry.entry_id)
 
+    _async_listen_for_cars(entry)
+
     _async_check_dependencies(hass)
     # Issue #20: Repairs for fields that point at a missing, long
     # unavailable or hourly-resetting sensor, and Strømligning entities
@@ -99,6 +108,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async_start_config_check(hass, entry)
 
     return True
+
+@callback
+def _async_listen_for_cars(entry: ConfigEntry) -> None:
+    """Issue #206: reload when a car is added, deleted, renamed or becomes
+    readable -- its devices and entities follow. Every other change of the
+    entry is read live, also what PwMngt writes itself."""
+    known = car_structure(entry)
+
+    async def _changed(hass: HomeAssistant, changed: ConfigEntry) -> None:
+        if car_structure(changed) != known:
+            hass.config_entries.async_schedule_reload(changed.entry_id)
+        else:
+            async_dispatcher_send(hass, signal_cars(changed.entry_id))
+
+    entry.async_on_unload(entry.add_update_listener(_changed))
+
 
 def _async_remove_retired_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove _RETIRED_ENTITIES from the entity registry (issue #192)."""

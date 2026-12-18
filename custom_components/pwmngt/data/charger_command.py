@@ -33,6 +33,8 @@ Claus's export dated 28-10-2026 -- Claus's version is the reference:
     number.ladeboks_X_lad_nu / lad_nat  charger_command: charge_now_km /
                                         charge_tonight_km (pwmngt.charge_car)
     select.ladeboks_X_pv (Ja/Nej)       charger_command: mode
+    select.ladeboks_X_daglig_opladning  the car's daily_charge_limit (#206)
+    select.ladeboks_X_periode           the car's charge_period (#206)
     select.ladeboks_X_efterfyld         switch skip_daily_charge_tonight
     sensor.ladeboks_X_mangler           charger_command: km_remaining
 
@@ -114,6 +116,9 @@ from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from ..const import (
+    CAR_DAILY_FULL,
+    CAR_PERIOD_EVERY_DAY,
+    CAR_PHASES,
     CHARGER_MAX_CURRENT_A,
     CHARGER_TYPE_NOT_INSTALLED,
     CONF_ENTITY_MAP,
@@ -128,6 +133,8 @@ from ..const import (
 from ..devices import charger_device_info, installed_chargers
 from ..helpers.state_helper import read_float_state
 from ..properties import charger_properties, hub_properties, pv_properties
+from ..properties.car_properties import Car, async_update_car
+from .car_data import CarSessions, async_request_data, get_car_sessions, session_from_dict, session_to_dict, signal_cars
 from .power_budget import (
     BUDGET_FACTOR,
     CarWish,
@@ -144,6 +151,7 @@ from .charger_data import (
     STATE_NO_CAR,
     STATE_NO_DEMAND,
     STATE_PAUSED,
+    STATE_UNKNOWN as CHARGER_STATE_UNKNOWN,
     ChargerTracker,
 )
 
@@ -345,8 +353,6 @@ _DEFER_HOURS = 4
 _CHARGE_ALWAYS = "Charge always"
 _BUFFER_NOT_INSTALLED = "Not installed"
 _EASEE = "Easee"
-_DAILY_FULL = "Full"
-_EVERY_DAY = "Every day"
 _ACTIVE_STATES = (STATE_ACTIVE_SOLAR, STATE_ACTIVE_MANUAL)
 _IDLE_STATES = (STATE_INACTIVE, STATE_PAUSED)
 _PRIORITY_FREE_STATES = (STATE_NO_CAR, STATE_PAUSED, STATE_INACTIVE)
@@ -383,6 +389,8 @@ class ChargerInputs:
     operator_controlled: bool | None = False
     # Issue #196: the house phase (0-2) learned for a 1-phase charge.
     house_phase: int | None = None
+    # Issue #206: the phases the car is remembered to charge on.
+    car_phases_known: int | None = None
 
 
 @dataclass
@@ -536,13 +544,30 @@ def js_round(value: float) -> int:
 
 def calc_phases(charger: ChargerInputs, control: ChargerControl) -> int:
     """The phases to calculate with: measured, else the session's
-    highest, else the ordered, else the charger's last."""
+    highest, else the ordered, else the car's from before (#206), else the
+    charger's last."""
     return (
         charger.measured_phases
         or charger.session_phases
         or control.phases
+        or charger.car_phases_known
         or control.last_phases
     )
+
+
+def phases_to_remember(charger: ChargerInputs, control: ChargerControl) -> int | None:
+    """Issue #206: the phases this session has shown the car can charge on
+    -- None while that isn't certain. Charging on 1 phase says nothing on
+    its own where the charger switches phases; there it takes 3 measured
+    phases, or a ceiling from failed switches."""
+    if charger.session_phases == 3:
+        return 3
+    if can_switch_phases(charger):
+        return control.car_phases
+    known = charger.car_phases_known
+    if charger.session_phases and charger.session_phases > (known or 0):
+        return charger.session_phases
+    return None
 
 
 def can_switch_phases(charger: ChargerInputs) -> bool:
@@ -1686,6 +1711,9 @@ class ChargerCommandController:
         self.learners: dict[str, HousePhaseLearner] = {c["id"]: HousePhaseLearner() for c in self._chargers}
         self._budget = get_budget(entry.entry_id)
         self._battery_pct_told: object = None
+        # Issue #206: the car at each charger.
+        self.cars: CarSessions = get_car_sessions(entry.entry_id)
+        self._cars_told: object = None
 
     @callback
     def async_register(self, charger_id: str, name: str, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -1724,6 +1752,7 @@ class ChargerCommandController:
         self.deferred_until[charger_id] = dt_util.parse_datetime(until) if until else None
         if charger_id in self.learners:
             self.learners[charger_id].restore(data.get("house_phase_learning"))
+        self.cars.sessions[charger_id] = session_from_dict(data.get("car_session"))
 
     def stored_data(self, charger_id: str) -> dict:
         until = self.deferred_until.get(charger_id)
@@ -1731,6 +1760,7 @@ class ChargerCommandController:
             "control": control_to_dict(self.controls[charger_id]),
             "deferred_until": until.isoformat() if until else None,
             "house_phase_learning": self.learners[charger_id].as_dict() if charger_id in self.learners else None,
+            "car_session": session_to_dict(self.cars.session(charger_id)),
         }
 
     async def _async_setting_changed(self) -> None:
@@ -1780,6 +1810,7 @@ class ChargerCommandController:
     async def _async_run(self, _now: datetime | None = None) -> None:
         shared = self._shared_inputs()
         self._update_deferrals(shared.now)
+        await self._async_update_cars(shared.now)
         chargers = {c["id"]: self._charger_inputs(c["id"]) for c in self._chargers}
         await self._async_end_deferrals(shared.now)
         await self._async_end_skip_tonight(shared.now)
@@ -1791,6 +1822,7 @@ class ChargerCommandController:
         shared.budget = self._allocate_budget(chargers, shared, loads)
         result = run(chargers, self.controls, shared)
         self.controls = result.controls
+        self._remember_phases(chargers)
         for event in result.events:
             self._log(event)
         for charger_id, control in self.controls.items():
@@ -1814,6 +1846,35 @@ class ChargerCommandController:
                 await self.hass.services.async_call(
                     "select", "select_option", {"entity_id": entity_id, "option": _DEFER_INACTIVE}
                 )
+
+    async def _async_update_cars(self, now: datetime) -> None:
+        """Issue #206: the car at each charger -- unplugging goes back to
+        the standard car, and a car with old data is asked for new."""
+        for charger in self._chargers:
+            charger_id = charger["id"]
+            data = self.trackers[charger_id].data
+            connected = None if data.state in (None, CHARGER_STATE_UNKNOWN) else data.state != STATE_NO_CAR
+            ask = self.cars.update(self.hass, self.entry, charger_id, connected, data.session_kwh, now)
+            if ask is None or self.controls[charger_id].operator:
+                continue
+            session = self.cars.session(charger_id)
+            if await async_request_data(self.hass, ask, session, now):
+                self._log(Event_(charger_id, f"asked {ask.name} for new data ({session.requests})"))
+        told = {
+            charger_id: (self.cars.current_car(self.entry, charger_id), state)
+            for charger_id, state in self.cars.states.items()
+        }
+        if told != self._cars_told:
+            self._cars_told = told
+            async_dispatcher_send(self.hass, signal_cars(self.entry.entry_id))
+
+    def _remember_phases(self, chargers: dict[str, ChargerInputs]) -> None:
+        """Issue #206: the car's phases, kept on the car."""
+        for charger_id, charger in chargers.items():
+            car = self.cars.current_car(self.entry, charger_id)
+            phases = phases_to_remember(charger, self.controls[charger_id])
+            if car is not None and phases is not None and phases != car.phases:
+                async_update_car(self.hass, self.entry, car.car_id, {CAR_PHASES: phases})
 
     def _learn_house_phases(self, now: datetime, loads: tuple[float | None, float | None, float | None]) -> None:
         """Issue #196: one sample per charger for learning its house phase."""
@@ -1902,7 +1963,8 @@ class ChargerCommandController:
         charger_type = self._option("select", f"{charger_id}_type")
         installed = charger_type not in (None, CHARGER_TYPE_NOT_INSTALLED, STATE_UNKNOWN, STATE_UNAVAILABLE)
         price = self._option("select", f"{charger_id}_pv_max_price")
-        daily = self._option("select", f"{charger_id}_daily_charge_limit")
+        # None: a guest car -- no daily charge.
+        car: Car | None = self.cars.current_car(self.entry, charger_id)
         session = data.phase_session
         return ChargerInputs(
             charger_id=charger_id,
@@ -1916,9 +1978,10 @@ class ChargerCommandController:
             km_remaining=data.remaining,
             km_charged=data.km,
             manual_max_a=int(_float(self._option("select", f"{charger_id}_charger_max_load")) or CHARGER_MAX_CURRENT_A),
-            daily_km=_daily_km(daily),
-            daily_full=daily == _DAILY_FULL,
-            every_day=self._option("select", f"{charger_id}_charge_period") == _EVERY_DAY,
+            daily_km=_daily_km(car.daily_limit) if car else None,
+            daily_full=car is not None and car.daily_limit == CAR_DAILY_FULL,
+            every_day=car is not None and car.charge_period == CAR_PERIOD_EVERY_DAY,
+            car_phases_known=car.phases if car else None,
             skip_tonight=self._state(self._charger_entity_id("switch", charger_id, "skip_daily_charge_tonight")) == STATE_ON,
             pv_max_price=None if price in (None, _CHARGE_ALWAYS) else _float(price),
             deferred_until=self.deferred_until.get(charger_id),
@@ -2002,7 +2065,7 @@ def _float(value) -> float | None:
 
 
 def _daily_km(option: str | None) -> int | None:
-    """"Daily charge limit" in km -- None for "None" and "Full"."""
+    """"Daily charge limit" in km -- None for "none" and "full"."""
     value = _float(option)
     return int(value) if value is not None else None
 

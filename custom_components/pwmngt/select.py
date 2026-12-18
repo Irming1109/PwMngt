@@ -1,9 +1,9 @@
-"""Select entities for PwMngt: the hub, PwM PV, PwM EV and each charger.
+"""Select entities for PwMngt: the hub, PwM PV, PwM EV, the chargers and cars.
 
 The EV selects (PwM EV and the chargers) are settings the EV Charging
 segment reads (issue #40) -- most of them nothing reacts to yet; the
-charger state and km sensors (data/charger_data.py) read km per kWh and
-the daily charge limit.
+charger command (data/charger_command.py) reads the others. Each car has its
+own selects (issue #206) -- its settings live in its config subentry.
 
 Option lists below were read directly from the "options" attribute of the
 matching Node-RED Companion select entities for Ladeboks 1 (via Developer
@@ -26,11 +26,31 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dis
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import PwMngtSelectEntityDescription, use_description_key_as_translation_key
-from .const import CHARGER_OPTION_TYPE, DOMAIN
+from .const import (
+    CAR_CHARGE_PERIOD,
+    CAR_DAILY_LIMIT,
+    CAR_DAILY_LIMITS,
+    CAR_DAILY_NONE,
+    CAR_GUEST,
+    CAR_PERIOD_WEEKDAYS,
+    CAR_PERIODS,
+    CHARGER_OPTION_TYPE,
+    DOMAIN,
+)
+from .data.car_data import change_car, get_car_sessions, signal_cars
 from .data.charger_command import signal_charger_setting
 from .helpers.charger_options_helper import async_store_charger_option, charger_option
-from .devices import charger_device_info, ev_device_info, ev_installed, hub_device_info, installed_chargers, pv_device_info
+from .devices import car_device_info, charger_device_info, ev_device_info, ev_installed, hub_device_info, installed_chargers, pv_device_info
 from .properties import pv_properties
+from .properties.car_properties import (
+    DEFAULT_KM_PER_KWH,
+    Car,
+    async_set_standard_car,
+    async_update_car,
+    car_by_id,
+    cars,
+    standard_car,
+)
 
 # Issue #201: picking one of these on a charger runs Charger command at once.
 _CHARGER_COMMAND_SETTINGS = frozenset({"defer_surplus_charging", "pv_max_price"})
@@ -448,38 +468,10 @@ PwM_PV_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
 
 # Shown under each charger device's "Configuration" tab (set once, rarely changed).
 PwM_CHARGER_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
-    # Old key="ladeboks_1_effektivitet" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 effektivitet" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtSelectEntityDescription(
-        key="driving_distance_km_per_kwh",
-        name="Driving distance in Km per KwH",
-        icon="mdi:gauge",
-        entity_category=EntityCategory.CONFIG,
-        options=["4", "4.5", "5", "5.5", "6", "6.5", "7", "7.5", "8"],
-        default_option="5",
-    ),
-    # Old key="ladeboks_1_daglig_opladning" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 daglig opladning" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtSelectEntityDescription(
-        key="daily_charge_limit",
-        name="Daily charge limit",
-        icon="mdi:battery-clock",
-        entity_category=EntityCategory.CONFIG,
-        options=["None", "20", "40", "50", "60", "70", "80", "90", "100", "125", "150", "175", "Full"],
-        default_option="None",
-    ),
-    # Old key="ladeboks_1_minimum_raekkeevne" (minimum range) is left out
-    # until the car's own range can be read (a car integration) -- #40.
-    # Old key="ladeboks_1_periode" (ladeboks_2_... equivalent for Charger2)
-    # Old name="Ladeboks 1 periode" (Ladeboks 2 ... equivalent for Charger2)
-    PwMngtSelectEntityDescription(
-        key="charge_period",
-        name="Charge period",
-        icon="mdi:calendar-clock",
-        entity_category=EntityCategory.CONFIG,
-        options=["Weekdays", "Every day"],
-        default_option="Weekdays",
-    ),
+    # Issue #206: "ladeboks_X_effektivitet" (km per kWh), "ladeboks_X_daglig_
+    # opladning" and "ladeboks_X_periode" belong to the car -- see
+    # CAR_SELECTS below and car_flow.py. "ladeboks_X_minimum_raekkeevne"
+    # (minimum range) isn't ported (Claus 2026-12-18: not now).
     # Old key="ladeboks_1_udskyd_pv" (ladeboks_2_... equivalent for Charger2)
     # Old name="ladeboks_1_udskyd_pv" (Ladeboks 2 ... equivalent for Charger2)
     PwMngtSelectEntityDescription(
@@ -519,6 +511,40 @@ PwM_CHARGER_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
     # data/charger_command.py's can_switch_phases().
 ]
 
+# Issue #206: shown on each car's device -- day-to-day choices; the rest of
+# the car is changed in its dialog (car_flow.py).
+CAR_SELECTS: list[PwMngtSelectEntityDescription] = [
+    # Old key="ladeboks_1_daglig_opladning" (ladeboks_2_... equivalent for Charger2)
+    # Old name="Ladeboks 1 daglig opladning" (Ladeboks 2 ... equivalent for Charger2)
+    PwMngtSelectEntityDescription(
+        key=CAR_DAILY_LIMIT,
+        name="Daily charge limit",
+        icon="mdi:battery-clock",
+        entity_category=EntityCategory.CONFIG,
+        options=CAR_DAILY_LIMITS,
+        default_option=CAR_DAILY_NONE,
+    ),
+    # Old key="ladeboks_1_periode" (ladeboks_2_... equivalent for Charger2)
+    # Old name="Ladeboks 1 periode" (Ladeboks 2 ... equivalent for Charger2)
+    PwMngtSelectEntityDescription(
+        key=CAR_CHARGE_PERIOD,
+        name="Charge period",
+        icon="mdi:calendar-clock",
+        entity_category=EntityCategory.CONFIG,
+        options=CAR_PERIODS,
+        default_option=CAR_PERIOD_WEEKDAYS,
+    ),
+]
+
+# Issue #206, on each charger -- no Node-RED counterpart.
+CURRENT_CAR_DESCRIPTION = PwMngtSelectEntityDescription(key="car", name="Car", icon="mdi:car-electric")
+STANDARD_CAR_DESCRIPTION = PwMngtSelectEntityDescription(
+    key="standard_car",
+    name="Standard car",
+    icon="mdi:car-cog",
+    entity_category=EntityCategory.CONFIG,
+)
+
 # Issue #192: Node-RED's day-to-day charger selects -- "efterfyld"
 # (top-up), "opstart" (startup) and "kommando" (command) -- are not ported
 # as settings: the charger command (#193) reports what PwMngt decides, and
@@ -552,9 +578,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for charger in installed_chargers(entry):
         for description in PwM_CHARGER_CONFIG_SELECTS:
             entities.append(PwMngtSelect(description, entry, charger))
+        entities.append(PwMngtCurrentCarSelect(CURRENT_CAR_DESCRIPTION, entry, charger))
+        entities.append(PwMngtStandardCarSelect(STANDARD_CAR_DESCRIPTION, entry, charger))
 
     use_description_key_as_translation_key(entities)
     async_add_entities(entities)
+
+    if ev_installed(entry):
+        for car in cars(entry):
+            car_entities = [PwMngtCarSettingSelect(description, entry, car) for description in CAR_SELECTS]
+            use_description_key_as_translation_key(car_entities)
+            # With the car's subentry, so deleting the car takes them along.
+            async_add_entities(car_entities, config_subentry_id=car.car_id)
 
 
 class PwMngtSelect(SelectEntity, RestoreEntity):
@@ -804,3 +839,137 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
             async_store_charger_option(self.hass, self._entry, self._type_of_charger, CHARGER_OPTION_TYPE, option)
         if self.entity_description.key in _CHARGER_COMMAND_SETTINGS:
             async_dispatcher_send(self.hass, signal_charger_setting(self._entry_id))
+
+
+class _PwMngtChargerCarSelect(SelectEntity):
+    """Issue #206: a select on a charger whose options are the cars
+    created, by name, and "guest" for a car that isn't ours."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(self, description: PwMngtSelectEntityDescription, entry: ConfigEntry, charger: dict) -> None:
+        self.entity_description = description
+        self._attr_unique_id = f"{entry.entry_id}_{charger['id']}_{description.key}"
+        self._attr_device_info = charger_device_info(entry, charger)
+        self._entry = entry
+        self._charger_id = charger["id"]
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, signal_cars(self._entry.entry_id), self.async_write_ha_state)
+        )
+
+    def _car(self) -> Car | None:
+        raise NotImplementedError
+
+    @property
+    def options(self) -> list[str]:
+        return [CAR_GUEST, *(car.name for car in cars(self._entry))]
+
+    @property
+    def current_option(self) -> str:
+        car = self._car()
+        return car.name if car is not None else CAR_GUEST
+
+    def _car_id_of(self, option: str) -> str | None:
+        return next((car.car_id for car in cars(self._entry) if car.name == option), None)
+
+    @callback
+    def _changed(self) -> None:
+        """Both of the charger's car selects and the cars' sensors show the
+        change at once, and Charger command runs."""
+        async_dispatcher_send(self.hass, signal_cars(self._entry.entry_id))
+        async_dispatcher_send(self.hass, signal_charger_setting(self._entry.entry_id))
+
+
+class PwMngtStandardCarSelect(_PwMngtChargerCarSelect):
+    """The car PwMngt takes to be the one plugged in to this charger."""
+
+    def _car(self) -> Car | None:
+        return standard_car(self._entry, self._charger_id)
+
+    async def async_select_option(self, option: str) -> None:
+        LOGGER.info("%s set to '%s'", self.entity_id, option)
+        async_set_standard_car(self.hass, self._entry, self._charger_id, self._car_id_of(option))
+        self._changed()
+
+
+class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
+    """The car at this charger now. Picked by hand, it holds until the car
+    is unplugged; the session is kept by Charger command over a restart.
+    The attributes are what pwm-ev-card shows about the car."""
+
+    def _car(self) -> Car | None:
+        return get_car_sessions(self._entry.entry_id).current_car(self._entry, self._charger_id)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        car = self._car()
+        standard = standard_car(self._entry, self._charger_id)
+        attributes = {
+            "car_id": car.car_id if car else None,
+            "standard_car": standard.name if standard else None,
+            "cars": len(cars(self._entry)),
+            "km_per_kwh": car.km_per_kwh if car else DEFAULT_KM_PER_KWH,
+            "daily_charge_limit": car.daily_limit if car else None,
+            "intelligent": car.intelligent if car else False,
+        }
+        state = get_car_sessions(self._entry.entry_id).states.get(self._charger_id)
+        if car is not None and car.intelligent and state is not None:
+            attributes |= {
+                "battery": None if state.soc is None else round(state.soc),
+                "range_km": None if state.range_km is None else round(state.range_km),
+                "data_updated": state.updated_at.isoformat() if state.updated_at else None,
+                "data_known": state.known,
+            }
+        return attributes
+
+    async def async_select_option(self, option: str) -> None:
+        LOGGER.info("%s set to '%s'", self.entity_id, option)
+        car_id = self._car_id_of(option)
+        standard = standard_car(self._entry, self._charger_id)
+        pick = CAR_GUEST if car_id is None else car_id
+        if pick == (standard.car_id if standard is not None else CAR_GUEST):
+            # Back on the standard car: it follows that setting again.
+            pick = None
+        session = get_car_sessions(self._entry.entry_id).session(self._charger_id)
+        if pick != session.pick:
+            change_car(session, pick)
+        self._changed()
+
+
+class PwMngtCarSettingSelect(SelectEntity):
+    """Issue #206: one of a car's day-to-day settings, kept in the car's
+    config subentry like the rest of the car."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(self, description: PwMngtSelectEntityDescription, entry: ConfigEntry, car: Car) -> None:
+        self.entity_description = description
+        self._attr_unique_id = f"{entry.entry_id}_{car.car_id}_{description.key}"
+        self._attr_device_info = car_device_info(entry, car.car_id, car.name)
+        self._attr_options = description.options
+        self._entry = entry
+        self._car_id = car.car_id
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, signal_cars(self._entry.entry_id), self.async_write_ha_state)
+        )
+
+    @property
+    def current_option(self) -> str | None:
+        car = car_by_id(self._entry, self._car_id)
+        if car is None:
+            return None
+        return car.daily_limit if self.entity_description.key == CAR_DAILY_LIMIT else car.charge_period
+
+    async def async_select_option(self, option: str) -> None:
+        LOGGER.info("%s set to '%s'", self.entity_id, option)
+        async_update_car(self.hass, self._entry, self._car_id, {self.entity_description.key: option})
+        async_dispatcher_send(self.hass, signal_cars(self._entry.entry_id))
+        async_dispatcher_send(self.hass, signal_charger_setting(self._entry.entry_id))

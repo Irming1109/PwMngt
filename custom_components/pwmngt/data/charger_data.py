@@ -66,12 +66,13 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from ..const import (
+    CAR_DAILY_FULL,
+    CAR_DAILY_NONE,
     CHARGER_MAX_CURRENT_A,
     CHARGER_ROLE_ENABLED,
     CHARGER_ROLE_PHASE_CURRENT,
@@ -81,12 +82,13 @@ from ..const import (
     CHARGER_ROLE_STATUS,
     CHARGER_TYPE_EASEE,
     CHARGER_TYPE_NOT_INSTALLED,
-    DOMAIN,
     EASEE_PHASE_CURRENT_ATTRIBUTES,
 )
 from ..devices import charger_device_info
 from ..helpers.state_helper import read_float_state
 from ..properties import charger_properties
+from ..properties.car_properties import DEFAULT_KM_PER_KWH
+from .car_data import get_car_sessions
 
 # Node-RED's inject "Opdater 10. sek".
 UPDATE_INTERVAL = timedelta(seconds=10)
@@ -118,8 +120,6 @@ STATES = [
 
 # Daily charge limit "Full" in km (Node-RED: mangler = 1000).
 DAILY_FULL_KM = 1000
-_DAILY_NONE = "None"
-_DAILY_FULL = "Full"
 
 VOLTAGE = 230.0
 # A phase carrying at least this much (A) is charging.
@@ -306,11 +306,11 @@ def km_charged(energy_kwh: float | None, km_per_kwh: float | None) -> int | None
 
 def remaining_km(daily_limit: str | None, km: int | None) -> int:
     """km left to the daily charge limit (Node-RED's "mangler"): 0 for
-    "None", DAILY_FULL_KM for "Full", else the limit minus km, never below
+    "none", DAILY_FULL_KM for "full", else the limit minus km, never below
     0."""
-    if daily_limit in (None, _DAILY_NONE):
+    if daily_limit in (None, CAR_DAILY_NONE):
         return 0
-    if daily_limit == _DAILY_FULL:
+    if daily_limit == CAR_DAILY_FULL:
         return DAILY_FULL_KM
     try:
         limit = float(daily_limit)
@@ -513,8 +513,10 @@ class ChargerTracker:
         reported = session_kwh(status, energy, self._ended_kwh) if status_state is not None else None
         data.reported_session_kwh = reported
         data.session_kwh = charged_kwh(charger_type, self._session_energy, reported, power_w, now)
-        data.km = km_charged(data.session_kwh, self._select_float("driving_distance_km_per_kwh"))
-        data.remaining = remaining_km(self._select_option("daily_charge_limit"), data.km)
+        # Issue #206: km per kWh and the daily limit are the car's.
+        car = get_car_sessions(self.entry.entry_id).current_car(self.entry, self.charger_id)
+        data.km = km_charged(data.session_kwh, car.km_per_kwh if car else DEFAULT_KM_PER_KWH)
+        data.remaining = remaining_km(car.daily_limit if car else None, data.km)
 
         easee_currents = self._easee_phase_currents(ids)
         data.phase_currents = self._phase_currents(easee_currents, power_w, data.phase_session.phases)
@@ -560,16 +562,6 @@ class ChargerTracker:
         if easee_currents is not None:
             return phases_from_current(list(easee_currents)), PHASE_SOURCE_CURRENT
         return phases_from_power(power_w, current_a), PHASE_SOURCE_POWER
-
-    def _select_option(self, key: str) -> str | None:
-        entity_id = er.async_get(self.hass).async_get_entity_id(
-            "select", DOMAIN, f"{self.entry.entry_id}_{self.charger_id}_{key}"
-        )
-        state = self.hass.states.get(entity_id) if entity_id else None
-        return state.state if state is not None else None
-
-    def _select_float(self, key: str) -> float | None:
-        return _float(self._select_option(key))
 
 
 def _other_power_state(hass: HomeAssistant, entry: ConfigEntry, charger_id: str):
