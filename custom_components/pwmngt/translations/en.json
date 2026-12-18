@@ -669,7 +669,8 @@
               "order_reset": "Order reset",
               "ordered_tonight": "Ordered for tonight",
               "external_stopped": "Charge started outside PwMngt stopped",
-              "fuse_limit": "Turned down for the main fuse"
+              "fuse_limit": "Turned down for the main fuse",
+              "operator_control": "Run by Enkel Energi"
             }
           },
           "stage": {
@@ -882,6 +883,9 @@
     },
     "charger_not_installed": {
       "message": "{charger} is not set up in the PwMngt wizard."
+    },
+    "charger_operator_control": {
+      "message": "{charger} is run by Enkel Energi right now, so it can't be controlled from Home Assistant."
     }
   }
 }

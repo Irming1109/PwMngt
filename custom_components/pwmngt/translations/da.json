@@ -564,7 +564,8 @@
               "order_reset": "Bestilling nulstillet",
               "ordered_tonight": "Bestilt til i nat",
               "external_stopped": "Ladning startet uden for PwMngt stoppet",
-              "fuse_limit": "Skruet ned for hovedsikringen"
+              "fuse_limit": "Skruet ned for hovedsikringen",
+              "operator_control": "Styres af Enkel Energi"
             }
           },
           "stage": {
@@ -846,6 +847,9 @@
     },
     "charger_not_installed": {
       "message": "{charger} er ikke sat op i PwMngt-guiden."
+    },
+    "charger_operator_control": {
+      "message": "{charger} styres af Enkel Energi lige nu og kan ikke betjenes fra Home Assistant."
     }
   }
 }

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from collections.abc import Callable
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
@@ -24,9 +25,14 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     CHARGER_ENTITY_TRANSLATION_KEYS,
     CHARGER_POWER_TRANSLATION_KEYS,
+    CHARGER_ROLE_OPERATOR,
+    CHARGER_ROLE_STATUS,
     CHARGER_TYPE_INTEGRATION_DOMAINS,
     CHARGER_TYPE_NOT_INSTALLED,
     DOMAIN,
+    EASEE_AUTHORIZATION_ATTRIBUTE,
+    EASEE_OPERATOR_ENKEL,
+    EASEE_OPERATOR_ID_ATTRIBUTE,
 )
 from ..devices import installed_chargers
 from ..helpers.state_helper import read_float_state
@@ -116,6 +122,33 @@ def charger_control_on(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     writes the Charger commands to the chargers (charger/control.py)."""
     state = hass.states.get(_pwm_entity_id(hass, entry, "switch", "ev_charger_control") or "")
     return state is not None and state.state == "on"
+
+
+def operator_controlled(hass: HomeAssistant, entry: ConfigEntry, charger_id: str) -> bool | None:
+    """Issue #202: whether the charger's operator (Enkel Energi) runs it,
+    so PwMngt must leave it alone -- None while that can't be read (the
+    Easee integration is loading); keep the last answer then.
+
+    Two signs, either is enough (Claus's history 2026-12-15..18):
+    - The operator sensor says Enkel. It lags ~12 s after a switch, and
+      after a switch in Easee's app it only follows once the integration
+      is reloaded.
+    - The charger requires authorization. Enkel turns that on, Easee off,
+      and Home Assistant shows it at once, also after a switch in the app."""
+    if charger_type(hass, entry, charger_id) in (None, STATE_UNKNOWN, STATE_UNAVAILABLE):
+        return None
+    entities = charger_entities(hass, entry, charger_id)
+    if entities.platform != "easee":
+        return False
+    operator = hass.states.get(entities.entity_ids.get(CHARGER_ROLE_OPERATOR, ""))
+    status = hass.states.get(entities.entity_ids.get(CHARGER_ROLE_STATUS, ""))
+    operator_id = operator.attributes.get(EASEE_OPERATOR_ID_ATTRIBUTE) if operator else None
+    authorization = status.attributes.get(EASEE_AUTHORIZATION_ATTRIBUTE) if status else None
+    if operator_id == EASEE_OPERATOR_ENKEL or authorization is True:
+        return True
+    if authorization is not False or (operator is not None and operator_id is None):
+        return None
+    return False
 
 
 def _pwm_entity_id(hass: HomeAssistant, entry: ConfigEntry, domain: str, suffix: str) -> str | None:

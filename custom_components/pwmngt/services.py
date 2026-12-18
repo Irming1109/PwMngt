@@ -15,7 +15,7 @@ from .data.battery_charge_decision import (
     manual_night,
     signal_manual_charge_target,
 )
-from .properties import pv_properties
+from .properties import charger_properties, pv_properties
 from .select import signal_start_manual_charge
 from .data.savings_data import (
     ADJUSTABLE_SAVINGS_PERIODS,
@@ -178,6 +178,15 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="charger_not_installed",
+                translation_placeholders={"charger": charger},
+            )
+        # Issue #202: its operator (Enkel Energi) runs it -- nothing to order.
+        if not reset and any(
+            charger_properties.operator_controlled(hass, entry, charger) for entry in entries
+        ):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="charger_operator_control",
                 translation_placeholders={"charger": charger},
             )
         for entry in entries:

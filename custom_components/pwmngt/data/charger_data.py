@@ -137,7 +137,9 @@ PHASE_SOURCE_POWER = "power"
 # Status strings Node-RED's mapStatusToState() knows, Easee and Wallbox.
 _STATUS_HOLD = "Disconnected"
 _STATUS_NO_CAR = ("disconnected", "Ready", "Locked")
-_STATUS_INACTIVE = ("Locked, car connected",)
+# Easee with another operator (Enkel Energi, issue #202): a car is plugged in
+# and waits for the operator to start -- unknown to Node-RED.
+_STATUS_INACTIVE = ("Locked, car connected", "awaiting_authorization", "de_authorizing")
 _STATUS_PAUSED = ("Paused",)
 _STATUS_CHARGING = ("charging", "Charging")
 _STATUS_NO_DEMAND = ("completed", "Waiting for car demand")

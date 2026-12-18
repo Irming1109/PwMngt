@@ -23,6 +23,11 @@ While the switch is on, for each charger with a writer:
   charger follows. Checking on, not only after a write, catches a charger
   that drifts by itself -- an Easee's limit goes back to 40 A when a car
   is unplugged -- or is changed from its own app.
+- A charger run by its operator (Enkel Energi, issue #202) is left alone:
+  nothing is written, not even the stop when the switch is turned off.
+  When it is back with Easee, its Charger command is written again -- a
+  stop at once, as a plugged-in car starts by itself when the operator's
+  authorization goes.
 - The logbook gets the starts, stops, phase switches, resends and
   failures -- not the current adjustments.
 - The first check comes soon after a write: Easee's integration logs a
@@ -52,6 +57,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from ..const import DOMAIN
+from ..data.charger_command import REASON_OPERATOR
 from ..devices import ev_device_info, installed_chargers
 from ..properties import charger_properties
 from .easee import EaseeWriter
@@ -128,6 +134,7 @@ class _ChargerState:
         self.write_failed = False
         self.resends = 0
         self.not_following = False
+        self.operator = False
         self.cancel_check = None
 
     def cancel(self) -> None:
@@ -228,7 +235,7 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
                 state.cancel()
                 ir.async_delete_issue(self.hass, DOMAIN, issue_id(charger_id))
                 writer = self._writer(charger_id)
-                if writer is not None:
+                if writer is not None and not self._operator_controlled(charger_id):
                     await self._async_write(charger_id, writer, STOP, "Charger control off: stop")
                 state.written = None
                 state.write_failed = False
@@ -281,6 +288,31 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
             return None
         return state.writer
 
+    def _operator_controlled(self, charger_id: str) -> bool:
+        """Issue #202: whether the charger's operator runs it -- read now,
+        else (the Easee integration is loading) as the command knew it."""
+        controlled = charger_properties.operator_controlled(self.hass, self._entry, charger_id)
+        if controlled is not None:
+            return controlled
+        entity_id = self._command_entity_id(charger_id)
+        command = self.hass.states.get(entity_id) if entity_id else None
+        return command is not None and command.attributes.get("reason") == REASON_OPERATOR
+
+    @callback
+    def _leave_to_operator(self, charger_id: str) -> None:
+        """Forget what was written, so nothing is checked or sent again."""
+        state = self._states[charger_id]
+        state.cancel()
+        state.written = None
+        state.write_failed = False
+        state.not_following = False
+        state.resends = 0
+        ir.async_delete_issue(self.hass, DOMAIN, issue_id(charger_id))
+        if not state.operator:
+            state.operator = True
+            self._log(charger_id, "run by its operator (Enkel Energi) -- PwMngt leaves it alone")
+        self.async_write_ha_state()
+
     # -- syncing -------------------------------------------------------------
 
     async def _async_sync_all(self, startup: bool) -> None:
@@ -293,6 +325,9 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
         async with self._lock:
             if not self._attr_is_on:
                 return
+            if self._operator_controlled(charger_id):
+                self._leave_to_operator(charger_id)
+                return
             writer = self._writer(charger_id)
             command_entity_id = self._command_entity_id(charger_id)
             wanted = wanted_from_command(self.hass.states.get(command_entity_id) if command_entity_id else None)
@@ -300,6 +335,11 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
                 self.async_write_ha_state()
                 return
             state = self._states[charger_id]
+            if state.operator:
+                state.operator = False
+                self._log(charger_id, "back from its operator -- PwMngt controls it again")
+                # As at startup: no write when it already does as wanted.
+                startup = True
             if wanted == state.written:
                 return
             if startup and writer.follows(wanted):
@@ -355,6 +395,9 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
         Always schedules the next check while the switch is on."""
         async with self._lock:
             state = self._states[charger_id]
+            if self._attr_is_on and self._operator_controlled(charger_id):
+                self._leave_to_operator(charger_id)
+                return
             writer = self._writer(charger_id)
             if not self._attr_is_on or writer is None or state.written is None:
                 return

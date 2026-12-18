@@ -66,6 +66,11 @@ Differences from Node-RED (#40, #193):
   An ordered charge never stops for want of sun or for the fuse -- it
   stays at 6 A, as Node-RED did for charger 2.
 - Only Node-RED's "Auto" battery share (no "Ladebokse PV styring").
+- Issue #202 (Claus 2026-12-18): while the charger's operator (Enkel
+  Energi) runs it, PwMngt only watches -- reason "operator_control", no
+  decisions, orders dropped, and charger/control.py writes nothing. A
+  charge the operator runs is shown as "external", so the house battery is
+  locked as for any charge from the grid.
 - The phases used are measured (data/charger_data.py), not ordered; a
   phase-up that the car doesn't follow is retried, and after 2 attempts
   the car's measured phases are its ceiling for the session.
@@ -187,6 +192,7 @@ REASON_ORDER_RESET = "order_reset"
 REASON_ORDERED_TONIGHT = "ordered_tonight"
 REASON_EXTERNAL_STOPPED = "external_stopped"
 REASON_FUSE = "fuse_limit"
+REASON_OPERATOR = "operator_control"
 _ORDER_REASONS = {MODE_MANUAL: REASON_MANUAL, MODE_TONIGHT: REASON_TONIGHT, MODE_DAILY: REASON_DAILY}
 REASONS = [
     REASON_NOT_INSTALLED,
@@ -350,6 +356,8 @@ class ChargerInputs:
     daily_full: bool = False
     every_day: bool = False  # "Charge period"
     skip_tonight: bool = False  # "Skip daily charge tonight"
+    # Issue #202: the charger's operator runs it (None: can't be read now).
+    operator_controlled: bool | None = False
 
 
 @dataclass
@@ -428,6 +436,9 @@ class ChargerControl:
     # Whether a car was plugged in at the previous run -- unplugging ends
     # the orders, but an order placed before the car is plugged in waits.
     car_connected: bool = False
+    # Issue #202: the operator (Enkel Energi) runs the charger. Kept, so a
+    # restart doesn't write to it before its operator can be read.
+    operator: bool = False
 
 
 _DATE_FIELDS = ("tonight_night", "daily_done_night")
@@ -940,7 +951,10 @@ def run(
     result = RunResult({cid: replace(ctl) for cid, ctl in controls.items()})
     ctl = result.controls
     events = result.events
-    installed = [cid for cid, c in chargers.items() if c.installed]
+    for cid, charger in chargers.items():
+        if charger.operator_controlled is not None:
+            ctl[cid].operator = charger.installed and charger.operator_controlled
+    installed = [cid for cid, c in chargers.items() if c.installed and not ctl[cid].operator]
 
     def log(cid: str, message: str) -> None:
         events.append(Event_(cid, message))
@@ -1002,6 +1016,9 @@ def run(
         control = ctl[cid]
         if not charger.installed:
             stop(cid, REASON_NOT_INSTALLED, STAGE_IDLE)
+            continue
+        if control.operator:
+            _watch_operator(charger, control, now)
             continue
         charging = control.command == COMMAND_CHARGE
         # Issue #194: "Charge tonight" that hasn't started by 06 is dropped.
@@ -1230,11 +1247,12 @@ def run(
         control = ctl[cid]
         if (
             not charger.installed
+            or control.operator
             or control.command == COMMAND_CHARGE
             or charger.state not in _IDLE_STATES
             or (charger.deferred_until is not None and now < charger.deferred_until)
         ):
-            if charger.installed and charger.state == STATE_NO_DEMAND and control.command != COMMAND_CHARGE:
+            if cid in installed and charger.state == STATE_NO_DEMAND and control.command != COMMAND_CHARGE:
                 control.reason = REASON_NO_DEMAND
             continue
         if control.stage != STAGE_IDLE:
@@ -1263,6 +1281,36 @@ def run(
         control.last_adjust = now
         log(cid, f"start pv ({reason}), {control.phases} phase(s)")
     return result
+
+
+def _watch_operator(charger: ChargerInputs, control: ChargerControl, now: datetime) -> None:
+    """Issue #202: the operator runs this charger. The command only tells
+    what the charger does, and nothing ordered is left to start when the
+    charger comes back to PwMngt."""
+    clear_order(control, WHEN_NOW)
+    clear_order(control, WHEN_TONIGHT)
+    charging = charger.state in _ACTIVE_STATES
+    control.command = COMMAND_CHARGE if charging else COMMAND_STOP
+    control.mode = MODE_EXTERNAL if charging else None
+    control.current_a = int(charger.current_a or 0) if charging else 0
+    control.phases = charger.measured_phases if charging else None
+    control.reason = REASON_OPERATOR
+    stage = STAGE_RUNNING if charging else STAGE_IDLE
+    if control.stage != stage:
+        control.stage = stage
+        control.stage_since = now
+    control.car_connected = charger.state not in (None, STATE_NO_CAR)
+    if not control.car_connected:
+        control.car_phases = None
+    control.target_km = None
+    control.target_full = False
+    control.phase_attempts = 0
+    control.phase_attempt_at = None
+    control.phase_switch_until = None
+    control.priority_repeats = 0
+    control.offline_runs = 0
+    control.wait_since = None
+    control.paused_since = None
 
 
 def fuse_excess_a(shared: SharedInputs) -> float:
@@ -1528,6 +1576,8 @@ class ChargerCommandController:
             running = control.command == COMMAND_CHARGE and control.mode in ORDER_MODES
             wanted = (
                 charger.installed
+                and not control.operator
+                and charger.operator_controlled is not True
                 and charger.state in (*_IDLE_STATES, *_ACTIVE_STATES)
                 and wanted_order(charger, control, shared.now) is not None
             )
@@ -1600,6 +1650,7 @@ class ChargerCommandController:
             skip_tonight=self._state(self._charger_entity_id("switch", charger_id, "skip_daily_charge_tonight")) == STATE_ON,
             pv_max_price=None if price in (None, _CHARGE_ALWAYS) else _float(price),
             deferred_until=self.deferred_until.get(charger_id),
+            operator_controlled=charger_properties.operator_controlled(self.hass, self.entry, charger_id),
         )
 
     def _shared_inputs(self) -> SharedInputs:

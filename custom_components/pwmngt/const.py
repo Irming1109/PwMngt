@@ -101,6 +101,7 @@ CHARGER_ROLE_SESSION_ENERGY = "session_energy"
 CHARGER_ROLE_SET_CURRENT = "set_current"
 CHARGER_ROLE_PHASE_CURRENT = "phase_current"
 CHARGER_ROLE_ENABLED = "enabled"
+CHARGER_ROLE_OPERATOR = "operator"
 # Issue #199: the Wallbox entities charger/wallbox.py writes to -- Node-RED's
 # "Indstil Wallbox til ny styrke", "Wallbox unpause"/"Wallbox Pause" and
 # "Wallbox lås op". An Easee is written through its device
@@ -116,6 +117,7 @@ CHARGER_ENTITY_TRANSLATION_KEYS: dict[str, dict[str, tuple[str, str]]] = {
         CHARGER_ROLE_SET_CURRENT: ("sensor", "dynamic_circuit_limit"),
         CHARGER_ROLE_PHASE_CURRENT: ("sensor", "current"),
         CHARGER_ROLE_ENABLED: ("switch", "is_enabled"),
+        CHARGER_ROLE_OPERATOR: ("sensor", "operator"),
     },
     "wallbox": {
         CHARGER_ROLE_STATUS: ("sensor", "status_description"),
@@ -129,6 +131,12 @@ CHARGER_ENTITY_TRANSLATION_KEYS: dict[str, dict[str, tuple[str, str]]] = {
 }
 # Easee's per-phase current attributes on its "current" sensor, L1-L3.
 EASEE_PHASE_CURRENT_ATTRIBUTES = ("state_inCurrentT3", "state_inCurrentT4", "state_inCurrentT5")
+# Issue #202: an Easee can be handed to another operator (Enkel Energi: a
+# discount when they run the charge). The operator sensor carries its id;
+# the status sensor whether the charger asks for authorization.
+EASEE_OPERATOR_ID_ATTRIBUTE = "state_operatorID"
+EASEE_AUTHORIZATION_ATTRIBUTE = "config_authorizationRequired"
+EASEE_OPERATOR_ENKEL = 5519
 # Issue #192: the most current (A) PwMngt ever asks a charger for -- the
 # Danish maximum, whatever the charger reports (Claus 2026-12-15).
 CHARGER_MAX_CURRENT_A = 16

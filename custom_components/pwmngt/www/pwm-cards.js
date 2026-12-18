@@ -6099,9 +6099,10 @@ pwmDefine("pwm-battery-plan-card", PwMBatteryPlanCard);
  * and "skip the daily charge tonight". No settings on the card, only links
  * to the charger's and PwM EV's device pages.
  *
- * For now Node-RED runs the chargers and locks the house battery, and the
- * buttons only change PwMngt's own entities (Claus 2026-12-16) -- also with
- * "Charger control" on, which does nothing until #199. The card says so.
+ * The buttons only change PwMngt's own entities (Claus 2026-12-16); with
+ * "Charger control" on, PwMngt sends the result to the charger (#199).
+ * While the charger's operator (Enkel Energi) runs it, the card says so and
+ * has no buttons (#202, Claus 2026-12-18).
  * ------------------------------------------------------------------------- */
 const PWM_EV_TEXTS = {
   en: {
@@ -6159,7 +6160,9 @@ const PWM_EV_TEXTS = {
       car_full: "The connected car is full",
       order_reset: "The order was cancelled",
       ordered_tonight: "Ordered for tonight – starts after midnight",
+      operator_control: "Run by Enkel Energi",
     },
+    operatorNote: "Can't be controlled from Home Assistant while Enkel Energi runs the charger",
     chargeNow: "Charge now",
     maxAmpsTitle: "Max current",
     maxAmps: (a) => `max ${a} A`,
@@ -6281,7 +6284,9 @@ const PWM_EV_TEXTS = {
       car_full: "Den tilsluttede bil er fuld",
       order_reset: "Bestillingen er annulleret",
       ordered_tonight: "Bestilt til i nat – starter efter midnat",
+      operator_control: "Styres af Enkel Energi",
     },
+    operatorNote: "Kan ikke betjenes fra Home Assistant, mens Enkel Energi styrer laderen",
     chargeNow: "Lad nu",
     maxAmpsTitle: "Max ampere",
     maxAmps: (a) => `max ${a} A`,
@@ -6364,6 +6369,8 @@ const PWM_EV_QUICK_KM = [50, 100, 200];
 const PWM_EV_VOLT = 230;
 const PWM_EV_MAX_A = 16;
 const PWM_EV_IDLE_W = 50;
+// data/charger_command.py's REASON_OPERATOR: Enkel Energi runs the charger (#202).
+const PWM_EV_OPERATOR_REASON = "operator_control";
 // data/charger_command.py's PHASE_MAX_ATTEMPTS.
 const PWM_EV_PHASE_ATTEMPTS = 2;
 // data/charger_data.py's STATE_NO_DEMAND and STATE_NO_CAR: no km bar.
@@ -6455,6 +6462,8 @@ const PWM_EV_CARD_STYLE = `
   .mix { margin-top:-6px; text-align:center; font-size:.85em; color: var(--secondary-text-color); }
   .reason { margin-top:8px; text-align:center; font-size:.9em;
             color: var(--pwm-ev-status, var(--pwm-ev-tone, var(--secondary-text-color))); }
+  .operator { margin-top:10px; padding:10px 8px; border-radius:8px; text-align:center; font-weight:500;
+              background: color-mix(in srgb, var(--pwm-ev-grid, ${PWM_EV_GRID_COLOR}) 18%, transparent); }
   .km { margin-top:12px; }
   .km-label { display:flex; justify-content:space-between; gap:8px; font-size:.9em; margin-bottom:4px; }
   .km-bar { height:10px; border-radius:5px; background: var(--divider-color); overflow:hidden; }
@@ -6610,6 +6619,12 @@ class PwMEvCard extends HTMLElement {
       (entity) => (entity === this._ids.power ? this._color() : ""));
     header.classList.toggle("empty", !this._config.title && states.childElementCount === 0);
 
+    // Nothing to order or change while the operator runs the charger (#202).
+    if (this._operatorControlled()) {
+      this._panel = null;
+      this._draggingMaxLoad = false;
+      this._error = undefined;
+    }
     // An open slider is not rebuilt under the user's finger -- the
     // numbers catch up when it closes.
     if (this._panel === "now" || this._panel === "tonight" || this._draggingMaxLoad) return;
@@ -6623,6 +6638,10 @@ class PwMEvCard extends HTMLElement {
     if (signature === this._signature) return;
     this._signature = signature;
     this._render(t);
+  }
+
+  _operatorControlled() {
+    return this._commandAttr("reason") === PWM_EV_OPERATOR_REASON;
   }
 
   /** Solar yellow for a solar charge, blue for any other (grid) charge. */
@@ -6680,6 +6699,14 @@ class PwMEvCard extends HTMLElement {
     }
     const chips = this._chips(t);
     content.append(this._gauge(t), chips);
+    if (this._operatorControlled()) {
+      content.append(
+        this._div("operator", t.reasons[PWM_EV_OPERATOR_REASON]),
+        this._div("daily-note", t.operatorNote),
+        this._links(t)
+      );
+      return;
+    }
     // Not twice: the charger's State chip often says the same ("No car
     // connected"), or nearly ("The car is full" / "takes no more power").
     // A stop's hold shows when it ends, not a fixed "10 min".
@@ -6794,7 +6821,7 @@ class PwMEvCard extends HTMLElement {
     const add = (cls, text) => chips.appendChild(this._div(`chip ${cls}`, text));
     const command = this._state("command");
     const mode = this._commandAttr("mode");
-    if (command.state === "charge" && t.modes[mode]) add(mode === "pv" ? "solar" : "net", t.modes[mode]);
+    if (command.state === "charge" && t.modes[mode] && !this._operatorControlled()) add(mode === "pv" ? "solar" : "net", t.modes[mode]);
     const state = this._state("state");
     if (state && t.states[state.state]) add(PWM_EV_STATE_CHIP_CLASSES[state.state] || "", t.states[state.state]);
     const km = this._number("km");
