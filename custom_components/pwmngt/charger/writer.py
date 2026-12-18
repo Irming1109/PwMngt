@@ -64,6 +64,11 @@ class ChargerWriter:
         entities -- None when that can't be told."""
         return None
 
+    async def async_secure(self) -> bool:
+        """Keep the next car from starting by itself while the command is
+        stop and no car is connected. True when something was written."""
+        return False
+
     # -- helpers for the brands ---------------------------------------------
 
     def _entity_ids(self) -> dict[str, str]:

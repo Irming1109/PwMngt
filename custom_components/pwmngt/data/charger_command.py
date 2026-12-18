@@ -63,7 +63,10 @@ Differences from Node-RED (#40, #193):
   in waits; unplugging ends it. "Charge tonight" that hasn't started by 06
   is dropped; a night charge running at 06 goes on until it is done.
   "Skip daily charge tonight" replaces "efterfyld" and is turned off at 06.
-  An ordered charge never stops for want of sun.
+  An ordered charge never stops for want of sun. It takes over a running
+  charge on the current and phases it has, and when it ends (km reached or
+  cancelled, not a full car) with enough surplus, the charge goes on as a
+  solar charge without the stop and its 10 minutes (Claus 2026-12-18).
 - Issue #202 (Claus 2026-12-18): a charge is paused when a main fuse phase
   it loads stays above fuse x FUSE_CUT_FACTOR for FUSE_PAUSE_AFTER with
   the charge already at 6 A (Node-RED stayed at 6 A) -- the charger
@@ -473,6 +476,10 @@ class ChargerControl:
     fuse_paused_mode: str | None = None
     fuse_room_since: datetime | None = None
     fuse_over_since: datetime | None = None
+    # The order a lost charger stopped -- it goes on to the same km.
+    offline_mode: str | None = None
+    # The running (or paused) order was replaced by a new one of its kind.
+    order_replaced: bool = False
 
 
 _DATE_FIELDS = ("tonight_night", "daily_done_night")
@@ -583,6 +590,18 @@ def outside_charge_on_surplus(
     return balance_ok and shared.pv_power_w >= minimum_power_w(charger, control)
 
 
+def sun_takes_over(charger: ChargerInputs, control: ChargerControl, shared: SharedInputs) -> bool:
+    """Whether an ordered charge that ends goes on as a solar charge: the
+    surplus without it is enough to start one now."""
+    if charger.state not in _ACTIVE_STATES or not price_ok(charger, shared):
+        return False
+    if charger.deferred_until is not None and shared.now < charger.deferred_until:
+        return False
+    surplus = (shared.balance_30_sec or 0) + (charger.power_w or 0)
+    # The sun too, see outside_charge_on_surplus().
+    return min(surplus, shared.pv_power_w) >= start_threshold_w(charger, control)
+
+
 def pv_share_ok(balance_30_sec: float, charging_w: float, min_share: float) -> bool:
     """The grid's share of the charge is within 100 - min share."""
     if balance_30_sec >= 0:
@@ -683,7 +702,9 @@ def pair_currents(
         # A charge the user ordered gets "Charger max load" (Node-RED's
         # "max ampere manuel ladning").
         p_new = p.manual_max_a
-    if shared.inverter_max_w is not None:
+    elif shared.inverter_max_w is not None:
+        # The inverter's headroom is for solar charging -- an ordered charge
+        # may take the rest from the grid (Claus 2026-12-18).
         headroom = shared.inverter_max_w - shared.pv_direct_w
         if headroom < HEADROOM_HOLD_W and p_new > p_set:
             p_new = p_set
@@ -894,6 +915,9 @@ def period_ok(now: datetime, every_day: bool) -> bool:
     return weekday in _WEEKDAY_NIGHTS or (weekday == _FRIDAY and now.hour <= NIGHT_END_HOUR)
 
 
+_ORDER_MODE = {WHEN_NOW: MODE_MANUAL, WHEN_TONIGHT: MODE_TONIGHT}
+
+
 def has_now_order(control: ChargerControl) -> bool:
     return control.now_km is not None or control.now_full
 
@@ -906,7 +930,11 @@ def place_order(
     control: ChargerControl, when: str, km: int | None, full: bool, now: datetime
 ) -> None:
     """Issue #194: a new "Charge now" / "Charge tonight" replaces the
-    previous one of the same kind."""
+    previous one of the same kind -- also while it charges: the new km
+    count from now (Claus 2026-12-18)."""
+    control.order_replaced |= _ORDER_MODE[when] in (control.mode, control.fuse_paused_mode)
+    if control.offline_mode == _ORDER_MODE[when]:
+        control.offline_mode = None
     if when == WHEN_NOW:
         control.now_km, control.now_full = (None, True) if full else (km, False)
     else:
@@ -915,6 +943,8 @@ def place_order(
 
 
 def clear_order(control: ChargerControl, when: str) -> None:
+    if control.offline_mode == _ORDER_MODE[when]:
+        control.offline_mode = None
     if when == WHEN_NOW:
         control.now_km, control.now_full = None, False
     else:
@@ -1068,10 +1098,11 @@ def run(
             control.stage = stage
             control.stage_since = now
 
-    def finish(cid: str, reason: str) -> None:
+    def finish(cid: str, reason: str, charger: ChargerInputs | None = None) -> None:
         """Issue #194: an ordered charge is done (or reset) -- its order
         goes, and "Charge tonight" also ends the daily charge for the
-        night."""
+        night. With charger, it goes on as a solar charge when there is
+        enough surplus."""
         control = ctl[cid]
         if control.mode == MODE_MANUAL:
             clear_order(control, WHEN_NOW)
@@ -1082,6 +1113,16 @@ def run(
             control.daily_done_night = now.date()
         control.target_km = None
         control.target_full = False
+        if charger is not None and sun_takes_over(charger, control, shared):
+            log(cid, f"{control.mode} done ({reason}), goes on with solar")
+            control.mode = MODE_PV
+            control.reason = REASON_SURPLUS
+            control.stage = STAGE_RUNNING
+            control.stage_since = now
+            control.last_adjust = None
+            control.wait_since = None
+            active.append(cid)
+            return
         stop(cid, reason)
 
     def pause(cid: str) -> None:
@@ -1098,16 +1139,26 @@ def run(
         cid: str, charger: ChargerInputs, mode: str, km: int | None, full: bool, resume: bool = False
     ) -> None:
         control = ctl[cid]
+        # A charge already running (solar, or started outside PwMngt) is
+        # taken over as it is, not started again at 6 A on 1 phase.
+        takeover = charger.state in _ACTIVE_STATES
+        if takeover:
+            following = control.command == COMMAND_CHARGE
+            running_a = control.current_a if following else int(charger.current_a or 0)
+            control.current_a = max(min(running_a, charger.manual_max_a), MIN_CURRENT_A)
+            control.phases = (control.phases if following else None) or calc_phases(charger, control)
+        else:
+            control.current_a = MIN_CURRENT_A
+            control.phases = 1 if can_switch_phases(charger) else calc_phases(charger, control)
         control.command = COMMAND_CHARGE
         control.mode = mode
+        control.offline_mode = None
         if not resume:
             control.target_km, control.target_full = order_target(charger, mode, km, full)
-        control.current_a = MIN_CURRENT_A
-        control.phases = 1 if can_switch_phases(charger) else calc_phases(charger, control)
-        control.stage = STAGE_STARTUP
+        control.stage = STAGE_RUNNING if takeover else STAGE_STARTUP
         control.stage_since = now
         control.reason = _ORDER_REASONS[mode]
-        control.last_adjust = now
+        control.last_adjust = None if takeover else now
         control.wait_since = None
         amount = "full" if control.target_full else f"{km} km" if not resume else f"to {control.target_km} km"
         log(cid, f"{'resume' if resume else 'start'} {mode} ({amount}), {control.phases} phase(s)")
@@ -1166,6 +1217,18 @@ def run(
             control.stage = STAGE_RUNNING
             control.stage_since = now
 
+        if control.order_replaced:
+            control.order_replaced = False
+            mode = control.mode or control.fuse_paused_mode
+            km, full = (
+                (control.now_km, control.now_full)
+                if mode == MODE_MANUAL
+                else (control.tonight_km, control.tonight_full)
+            )
+            if mode in (MODE_MANUAL, MODE_TONIGHT) and (km is not None or full):
+                control.target_km, control.target_full = order_target(charger, mode, km, full)
+                log(cid, f"new order {mode} ({'full' if full else f'{km} km from now'})")
+
         if control.fuse_pause_since is not None:
             if _paused_order_reset(control):
                 control.mode = control.fuse_paused_mode
@@ -1201,10 +1264,10 @@ def run(
         # deferral; it stops when the km are reached or the car is full.
         if charging and control.mode in ORDER_MODES:
             if control.mode == MODE_MANUAL and not has_now_order(control):
-                finish(cid, REASON_ORDER_RESET)
+                finish(cid, REASON_ORDER_RESET, charger)
                 continue
             if control.mode == MODE_TONIGHT and not has_tonight_order(control):
-                finish(cid, REASON_ORDER_RESET)
+                finish(cid, REASON_ORDER_RESET, charger)
                 continue
             if charger.state == STATE_NO_DEMAND:
                 finish(cid, REASON_CAR_FULL)
@@ -1214,7 +1277,7 @@ def run(
                 and charger.km_charged is not None
                 and charger.km_charged >= control.target_km
             ):
-                finish(cid, REASON_KM_REACHED)
+                finish(cid, REASON_KM_REACHED, charger)
                 continue
         wanted = wanted_order(charger, control, now)
         if wanted is not None and wanted[0] != control.mode:
@@ -1235,7 +1298,8 @@ def run(
                     control.mode = mode
                     pause(cid)
                     continue
-                start_order(cid, charger, mode, km, full)
+                resume = control.offline_mode == mode and (control.target_full or control.target_km is not None)
+                start_order(cid, charger, mode, km, full, resume)
                 charging = True
         if charging and control.mode in ORDER_MODES:
             _check_phase_attempts(cid, charger, control, now, log)
@@ -1317,6 +1381,7 @@ def run(
             if control.offline_runs <= OFFLINE_HOLD_RUNS:
                 control.reason = REASON_OFFLINE_HOLD
                 continue
+            control.offline_mode = control.mode if control.mode in (MODE_MANUAL, MODE_TONIGHT) else None
             stop(cid, REASON_OFFLINE)
             continue
         control.offline_runs = 0

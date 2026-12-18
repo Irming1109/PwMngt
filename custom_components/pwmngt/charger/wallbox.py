@@ -7,8 +7,11 @@ fortsat ladning") and "Wallbox Pause" (stop). The Wallbox integration's
 pause/resume switch is on while the charger may charge.
 
 A Wallbox can't switch phases (data/charger_command.py never asks it
-to), so the phases are not written. Node-RED's "Lås ladeboks X" (lock
-the charger) has no counterpart: PwMngt only pauses.
+to), so the phases are not written.
+
+With no car connected the Wallbox is locked (Node-RED's "Lås ladeboks X"):
+an unlocked one starts by itself when a car is plugged in (Kasper's HA
+2026-12-18). A start unlocks it.
 
 A stop is followed whenever the Wallbox doesn't charge, and only a
 charging Wallbox is paused (Kasper's HA 2026-12-17): its cloud refuses to
@@ -28,10 +31,14 @@ from ..const import (
     CHARGER_ROLE_LOCK,
     CHARGER_ROLE_PAUSE_RESUME,
     CHARGER_ROLE_POWER,
+    CHARGER_ROLE_STATUS,
 )
 from .writer import ChargerWriter, WantedCharge
 
 _STATE_LOCKED = "locked"
+_STATE_UNLOCKED = "unlocked"
+# The Wallbox's status when it is unlocked with no car connected.
+_STATUS_READY = "Ready"
 # Below this the Wallbox counts as not charging (W).
 _CHARGING_MIN_W = 100.0
 
@@ -73,6 +80,14 @@ class WallboxWriter(ChargerWriter):
         if current is None:
             return None
         return resumed == STATE_ON and round(current) == wanted.current_a
+
+    async def async_secure(self) -> bool:
+        ids = self._entity_ids()
+        lock = ids.get(CHARGER_ROLE_LOCK)
+        if self._state(ids.get(CHARGER_ROLE_STATUS)) != _STATUS_READY or self._state(lock) != _STATE_UNLOCKED:
+            return False
+        await self._async_call("lock", "lock", lock)
+        return True
 
     def _charging(self) -> bool | None:
         """Whether the Wallbox charges now -- None when its power can't be

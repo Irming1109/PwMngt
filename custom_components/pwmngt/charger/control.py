@@ -30,6 +30,8 @@ While the switch is on, for each charger with a writer:
   authorization goes.
 - The logbook gets the starts, stops, phase switches, resends and
   failures -- not the current adjustments.
+- Under a stop with no car connected, the writer may secure the charger
+  (a Wallbox is locked), so the next car doesn't start by itself.
 - The first check comes soon after a write: Easee's integration logs a
   failing set_circuit_dynamic_limit without raising it, so a write can
   fail unseen (Claus 2026-12-17: 13 A failed and took 3 min to resend).
@@ -340,6 +342,8 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
                 self._log(charger_id, "back from its operator -- PwMngt controls it again")
                 # As at startup: no write when it already does as wanted.
                 startup = True
+            if not wanted.charge:
+                await self._async_secure(charger_id, writer)
             if wanted == state.written:
                 return
             if startup and writer.follows(wanted):
@@ -351,6 +355,15 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
             description = wanted.describe() if is_event(state.written, wanted) else None
             await self._async_write(charger_id, writer, wanted, description, WRITE_CHECK_AFTER)
             self.async_write_ha_state()
+
+    async def _async_secure(self, charger_id: str, writer: ChargerWriter) -> None:
+        """Runs when the Charger command changes (also its reason, so just
+        after a car leaves) and at every check, which retries a failure."""
+        try:
+            if await writer.async_secure():
+                self._log(charger_id, "no car connected: locked")
+        except Exception:  # noqa: BLE001 -- a failing charger must not stop PwMngt
+            LOGGER.warning("%s: locking %s failed", self.entity_id, charger_id, exc_info=True)
 
     async def _async_write(
         self,
@@ -401,6 +414,8 @@ class PwMngtChargerControlSwitch(SwitchEntity, RestoreEntity):
             writer = self._writer(charger_id)
             if not self._attr_is_on or writer is None or state.written is None:
                 return
+            if not state.written.charge:
+                await self._async_secure(charger_id, writer)
             follows = writer.follows(state.written)
             if follows is None and not state.write_failed:
                 self._schedule_check(charger_id)

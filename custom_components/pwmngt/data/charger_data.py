@@ -39,6 +39,8 @@ Differences from Node-RED (#40):
   order for 20 km could run up to a step too long. The measured power is
   added since the last report, and each report sets the count again; it
   never goes down within a session (SessionEnergy, Claus 2026-12-17).
+  Only for an Easee: a Wallbox reports in steps of 0.01 kWh, but its power
+  minutes late, so it uses the Wallbox's own energy (charged_kwh()).
 
 New -- the phases a car charges on, measured per session, since cars move
 between chargers and charge on 1, 2 or 3 phases (#192): from the current
@@ -77,6 +79,7 @@ from ..const import (
     CHARGER_ROLE_SESSION_ENERGY,
     CHARGER_ROLE_SET_CURRENT,
     CHARGER_ROLE_STATUS,
+    CHARGER_TYPE_EASEE,
     CHARGER_TYPE_NOT_INSTALLED,
     DOMAIN,
     EASEE_PHASE_CURRENT_ATTRIBUTES,
@@ -276,6 +279,22 @@ class SessionEnergy:
         self._at = now
         self.shown_kwh = max(self.shown_kwh or 0.0, reported_kwh + self.added_kwh)
         return self.shown_kwh
+
+
+def charged_kwh(
+    charger_type: str | None,
+    session_energy: SessionEnergy,
+    reported_kwh: float | None,
+    power_w: float | None,
+    now: datetime,
+) -> float | None:
+    """The session energy to show: estimated between an Easee's coarse
+    reports, else the charger's own. A Wallbox kept reporting 10.4 kW for
+    1.5 minutes after the car had stopped, so the estimate showed 0.42 kWh
+    where 0.23 was charged (Kasper's 2026-12-18)."""
+    if charger_type != CHARGER_TYPE_EASEE:
+        return reported_kwh
+    return session_energy.update(reported_kwh, power_w, now)
 
 
 def km_charged(energy_kwh: float | None, km_per_kwh: float | None) -> int | None:
@@ -493,7 +512,7 @@ class ChargerTracker:
                 self._ended_kwh = None
         reported = session_kwh(status, energy, self._ended_kwh) if status_state is not None else None
         data.reported_session_kwh = reported
-        data.session_kwh = self._session_energy.update(reported, power_w, now)
+        data.session_kwh = charged_kwh(charger_type, self._session_energy, reported, power_w, now)
         data.km = km_charged(data.session_kwh, self._select_float("driving_distance_km_per_kwh"))
         data.remaining = remaining_km(self._select_option("daily_charge_limit"), data.km)
 

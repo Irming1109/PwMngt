@@ -6195,6 +6195,9 @@ const PWM_EV_TEXTS = {
     start: "Start charging",
     startOnPlugIn: "Charge when plugged in",
     order: "Charge tonight",
+    startOver: "Start over",
+    kmFromNow: (km, charged) => `The km start over: the car gets ${km} km more from now. The ${charged} km already charged don't count.`,
+    kmTonight: (km, charged) => `The car gets ${km} km more tonight. The ${charged} km already charged don't count.`,
     cancel: "Cancel order",
     close: "Close",
     dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
@@ -6320,6 +6323,9 @@ const PWM_EV_TEXTS = {
     start: "Start ladning",
     startOnPlugIn: "Lad når bil tilsluttes",
     order: "Bestil til i nat",
+    startOver: "Start forfra",
+    kmFromNow: (km, charged) => `Km tælles forfra: bilen får ${km} km mere fra nu. De ${charged} km, der allerede er ladet, tæller ikke med.`,
+    kmTonight: (km, charged) => `Bilen får ${km} km mere i nat. De ${charged} km, der allerede er ladet, tæller ikke med.`,
     cancel: "Annullér bestilling",
     close: "Luk",
     dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
@@ -6496,7 +6502,9 @@ const PWM_EV_CARD_STYLE = `
   .grid.prices { grid-template-columns: repeat(6, 1fr); }
   .panel-title { font-weight:500; margin:4px 0 8px; }
   .panel .daily-note + .panel-title { margin-top:14px; }
-  .panel .quick + .max-load { margin-top:12px; }
+  .panel .max-load { margin-top:12px; }
+  .panel .daily-note:empty { display:none; }
+  .panel .daily-note + .buttons { margin-top:12px; }
   .buttons { display:flex; gap:8px; }
   .buttons button { flex:1; }
   .buttons button.primary { flex:2; background: var(--primary-color); color: var(--text-primary-color, #fff);
@@ -6659,8 +6667,18 @@ class PwMEvCard extends HTMLElement {
   _toneColor() {
     const reason = this._commandAttr("reason");
     const tone = Object.keys(PWM_EV_STATUS_TONES).find((key) => PWM_EV_STATUS_TONES[key].includes(reason));
-    if (!tone) return "";
+    return tone ? this._colorOfTone(tone) : "";
+  }
+
+  _colorOfTone(tone) {
     return pwmCssColor(this._config[`${tone}_color`]) || PWM_EV_TONE_COLORS[tone];
+  }
+
+  /** An order on its button, in the status line's colour (Claus
+   * 2026-12-18): while it charges the line is about it; otherwise it
+   * waits, also when the line is about something else (a solar charge). */
+  _orderColor(panel) {
+    return pwmCssColor(this._config.status_color) || (this._orderRuns(panel) && this._toneColor()) || this._colorOfTone("wait");
   }
 
   _render(t) {
@@ -6962,6 +6980,13 @@ class PwMEvCard extends HTMLElement {
       && ["manual", "tonight", "daily"].includes(this._commandAttr("mode"));
   }
 
+  /** The order of one kind charges now, or is paused for the fuse. */
+  _orderRuns(when) {
+    if (this._ordering()) return this._commandAttr("mode") === (when === "now" ? "manual" : "tonight");
+    if (this._commandAttr("reason") !== "fuse_paused" || !this._order(when)) return false;
+    return when === "now" || !this._order("now");
+  }
+
   /** "Charger max load" in A, or NaN. */
   _maxLoad() {
     return this._number("maxLoad");
@@ -7065,9 +7090,11 @@ class PwMEvCard extends HTMLElement {
   _actions(t) {
     const row = document.createElement("div");
     row.className = "actions";
-    const tile = (label, sub, panel, active, muted = false) => {
+    const tile = (label, sub, panel, active, muted = false, color = "") => {
       const inner = document.createDocumentFragment();
-      inner.append(this._div("", label), this._div("sub", sub));
+      const subLine = this._div("sub", sub);
+      subLine.style.color = color;
+      inner.append(this._div("", label), subLine);
       const classes = [active ? "active" : "", this._panel === panel ? "open" : "", muted ? "muted" : ""]
         .join(" ")
         .trim();
@@ -7079,7 +7106,8 @@ class PwMEvCard extends HTMLElement {
     // there, since "No demand" may only be the car's own limit.
     const carFull = this._carFull();
     const orderTile = (label, order, panel) =>
-      tile(label, order || !carFull ? this._orderText(t, order) : t.carFullSub, panel, Boolean(order), carFull && !order);
+      tile(label, order || !carFull ? this._orderText(t, order) : t.carFullSub, panel, Boolean(order),
+        carFull && !order, order ? this._orderColor(panel) : "");
     const solar = this._solarStatus(t);
     row.append(
       orderTile(this._noCar() ? t.chargeOnPlugIn : t.chargeNow, now, "now"),
@@ -7153,10 +7181,18 @@ class PwMEvCard extends HTMLElement {
     slider.max = String(PWM_EV_SLIDER_FULL);
     slider.step = String(PWM_EV_SLIDER_STEP);
     const shown = this._div("value", "");
+    // An order's km count from when it starts, not from when the car was
+    // plugged in -- also one that replaces the running one (Claus 2026-12-18).
+    const replaces = this._orderRuns(when);
+    const charged = Math.round(this._number("km") || 0);
+    const note = this._div("daily-note", "");
     const update = (next) => {
       this._value = clamp(next);
       slider.value = String(this._value);
       shown.textContent = label(this._value);
+      const counted = charged > 0 && this._value < PWM_EV_SLIDER_FULL;
+      const text = when === "now" || replaces ? t.kmFromNow : t.kmTonight;
+      note.textContent = counted ? text(this._value, charged) : "";
     };
     slider.addEventListener("input", () => update(Number(slider.value)));
     row.append(
@@ -7182,13 +7218,14 @@ class PwMEvCard extends HTMLElement {
       this._call("charge_car", data);
     };
     const startText = this._noCar() ? t.startOnPlugIn : t.start;
-    buttons.appendChild(this._button(when === "now" ? startText : t.order, send, "primary"));
+    const orderText = when === "now" ? startText : t.order;
+    buttons.appendChild(this._button(replaces ? t.startOver : orderText, send, "primary"));
     if (this._order(when)) {
       buttons.appendChild(this._button(t.cancel, () =>
         this._call("reset_car_charge", { charger: this._config.charger, when })));
     }
     buttons.appendChild(this._button(t.close, () => this._close()));
-    panel.append(row, quick);
+    panel.append(row, quick, note);
     // The same "Charger max load" as under a running order, so the current
     // can be limited before the charge starts.
     const maxLoad = this._maxLoadRow(t);

@@ -18,7 +18,8 @@ Rules (Claus 2026-12-17):
   current stays in the measured loads.
 - Only while "Charger control" is on -- without it PwMngt can't steer the
   cars, and the battery checks the fuse on its own as before.
-- Phases: the battery and a 3-phase car load all three phases. A 1-phase
+- Phases: the battery and a 3-phase car load all three phases, and a
+  2-phase car is counted on all three -- which two isn't known. A 1-phase
   car loads the house phase PwMngt has learned for it (HousePhaseLearner);
   before that, every phase it could be on is tried -- the car gets the
   best of them (a charge is never held back for a phase it may not use),
@@ -96,7 +97,7 @@ class CarWish:
     charger_id: str
     want_a: int  # "Charger max load"
     current_a: float  # what it draws now (0 before it starts)
-    phases: int  # 1 or 3
+    phases: int  # 1-3
     house_phase: int | None = None  # learned, for a 1-phase charge
 
 
@@ -150,7 +151,7 @@ class Allocation:
 
 def _candidates(car: CarWish, loads: tuple[float, ...], own_battery_a: float) -> list[int | None]:
     """The house phases a car may be on (None = all three)."""
-    if car.phases >= 3:
+    if car.phases >= 2:
         return [None]
     if car.house_phase is not None:
         return [car.house_phase]

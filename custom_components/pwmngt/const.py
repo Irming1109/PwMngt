@@ -47,6 +47,7 @@ CHARGER_TYPE_NOT_INSTALLED = "Not installed"
 # (properties/charger_properties.py). Needs no integration of its own, so
 # the wizard always offers it.
 CHARGER_TYPE_OTHER = "Other"
+CHARGER_TYPE_EASEE = "Easee"
 
 # ---------------------------------------------------------------------------
 # Each brand's own sensor for "how much energy this charger has added,
