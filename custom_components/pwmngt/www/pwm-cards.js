@@ -1161,6 +1161,8 @@ const PWM_BATTERY_TEXTS = {
     chargeCovers: (pct, hours) => `Charges to ${pct}% from the grid - enough for ${hours}`,
     chargeWithPvCovers: (pct, kwh, hours) =>
       `Charges to ${pct}% from the grid - together with tomorrow's PV (${kwh} surplus expected) it lasts until ${hours}`,
+    // Issue #214: the part of the charge kept for an evening above the average.
+    eveningExtra: (pct) => `Of this ${pct}% extra, in case the evening uses more than usual`,
     dayHours: (kwh, hours, reserve, floor, after) =>
       floor < reserve
         ? `Of which about ${kwh} for the daytime hours ${hours} - down to ${floor}% before the sun refills ${reserve}% for the evening` +
@@ -1299,6 +1301,7 @@ const PWM_BATTERY_TEXTS = {
     chargeCovers: (pct, hours) => `Lades til ${pct} % fra nettet - nok til kl. ${hours}`,
     chargeWithPvCovers: (pct, kwh, hours) =>
       `Lades til ${pct} % fra nettet - sammen med solen i morgen (forventet ${kwh} overskud) rækker det til kl. ${hours}`,
+    eveningExtra: (pct) => `Heraf ${pct} % ekstra, hvis aftenen bruger mere end normalt`,
     dayHours: (kwh, hours, reserve, floor, after) =>
       floor < reserve
         ? `Heraf ca. ${kwh} til dagtimerne kl. ${hours} - ned til ${floor} %, før solen fylder op til ${reserve} % til aftenen` +
@@ -2630,6 +2633,9 @@ class PwMBatteryCard extends HTMLElement {
             )
           );
         }
+        // Issue #214: not for a target the user picked (#105).
+        const extra = number(status.attributes.evening_extra_soc);
+        if (extra && number(status.attributes.manual_target) === null) lines.push(t.eveningExtra(extra));
         // Only when the grid charge plus the PV surplus actually reaches the
         // target -- the evening-only charge usually stops well below it.
         const sizeState = this._state("size");

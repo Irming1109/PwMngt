@@ -318,6 +318,16 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   PV went into the battery instead of selling at 4.6-6.7 kr -- about 25 kr
   lost. The order of the hours is not counted on: dear PV before the cheap
   hours still goes into a battery with room.
+- NEW (issue #214, Claus 2026-12-19 -- no Node-RED counterpart): the plan
+  counted on exactly the average evening, so every evening above it ran
+  short before 21:00 (3 of 7 evenings 12-18 December). The night charge now
+  keeps one average evening hour more (evening_extra_soc(), attribute
+  evening_extra_soc): a missing kWh costs the dear evening price less the
+  charge price, while one left over is used after 21:00 or makes the next
+  night's charge smaller. Only while the hours 21-23 cost more than the
+  charge incl. its loss, and only in the room the plan leaves below the
+  ceiling and battery_nightly_target. It is part of evening_reserve_soc, so the daytime hours and a
+  sale before 21:00 don't use it. covered_kwh stays the expected use.
 Node-RED inputs not carried over because PwMngt doesn't have an
 abstracted equivalent yet, or because they're honestly unused:
 (none -- every input this function's result actually depends on now has
@@ -449,6 +459,9 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     "worth_hours",
     "covered_hours",
     "covered_kwh",
+    # Issue #214: the points (%) the charge keeps on top of covered_kwh for
+    # an evening above the average (part of evening_reserve_soc).
+    "evening_extra_soc",
     # Issue #59: tomorrow's daytime hours 06-16 worth charging for, the
     # energy (kWh) the battery is expected to cover in them, and the SoC
     # (%) the battery keeps for the evening in them (data/battery_data.py).
@@ -688,6 +701,7 @@ _CARRIED_TO_TODAY = frozenset(
         "worth_hours",
         "covered_hours",
         "covered_kwh",
+        "evening_extra_soc",
         "day_hours",
         "day_kwh",
         "evening_reserve_soc",
@@ -1033,6 +1047,30 @@ def worth_charging(
     worth = [hour for hour in sorted(hourly_kwh) if prices_tomorrow[hour] >= break_even]
     covered = sorted(set(worth) | set(_EVENING_HOURS)) if worth else []
     return break_even, worth, covered, sum(hourly_kwh[hour] for hour in covered)
+
+
+def evening_extra_soc(
+    prices_tomorrow: list[float],
+    avg_charge_price: float,
+    covered_hours: list[int],
+    hourly_kwh: dict[int, float],
+    battery_size: float,
+    battery_factor: float,
+    room_pct: float,
+) -> int:
+    """Issue #214: the points (%) the night charge keeps for an evening
+    above the average -- one average hour 17-20, at most room_pct (what the
+    plan leaves below the ceiling and battery_nightly_target). 0 when the charge doesn't cover the
+    whole of 17-20, or when the hours 21-23, where what is left over is
+    used, cost no more than the charge incl. _SALE_CHARGE_LOSS."""
+    if battery_size <= 0 or not set(_EVENING_HOURS) <= set(covered_hours):
+        return 0
+    late_price = _average([prices_tomorrow[hour] for hour in _LATE_EVENING_HOURS])
+    if late_price <= avg_charge_price / (1 - _SALE_CHARGE_LOSS):
+        return 0
+    hour_kwh = _average([hourly_kwh[hour] for hour in _EVENING_HOURS])
+    extra = math.ceil(hour_kwh * battery_factor / battery_size * 100)
+    return max(min(extra, math.floor(room_pct)), 0)
 
 
 def worth_day_hours(
@@ -1409,22 +1447,25 @@ def sale_floors(
     sold: dict[int, float] | None = None,
     battery_factor: float = DEFAULT_BATTERY_FACTOR,
     sale_factor: float | None = None,
+    evening_extra: int = 0,
 ) -> list[int]:
     """Issue #64: the SoC (%) each sale hour stops at -- what the house
     still needs from the battery in the planned hours after it (the
     covered day and evening hours) and what the later sale hours sell, on
     top of the minimum SoC. Issue #186: the house's kWh at battery_factor,
-    the sold kWh at sale_factor (None = battery_factor)."""
+    the sold kWh at sale_factor (None = battery_factor). Issue #214: a
+    sale with evening hours after it leaves evening_extra points too."""
     floors = []
     sold = sold or {}
     sale_factor = sale_factor or battery_factor
     for hour in hours:
         later = sum(house_kwh.get(h, 0.0) for h in covered if h > hour) * battery_factor
         later += sum(energy for h, energy in sold.items() if h > hour) * sale_factor
+        extra = evening_extra if hour < _EVENING_HOURS[-1] else 0
         floors.append(
             min(
                 _DAY_CHARGE_CEILING,
-                int(battery_min_soc + math.ceil(later / battery_size * 100)),
+                int(battery_min_soc + math.ceil(later / battery_size * 100)) + extra,
             )
         )
     return floors
@@ -1907,6 +1948,17 @@ def calculate_battery_charge_decision(
         inputs.battery_min_soc + math.ceil(covered_kwh * inputs.battery_factor / inputs.battery_size * 100),
     )
     day_pct = math.ceil(day_kwh * inputs.battery_factor / inputs.battery_size * 100) if day_kwh > 0 else 0
+    # Issue #214: one evening hour more, for an evening above the average.
+    evening_extra = evening_extra_soc(
+        inputs.prices_tomorrow,
+        avg_charge_price,
+        covered_hours,
+        evening_hourly,
+        inputs.battery_size,
+        inputs.battery_factor,
+        min(ceiling - day_pct, inputs.battery_target) - evening_reserve,
+    )
+    evening_reserve += evening_extra
     worth_target = min(max(ceiling, evening_reserve), evening_reserve + day_pct)
     charge_target = partial_charge_target(
         worth_target, inputs.battery_size, kept_surplus, inputs.battery_min_soc
@@ -2068,6 +2120,7 @@ def calculate_battery_charge_decision(
             sold,
             inputs.battery_factor,
             sale_factor,
+            evening_extra,
         )
 
     # Issue #174: the room the direct PV would otherwise fill -- above the
@@ -2154,6 +2207,7 @@ def calculate_battery_charge_decision(
         "worth_hours": worth_hours,
         "covered_hours": covered_hours,
         "covered_kwh": round(covered_kwh, 2),
+        "evening_extra_soc": evening_extra,
         "day_hours": day_hours,
         "day_kwh": round(day_kwh, 2),
         "evening_reserve_soc": evening_reserve if day_hours else None,
