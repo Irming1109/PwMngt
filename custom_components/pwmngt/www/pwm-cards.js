@@ -6412,6 +6412,37 @@ const PWM_EV_GUEST = "guest";
 // PwMngt's page under Devices & services, with "Add car". Its dialog can't
 // be opened from a card: Home Assistant has no address for it.
 const PWM_INTEGRATION_PATH = "/config/integrations/integration/pwmngt";
+// The "Add car" subentry type (const.py's SUBENTRY_TYPE_CAR).
+const PWM_CAR_FLOW_TYPE = "car";
+const PWM_ADD_CAR_POLL_MS = 200;
+const PWM_ADD_CAR_TIMEOUT_MS = 10000;
+
+/** The "Add car" button on PwMngt's integration page, or null. Home
+ * Assistant marks each add button with its subentry type (flowType). */
+function pwmFindAddCarButton(root = document) {
+  for (const element of root.querySelectorAll("*")) {
+    if (element.localName === "ha-button" && element.flowType === PWM_CAR_FLOW_TYPE) return element;
+    const found = element.shadowRoot && pwmFindAddCarButton(element.shadowRoot);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** Open the "Add car" dialog (#206). Home Assistant has no address for it,
+ * so this goes to PwMngt's integration page and presses its button once it
+ * is there. If it never shows up (another Home Assistant version), the user
+ * is left on that page and presses it there. */
+function pwmOpenAddCar() {
+  pwmNavigate(PWM_INTEGRATION_PATH);
+  const deadline = Date.now() + PWM_ADD_CAR_TIMEOUT_MS;
+  const press = () => {
+    if (window.location.pathname !== PWM_INTEGRATION_PATH || Date.now() > deadline) return;
+    const button = pwmFindAddCarButton();
+    if (button && !button.disabled) button.click();
+    else setTimeout(press, PWM_ADD_CAR_POLL_MS);
+  };
+  setTimeout(press, PWM_ADD_CAR_POLL_MS);
+}
 // data/charger_command.py's REASON_OPERATOR: Enkel Energi runs the charger (#202).
 const PWM_EV_OPERATOR_REASON = "operator_control";
 // data/charger_command.py's PHASE_MAX_ATTEMPTS.
@@ -7370,7 +7401,7 @@ class PwMEvCard extends HTMLElement {
     if (!(Number(this._carAttr("cars")) > 0)) {
       box.className = "car missing";
       box.append(this._div("panel-title", t.carMissing), this._div("", t.carMissingNote));
-      if (admin) box.appendChild(this._button(t.carCreate, () => pwmNavigate(PWM_INTEGRATION_PATH)));
+      if (admin) box.appendChild(this._button(t.carCreate, () => pwmOpenAddCar()));
       return box;
     }
     // No car plugged in: no car to show or change -- the choice goes back
@@ -7411,7 +7442,7 @@ class PwMEvCard extends HTMLElement {
         this._callHa("select", "select_option", { entity_id: this._ids.car, option });
       }, option === select.state ? "active" : ""));
     }
-    if (admin) list.appendChild(this._button(`+ ${t.carAdd}`, () => pwmNavigate(PWM_INTEGRATION_PATH), "add"));
+    if (admin) list.appendChild(this._button(`+ ${t.carAdd}`, () => pwmOpenAddCar(), "add"));
     box.append(list, this._div("daily-note", t.carChangeNote));
     return box;
   }
