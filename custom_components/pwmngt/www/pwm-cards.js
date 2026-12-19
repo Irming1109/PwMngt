@@ -6207,7 +6207,6 @@ const PWM_EV_TEXTS = {
     dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
     dailyOff: "Car NOT topped up tonight – tap to change",
     dailyCarFull: (limit, skipped) => `The car is full – daily charge: ${limit}${skipped ? " (not tonight)" : ""}`,
-    dailyNoCar: (limit, skipped) => `When a car is plugged in, it is topped up ${skipped ? "from tomorrow night" : "tonight"} to ${limit}`,
     fullLower: "full",
     dailyNone: (none) => `Daily charge: ${none}`,
     noneLower: "none",
@@ -6347,7 +6346,6 @@ const PWM_EV_TEXTS = {
     dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
     dailyOff: "Bil efterfyldes IKKE i nat – tryk for at skifte",
     dailyCarFull: (limit, skipped) => `Bilen er fuld – daglig opladning: ${limit}${skipped ? " (ikke i nat)" : ""}`,
-    dailyNoCar: (limit, skipped) => `Tilsluttes bilen, efterfyldes den ${skipped ? "først i morgen nat" : "i nat"} til ${limit}`,
     fullLower: "fuld",
     dailyNone: (none) => `Daglig opladning: ${none}`,
     noneLower: "ingen",
@@ -7426,8 +7424,11 @@ class PwMEvCard extends HTMLElement {
     return `${day} ${this._time(iso)}`;
   }
 
-  /** Node-RED's "Bil efterfyldes i nat / IKKE i nat" -- only with a daily charge. */
+  /** Node-RED's "Bil efterfyldes i nat / IKKE i nat" -- only with a daily charge.
+   * The daily charge is the car's, so it isn't shown with no car plugged in
+   * (Claus 2026-12-19). */
   _dailyButton(t) {
+    if (this._noCar()) return null;
     const daily = this._dailyLimit();
     const skip = this._state("skip");
     if (!daily || !skip) return null;
@@ -7440,9 +7441,8 @@ class PwMEvCard extends HTMLElement {
     }
     const charger = this._state("state");
     const skipped = skip.state === "on";
-    // A full car takes nothing tonight (the switch would promise a top-up),
-    // and with no car there is nothing to switch yet -- a line with the
-    // limit and the same shortcut to it instead.
+    // A full car takes nothing tonight (the switch would promise a top-up)
+    // -- a line with the limit and the same shortcut to it instead.
     const line = (text) => (target) => {
       const note = this._div("daily-note", text(target, skipped));
       // The limit comes last ("The car is full - daily charge: full").
@@ -7451,7 +7451,6 @@ class PwMEvCard extends HTMLElement {
     };
     const target = daily === PWM_EV_DAILY_FULL ? t.fullLower : t.km(daily);
     if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return line(t.dailyCarFull)(target);
-    if (charger && charger.state === PWM_EV_NO_CAR_STATE) return line(t.dailyNoCar)(target);
     const limit = daily === PWM_EV_DAILY_FULL ? t.full : t.km(daily);
     const button = this._button(skipped ? t.dailyOff : t.dailyOn(limit),
       () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
