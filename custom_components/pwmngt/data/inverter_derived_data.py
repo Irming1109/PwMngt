@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import logging
 
-from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
+from homeassistant.components.sensor import RestoreSensor, SensorEntity, SensorEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event
@@ -80,9 +80,10 @@ _PV_TOTAL_NOISE_W = 3.0
 
 _PV_POWER_KEYS = (ENTITY_KEY_PV1_POWER, ENTITY_KEY_PV2_POWER, ENTITY_KEY_PV3_POWER)
 
-# Battery PV charged (issue #209): a dip of at most this much is the two
-# counters reporting out of step, not a reset.
-_DIP_TOLERANCE_KWH = 2.0
+# Battery PV charged (issue #209): a fall to below this share of the last
+# value is a real reset (new inverter, counters cleared); anything less is
+# held at the last value.
+_RESET_SHARE = 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +197,7 @@ class _PwMngtDerivedSensor(SensorEntity):
         self.async_write_ha_state()
 
 
-class PwMngtBatteryPvChargedDerivedSensor(_PwMngtDerivedSensor):
+class PwMngtBatteryPvChargedDerivedSensor(_PwMngtDerivedSensor, RestoreSensor):
     """battery_pv_charged = growatt_modbus Battery Charge Total - AC Charge
     Energy Total. Unavailable while either is (Node-RED sends nothing on
     an invalid value either)."""
@@ -215,15 +216,24 @@ class PwMngtBatteryPvChargedDerivedSensor(_PwMngtDerivedSensor):
         if charge_total is None or grid_charge_total is None:
             return None
         value = round(calculate_battery_pv_charged(charge_total, grid_charge_total), 2)
-        # Issue #209: the two counters don't report at the same moment --
-        # during a grid charge AC Charge Energy Total may rise before
-        # Battery Charge Total, and the difference dips for a moment. A
-        # total_increasing sensor must not fall, so a small dip keeps the
-        # last value; a large drop is a real reset and is passed on.
+        # Issue #209: the difference falls slowly outside the grid charge
+        # too (Claus's HA 19 Dec 2026: 0.1 kWh every 40 min through the
+        # morning after the night charge), and dips when the two counters
+        # report out of step. A total_increasing sensor must not fall, so it
+        # keeps its last value until the difference passes it again; a
+        # large drop is a reset.
         last = self._attr_native_value
-        if isinstance(last, (int, float)) and last - _DIP_TOLERANCE_KWH <= value < last:
+        if isinstance(last, (int, float)) and last * _RESET_SHARE <= value < last:
             return last
         return value
+
+    async def async_added_to_hass(self) -> None:
+        # The last value survives a restart, else the held value would be
+        # lost and the sensor fall back to the lower difference.
+        last = await self.async_get_last_sensor_data()
+        if last is not None and isinstance(last.native_value, (int, float)):
+            self._attr_native_value = float(last.native_value)
+        await super().async_added_to_hass()
 
 
 class PwMngtPvDirectConsumptionDerivedSensor(_PwMngtDerivedSensor):
