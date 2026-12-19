@@ -80,6 +80,10 @@ _PV_TOTAL_NOISE_W = 3.0
 
 _PV_POWER_KEYS = (ENTITY_KEY_PV1_POWER, ENTITY_KEY_PV2_POWER, ENTITY_KEY_PV3_POWER)
 
+# Battery PV charged (issue #209): a dip of at most this much is the two
+# counters reporting out of step, not a reset.
+_DIP_TOLERANCE_KWH = 2.0
+
 
 # ---------------------------------------------------------------------------
 # Pure calculations -- no Home Assistant state touched.
@@ -210,7 +214,16 @@ class PwMngtBatteryPvChargedDerivedSensor(_PwMngtDerivedSensor):
         grid_charge_total = self._read(self._grid_charge_total_id)
         if charge_total is None or grid_charge_total is None:
             return None
-        return round(calculate_battery_pv_charged(charge_total, grid_charge_total), 2)
+        value = round(calculate_battery_pv_charged(charge_total, grid_charge_total), 2)
+        # Issue #209: the two counters don't report at the same moment --
+        # during a grid charge AC Charge Energy Total may rise before
+        # Battery Charge Total, and the difference dips for a moment. A
+        # total_increasing sensor must not fall, so a small dip keeps the
+        # last value; a large drop is a real reset and is passed on.
+        last = self._attr_native_value
+        if isinstance(last, (int, float)) and last - _DIP_TOLERANCE_KWH <= value < last:
+            return last
+        return value
 
 
 class PwMngtPvDirectConsumptionDerivedSensor(_PwMngtDerivedSensor):
