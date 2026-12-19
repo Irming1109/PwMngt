@@ -221,9 +221,12 @@ def _async_remove_uninstalled_devices(hass: HomeAssistant, entry: ConfigEntry) -
             for subentry in entry.subentries.values()
             if subentry.subentry_type == SUBENTRY_TYPE_CAR
         ]
-    for identifier in identifiers:
-        device = registry.async_get_device(identifiers={(DOMAIN, identifier)})
-        if device is not None:
+    unwanted = {(DOMAIN, identifier) for identifier in identifiers}
+    # Issue #208: looked up among this entry's own devices --
+    # registry.async_get_device() is deprecated (identifiers are no longer
+    # unique across config entries), and its successor isn't in HA 2025.3.
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        if device.identifiers & unwanted:
             LOGGER.info("Removing device %s - not set up in the wizard", device.name)
             registry.async_remove_device(device.id)
 
