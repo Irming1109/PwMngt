@@ -7070,6 +7070,11 @@ class PwMEvCard extends HTMLElement {
     if (charger && PWM_EV_NO_KM_STATES.includes(charger.state)) return null;
     const mode = this._commandAttr("mode");
     const ordering = this._ordering();
+    // The daily charge is only missing something when it charges in the
+    // coming night -- not on Saturday with "Weekdays" (Claus 2026-12-19).
+    // The km charged are on the chip under the ring either way.
+    const paused = this._commandAttr("reason") === "fuse_paused";
+    if (!ordering && !paused && !this._dailyTonight()) return null;
     // A daily charge of "Full" reads as Node-RED's 1000 km on Remaining
     // (charger_data.DAILY_FULL_KM) -- shown as "until the car is full".
     const daily = this._dailyLimit();
@@ -7101,7 +7106,7 @@ class PwMEvCard extends HTMLElement {
     bar.appendChild(fill);
     box.append(label, bar);
     if (before > 0) box.appendChild(this._div("km-note", t.kmBefore(before, charged)));
-    if (mode === "daily" || (!ordering && this._dailyTonight())) box.appendChild(this._div("km-note", t.byMorning));
+    if (mode === "daily" || (!ordering && !paused)) box.appendChild(this._div("km-note", t.byMorning));
     return box;
   }
 
