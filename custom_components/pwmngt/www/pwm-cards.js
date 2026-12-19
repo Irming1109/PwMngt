@@ -6204,8 +6204,9 @@ const PWM_EV_TEXTS = {
     kmTonight: (km, charged) => `The car gets ${km} km more tonight. The ${charged} km already charged don't count.`,
     cancel: "Cancel order",
     close: "Close",
-    dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
-    dailyOff: "Car NOT topped up tonight – tap to change",
+    dailyOn: "Top up the car tonight",
+    dailyOff: "Not topped up tonight",
+    dailyTarget: (limit) => `Daily charge: ${limit}`,
     dailyNotTonight: (limit) => `No daily charge tonight (weekdays only) – daily charge: ${limit}`,
     dailyCarFull: (limit, skipped) => `The car is full – daily charge: ${limit}${skipped ? " (not tonight)" : ""}`,
     fullLower: "full",
@@ -6344,8 +6345,9 @@ const PWM_EV_TEXTS = {
     kmTonight: (km, charged) => `Bilen får ${km} km mere i nat. De ${charged} km, der allerede er ladet, tæller ikke med.`,
     cancel: "Annullér bestilling",
     close: "Luk",
-    dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
-    dailyOff: "Bil efterfyldes IKKE i nat – tryk for at skifte",
+    dailyOn: "Efterfyld bilen i nat",
+    dailyOff: "Efterfyldes ikke i nat",
+    dailyTarget: (limit) => `Daglig opladning: ${limit}`,
     dailyNotTonight: (limit) => `Efterfyldes ikke i nat (kun hverdage) – daglig opladning: ${limit}`,
     dailyCarFull: (limit, skipped) => `Bilen er fuld – daglig opladning: ${limit}${skipped ? " (ikke i nat)" : ""}`,
     fullLower: "fuld",
@@ -6592,8 +6594,16 @@ const PWM_EV_CARD_STYLE = `
   .buttons button { flex:1; }
   .buttons button.primary { flex:2; background: var(--primary-color); color: var(--text-primary-color, #fff);
            border-color: var(--primary-color); }
-  .daily { width:100%; margin-top:8px; padding:10px 8px; }
+  .daily { width:100%; margin-top:8px; padding:10px 12px; display:flex; align-items:center; gap:12px; text-align:left; }
   .daily.off { border-color: var(--warning-color, #ffa600); }
+  .daily .text { flex:1; min-width:0; }
+  .daily .sub { margin-top:2px; font-size:.85em; color: var(--secondary-text-color); }
+  .daily .switch { flex:none; position:relative; width:36px; height:20px; border-radius:10px;
+                   background: var(--primary-color); transition: background .15s; }
+  .daily .switch::after { content:""; position:absolute; top:2px; left:18px; width:16px; height:16px;
+                   border-radius:50%; background:#fff; transition: left .15s; }
+  .daily.off .switch { background: var(--disabled-text-color, #8a8a8a); }
+  .daily.off .switch::after { left:2px; }
   .text-link { color: var(--primary-color); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
   text.efficiency { fill: var(--secondary-text-color); }
   text.efficiency-link { fill: var(--primary-color); cursor: pointer; }
@@ -7501,13 +7511,20 @@ class PwMEvCard extends HTMLElement {
     if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return line(t.dailyCarFull)(target);
     // "Charge period" leaves the coming night out: nothing to skip.
     if (this._commandAttr("daily_tonight") === false) return line(t.dailyNotTonight)(target);
-    const limit = daily === PWM_EV_DAILY_FULL ? t.full : t.km(daily);
-    const button = this._button(skipped ? t.dailyOff : t.dailyOn(limit),
+    // A switch for tonight, with the limit on its own line: "... (80 km) -
+    // tap to change" read as if the km were what a tap changes (Claus
+    // 2026-12-19). The km open "Daily charge limit" (like the battery
+    // card's price, #143) -- the rest of the row is the switch.
+    const text = this._div("text", "");
+    const sub = this._div("sub", t.dailyTarget(target));
+    pwmLinkText(this, sub, target, dailyId, "text-link", true);
+    text.append(this._div("", skipped ? t.dailyOff : t.dailyOn), sub);
+    const button = this._button(text,
       () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
       skipped ? "daily off" : "daily");
-    // Like the battery card's price (#143): the km open "Daily charge
-    // limit" to be changed -- the rest of the button still toggles tonight.
-    if (!skipped) pwmLinkText(this, button, limit, dailyId, "text-link");
+    button.setAttribute("role", "switch");
+    button.setAttribute("aria-checked", String(!skipped));
+    button.appendChild(this._div("switch", ""));
     return button;
   }
 
