@@ -21,7 +21,6 @@ from .const import (
     CAR_DAILY_NONE,
     CAR_DATA_UPDATED_ENTITY,
     CAR_EFFICIENCY_ENTITY,
-    CAR_GUEST,
     CAR_KM_PER_KWH,
     CAR_NAME,
     CAR_PERIOD_WEEKDAYS,
@@ -37,7 +36,7 @@ from .properties.car_properties import (
     DEFAULT_KM_PER_KWH,
     EFFICIENCY_UNITS,
     async_release_chargers,
-    cars,
+    car_name_error,
     km_per_kwh_from,
     standard_car,
 )
@@ -118,12 +117,8 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
         return self.hass.config_entries.async_get_known_entry(self.handler[0])
 
     def _errors(self, user_input: dict[str, Any], car_id: str | None) -> dict[str, str]:
-        name = user_input[CAR_NAME].strip()
-        taken = {car.name.casefold() for car in cars(self._entry_of_flow) if car.car_id != car_id}
-        if not name or name.casefold() == CAR_GUEST:
-            return {CAR_NAME: "car_name_invalid"}
-        if name.casefold() in taken:
-            return {CAR_NAME: "car_name_taken"}
+        if error := car_name_error(self._entry_of_flow, user_input[CAR_NAME].strip(), car_id):
+            return {CAR_NAME: error}
         has_state = user_input.get(CAR_SOC_ENTITY) or user_input.get(CAR_RANGE_ENTITY)
         if user_input.get(CAR_REFRESH_ENTITY) and not has_state:
             return {CAR_REFRESH_ENTITY: "car_refresh_without_state"}

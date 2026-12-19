@@ -16,6 +16,7 @@ from homeassistant.loader import async_get_integration
 from .config_check import async_start_config_check
 from .data.car_data import async_follow_car_efficiency, signal_cars
 from .devices import CHARGERS, async_register_hub_device
+from .helpers.car_name_helper import async_follow_car_names, async_take_car_names
 from .helpers.charger_options_helper import async_migrate_charger_options
 from .properties.car_properties import structure as car_structure
 from .services import async_setup_services
@@ -89,6 +90,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Issue #203: also removes the chargers (and PwM EV) not set up.
     async_register_hub_device(hass, entry)
     _async_remove_retired_entities(hass, entry)
+    # Issue #206: before the platforms, so the cars are set up by that name.
+    async_take_car_names(hass, entry)
 
     # Forward config entry setup to the sensor platform
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -100,6 +103,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.config_entries.async_schedule_reload(entry.entry_id)
 
     _async_listen_for_cars(entry)
+    entry.async_on_unload(async_follow_car_names(hass, entry))
     # Issue #211: a car's km/kWh from its own efficiency sensor.
     entry.async_on_unload(async_follow_car_efficiency(hass, entry))
 

@@ -25,6 +25,7 @@ from ..const import (
     CAR_DAILY_LIMIT,
     CAR_DATA_UPDATED_ENTITY,
     CAR_EFFICIENCY_ENTITY,
+    CAR_GUEST,
     CAR_KM_PER_KWH,
     CAR_PHASES,
     CAR_PERIOD_WEEKDAYS,
@@ -126,6 +127,16 @@ def car_by_id(entry: ConfigEntry, car_id: str | None) -> Car | None:
     if subentry is None or subentry.subentry_type != SUBENTRY_TYPE_CAR:
         return None
     return car_from_subentry(subentry)
+
+
+def car_name_error(entry: ConfigEntry, name: str, car_id: str | None) -> str | None:
+    """Why a car (None: a new one) can't have this name -- the dialog's error
+    key -- or None. The "Car" select tells the cars apart by name."""
+    if not name or name.casefold() == CAR_GUEST:
+        return "car_name_invalid"
+    if any(car.name.casefold() == name.casefold() for car in cars(entry) if car.car_id != car_id):
+        return "car_name_taken"
+    return None
 
 
 def standard_car(entry: ConfigEntry, charger_id: str) -> Car | None:

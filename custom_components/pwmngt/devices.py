@@ -231,8 +231,19 @@ def _async_remove_uninstalled_devices(hass: HomeAssistant, entry: ConfigEntry) -
             registry.async_remove_device(device.id)
 
 
+_CAR_IDENTIFIER_PREFIX = "car_"
+
+
 def _car_identifier(car_id: str) -> str:
-    return f"car_{car_id}"
+    return f"{_CAR_IDENTIFIER_PREFIX}{car_id}"
+
+
+def car_id_of_device(device: dr.DeviceEntry) -> str | None:
+    """The car a device is (car_device_info()), None for any other device."""
+    for identifier in device.identifiers:
+        if identifier[0] == DOMAIN and identifier[1].startswith(_CAR_IDENTIFIER_PREFIX):
+            return identifier[1].removeprefix(_CAR_IDENTIFIER_PREFIX)
+    return None
 
 
 def _ev_identifier(entry: ConfigEntry) -> str:
