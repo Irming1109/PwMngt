@@ -943,6 +943,14 @@ def period_ok(now: datetime, every_day: bool) -> bool:
     return weekday in _WEEKDAY_NIGHTS or (weekday == _FRIDAY and now.hour <= NIGHT_END_HOUR)
 
 
+def daily_tonight(now: datetime, every_day: bool) -> bool:
+    """Whether "Charge period" lets the daily charge run in the coming
+    night (the running one before 06) -- for the card, so it doesn't
+    promise a charge on a weekend night."""
+    midnight = datetime.combine(night_of(now), datetime.min.time(), tzinfo=now.tzinfo)
+    return period_ok(midnight, every_day)
+
+
 _ORDER_MODE = {WHEN_NOW: MODE_MANUAL, WHEN_TONIGHT: MODE_TONIGHT}
 
 
@@ -2138,6 +2146,8 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
         control = self._controller.controls[self._charger["id"]]
         data = self._controller.trackers[self._charger["id"]].data
         until = self._controller.deferred_until.get(self._charger["id"])
+        car = self._controller.cars.current_car(self._controller.entry, self._charger["id"])
+        now = dt_util.now()
         self._attr_native_value = control.command
         if control.command == COMMAND_CHARGE and control.mode in ORDER_MODES:
             ordered_km = None if control.target_km is None else control.target_km - (data.km or 0)
@@ -2174,6 +2184,10 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             }
             or None,
             # For the card: what the charger's max sale price is held against.
-            "sale_price": hub_properties.sale_price_now(self.hass, dt_util.now())[0],
+            "sale_price": hub_properties.sale_price_now(self.hass, now)[0],
+            # For the card: the car's "Charge period" includes the coming night.
+            "daily_tonight": (
+                daily_tonight(now, car.charge_period == CAR_PERIOD_EVERY_DAY) if car else None
+            ),
         }
         self.async_write_ha_state()

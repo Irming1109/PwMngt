@@ -6206,6 +6206,7 @@ const PWM_EV_TEXTS = {
     close: "Close",
     dailyOn: (km) => `Car topped up tonight${km ? ` (${km})` : ""} – tap to change`,
     dailyOff: "Car NOT topped up tonight – tap to change",
+    dailyNotTonight: (limit) => `No daily charge tonight (weekdays only) – daily charge: ${limit}`,
     dailyCarFull: (limit, skipped) => `The car is full – daily charge: ${limit}${skipped ? " (not tonight)" : ""}`,
     fullLower: "full",
     dailyNone: (none) => `Daily charge: ${none}`,
@@ -6345,6 +6346,7 @@ const PWM_EV_TEXTS = {
     close: "Luk",
     dailyOn: (km) => `Bil efterfyldes i nat${km ? ` (${km})` : ""} – tryk for at skifte`,
     dailyOff: "Bil efterfyldes IKKE i nat – tryk for at skifte",
+    dailyNotTonight: (limit) => `Efterfyldes ikke i nat (kun hverdage) – daglig opladning: ${limit}`,
     dailyCarFull: (limit, skipped) => `Bilen er fuld – daglig opladning: ${limit}${skipped ? " (ikke i nat)" : ""}`,
     fullLower: "fuld",
     dailyNone: (none) => `Daglig opladning: ${none}`,
@@ -6711,6 +6713,15 @@ class PwMEvCard extends HTMLElement {
   _carDevice() {
     const id = this._carAttr("car_id");
     return id ? `car_${id}` : undefined;
+  }
+
+  /** Whether the daily charge runs in the coming night: not on a night
+   * "Charge period" leaves out, nor when it is skipped. */
+  _dailyTonight() {
+    const daily = this._dailyLimit();
+    return Boolean(daily) && daily !== PWM_EV_DAILY_NONE
+      && this._commandAttr("daily_tonight") !== false
+      && (this._state("skip") || {}).state !== "on";
   }
 
   _dailyEntityId() {
@@ -7080,7 +7091,7 @@ class PwMEvCard extends HTMLElement {
     bar.appendChild(fill);
     box.append(label, bar);
     if (before > 0) box.appendChild(this._div("km-note", t.kmBefore(before, charged)));
-    if (mode === "daily" || (!ordering && daily && daily !== PWM_EV_DAILY_NONE)) box.appendChild(this._div("km-note", t.byMorning));
+    if (mode === "daily" || (!ordering && this._dailyTonight())) box.appendChild(this._div("km-note", t.byMorning));
     return box;
   }
 
@@ -7488,6 +7499,8 @@ class PwMEvCard extends HTMLElement {
     };
     const target = daily === PWM_EV_DAILY_FULL ? t.fullLower : t.km(daily);
     if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return line(t.dailyCarFull)(target);
+    // "Charge period" leaves the coming night out: nothing to skip.
+    if (this._commandAttr("daily_tonight") === false) return line(t.dailyNotTonight)(target);
     const limit = daily === PWM_EV_DAILY_FULL ? t.full : t.km(daily);
     const button = this._button(skipped ? t.dailyOff : t.dailyOn(limit),
       () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
