@@ -717,6 +717,70 @@
           }
         }
       },
+      "car_night_plan": {
+        "state": {
+          "none": "Ingen ladning i nat",
+          "waiting_for_prices": "Venter på morgendagens priser",
+          "cheapest_hours": "Billigste timer",
+          "from_midnight": "Fra midnat"
+        },
+        "state_attributes": {
+          "reason": {
+            "name": "Grund",
+            "state": {
+              "no_car": "Ingen bil tilsluttet",
+              "no_order": "Intet bestilt",
+              "operator_control": "Styres af Enkel Energi",
+              "not_controlled": "Laderen overvåges kun",
+              "car_full": "Bilen er fuld",
+              "guest_car": "Gæstebil",
+              "car_not_readable": "Bilen kan ikke aflæses",
+              "no_car_data": "Ingen data fra bilen",
+              "no_prices": "Ingen priser"
+            }
+          },
+          "night": {
+            "name": "Natten til"
+          },
+          "mode": {
+            "name": "Tilstand",
+            "state": {
+              "tonight": "Lad i nat",
+              "daily": "Daglig opladning"
+            }
+          },
+          "km": {
+            "name": "Km"
+          },
+          "full": {
+            "name": "Fuld"
+          },
+          "kwh": {
+            "name": "Energi"
+          },
+          "current_a": {
+            "name": "Strøm"
+          },
+          "phases": {
+            "name": "Faser"
+          },
+          "phases_known": {
+            "name": "Faser kendt"
+          },
+          "periods": {
+            "name": "Perioder"
+          },
+          "hours": {
+            "name": "Timer"
+          },
+          "split": {
+            "name": "Delt op"
+          },
+          "missing_kwh": {
+            "name": "Energi efter kl. 06"
+          }
+        }
+      },
       "power_budget": {
         "state": {
           "idle": "Ingen",

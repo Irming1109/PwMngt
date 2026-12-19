@@ -822,6 +822,71 @@
           }
         }
       },
+      "car_night_plan": {
+        "name": "Car night plan",
+        "state": {
+          "none": "No charge tonight",
+          "waiting_for_prices": "Waiting for tomorrow's prices",
+          "cheapest_hours": "Cheapest hours",
+          "from_midnight": "From midnight"
+        },
+        "state_attributes": {
+          "reason": {
+            "name": "Reason",
+            "state": {
+              "no_car": "No car connected",
+              "no_order": "Nothing ordered",
+              "operator_control": "Run by Enkel Energi",
+              "not_controlled": "Charger is only monitored",
+              "car_full": "Car is full",
+              "guest_car": "Guest car",
+              "car_not_readable": "The car can't be read",
+              "no_car_data": "No data from the car",
+              "no_prices": "No prices"
+            }
+          },
+          "night": {
+            "name": "Night until"
+          },
+          "mode": {
+            "name": "Mode",
+            "state": {
+              "tonight": "Charge tonight",
+              "daily": "Daily charge"
+            }
+          },
+          "km": {
+            "name": "Km"
+          },
+          "full": {
+            "name": "Full"
+          },
+          "kwh": {
+            "name": "Energy"
+          },
+          "current_a": {
+            "name": "Current"
+          },
+          "phases": {
+            "name": "Phases"
+          },
+          "phases_known": {
+            "name": "Phases known"
+          },
+          "periods": {
+            "name": "Periods"
+          },
+          "hours": {
+            "name": "Hours"
+          },
+          "split": {
+            "name": "Split"
+          },
+          "missing_kwh": {
+            "name": "Energy after 06"
+          }
+        }
+      },
       "power_budget": {
         "name": "Power budget",
         "state": {

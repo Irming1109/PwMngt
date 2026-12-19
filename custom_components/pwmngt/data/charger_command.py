@@ -1696,6 +1696,10 @@ def _check_phase_attempts(
 # ---------------------------------------------------------------------------
 
 
+# The chargers' inputs, the main fuse (A) and the time of a run.
+RunListener = Callable[[dict[str, ChargerInputs], float | None, datetime], None]
+
+
 class ChargerCommandController:
     """Reads the chargers and the shared inputs every CHECK_INTERVAL, runs
     the decision and tells the command sensors."""
@@ -1715,6 +1719,8 @@ class ChargerCommandController:
         # select platform is set up after the sensors.
         self._defer_options: dict[str, str | None] = {}
         self._listeners: dict[str, Callable[[], None]] = {}
+        # Issue #198: told the inputs of each run (data/car_night_plan.py).
+        self._run_listeners: list[RunListener] = []
         self._names: dict[str, str] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
         # Issue #196: which house phase each charger is on, and the shared
@@ -1750,6 +1756,12 @@ class ChargerCommandController:
                 self._unsubs.clear()
 
         return _remove
+
+    @callback
+    def async_add_run_listener(self, listener: RunListener) -> CALLBACK_TYPE:
+        """Called after each run, once the command sensors are told."""
+        self._run_listeners.append(listener)
+        return lambda: self._run_listeners.remove(listener)
 
     @callback
     def restore(self, charger_id: str, data: dict) -> None:
@@ -1844,6 +1856,8 @@ class ChargerCommandController:
             )
         for listener in list(self._listeners.values()):
             listener()
+        for run_listener in list(self._run_listeners):
+            run_listener(chargers, shared.fuse_a, shared.now)
 
     async def _async_end_deferrals(self, now: datetime) -> None:
         """"4 hours" and "Until tomorrow" go back to "Inactive" when the

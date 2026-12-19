@@ -48,6 +48,7 @@ from .const import (
 from .devices import charger_device_info, installed_chargers, hub_device_info, pv_device_info
 from .data.balance_data import PwM_BALANCE_DATA_SENSORS, PwMngtBalanceDataSensor
 from .data.car_data import car_sensors
+from .data.car_night_plan import PwMngtCarNightPlanSensor
 from .data.charger_command import ChargerCommandController, PwMngtChargerCommandSensor
 from .data.power_budget import PwMngtPowerBudgetSensor
 from .data.charger_data import ChargerTracker, charger_data_entities
@@ -312,6 +313,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         # see data/charger_data.py.
         sensors.extend(charger_data_entities(entry, charger, trackers[charger["id"]]))
         sensors.append(PwMngtChargerCommandSensor(entry, charger, charger_command))
+        # Issue #198: when the car should charge tonight -- only shown.
+        sensors.append(PwMngtCarNightPlanSensor(entry, charger, charger_command))
         for description in PwM_CHARGER_SENSORS:
             sensors.append(PwMngtChargerSensor(description, entry, charger))
     if chargers:
