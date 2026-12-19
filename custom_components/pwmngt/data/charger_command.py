@@ -140,8 +140,10 @@ from .power_budget import (
     CarWish,
     HousePhaseLearner,
     amps_per_phase,
+    estimated_draw_a,
     get_budget,
     phase_name,
+    report_is_stale,
     signal_power_budget,
 )
 from .charger_data import (
@@ -353,6 +355,7 @@ _DEFER_HOURS = 4
 _CHARGE_ALWAYS = "Charge always"
 _BUFFER_NOT_INSTALLED = "Not installed"
 _EASEE = "Easee"
+_WALLBOX = "Wallbox"
 _ACTIVE_STATES = (STATE_ACTIVE_SOLAR, STATE_ACTIVE_MANUAL)
 _IDLE_STATES = (STATE_INACTIVE, STATE_PAUSED)
 _PRIORITY_FREE_STATES = (STATE_NO_CAR, STATE_PAUSED, STATE_INACTIVE)
@@ -1917,15 +1920,29 @@ class ChargerCommandController:
                 # Issue #202: no room next to the operator's charge.
                 continue
             phases = calc_phases(charger, control)
-            drawing = charger.state in _ACTIVE_STATES and (charger.power_w or 0) > 0
             data = self.trackers[cid].data
+            house_phase = self.learners[cid].for_charge(data.phase_currents) if phases == 1 else None
+            drawing = charger.state in _ACTIVE_STATES and (charger.power_w or 0) > 0
+            current_a = (charger.power_w or 0) / (VOLTAGE * phases) if drawing else 0.0
+            if (
+                running
+                and charger.charger_type == _WALLBOX
+                and charger.current_a
+                and all(load is not None for load in loads)
+                and report_is_stale(data.power_at, data.current_at)
+            ):
+                # Issue #212: else the car's own current counts as the
+                # house's, and its charge goes up and down at every check.
+                current_a = estimated_draw_a(
+                    charger.current_a, loads, shared.battery_grid_w, phases, house_phase
+                )
             cars.append(
                 CarWish(
                     charger_id=cid,
                     want_a=charger.manual_max_a if combined_a is None else min(charger.manual_max_a, combined_a),
-                    current_a=(charger.power_w or 0) / (VOLTAGE * phases) if drawing else 0.0,
+                    current_a=current_a,
                     phases=phases,
-                    house_phase=self.learners[cid].for_charge(data.phase_currents) if phases == 1 else None,
+                    house_phase=house_phase,
                 )
             )
         budget.cars = cars

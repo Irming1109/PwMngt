@@ -372,6 +372,11 @@ class ChargerData:
     state: str | None = None
     power_w: float | None = None
     current_a: float | None = None
+    # Issue #212: when the power and the set current last changed. Not
+    # when they were last reported: the Wallbox integration writes the same
+    # old value again on every poll.
+    power_at: datetime | None = None
+    current_at: datetime | None = None
     km: int | None = None
     remaining: int | None = None
     session_kwh: float | None = None
@@ -472,11 +477,13 @@ class ChargerTracker:
         status_state = hass.states.get(ids.get(CHARGER_ROLE_STATUS, ""))
         status = status_state.state if status_state is not None else None
         enabled_state = hass.states.get(ids.get(CHARGER_ROLE_ENABLED, ""))
-        power_w = _power_w(hass.states.get(ids.get(CHARGER_ROLE_POWER, "")))
+        power_state = hass.states.get(ids.get(CHARGER_ROLE_POWER, ""))
+        power_w = _power_w(power_state)
         if power_w is None and CHARGER_ROLE_POWER not in ids:
             # Charger type "Other" (issue #89): the meter's own power sensor.
             power_w = _power_w(_other_power_state(hass, self.entry, self.charger_id))
-        current_a = read_float_state(hass.states.get(ids.get(CHARGER_ROLE_SET_CURRENT, "")))
+        current_state = hass.states.get(ids.get(CHARGER_ROLE_SET_CURRENT, ""))
+        current_a = read_float_state(current_state)
         if current_a is not None:
             # Easee's set current is the circuit's dynamic limit, which
             # Node-RED sets; left alone it is the circuit's own limit (40 A),
@@ -502,6 +509,8 @@ class ChargerTracker:
         )
         data.power_w = power_w
         data.current_a = current_a
+        data.power_at = power_state.last_changed if power_state is not None else None
+        data.current_at = current_state.last_changed if current_state is not None else None
 
         energy = _energy_kwh(hass.states.get(ids.get(CHARGER_ROLE_SESSION_ENERGY, "")))
         if energy is not None:

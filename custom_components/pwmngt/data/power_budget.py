@@ -65,6 +65,11 @@ LEVEL_HOLD = timedelta(minutes=5)
 # automatic charge renews it every hour, a manual charge every 30 s.
 BATTERY_WISH_FOR = timedelta(minutes=65)
 
+# Issue #212: a power report counts only when it came at least this long
+# after the charger's current was changed -- the car needs a moment to
+# follow, so an earlier one may still show the old draw.
+REPORT_SETTLE = timedelta(seconds=30)
+
 STATE_IDLE = "idle"
 STATE_BATTERY = "battery"
 STATE_CARS = "cars"
@@ -92,6 +97,33 @@ _LEARN_AFTER = 3
 def amps_per_phase(power_w: float) -> float:
     """Amps per phase for a power spread over three phases at 230 V."""
     return power_w / 3 / VOLTAGE
+
+
+def report_is_stale(power_at: datetime | None, set_at: datetime | None) -> bool:
+    """Issue #212: whether the charger's power is from before its current
+    was last changed. A Wallbox's cloud can leave the power (and "Paused",
+    0 W) standing for an hour while the car charges."""
+    if set_at is None:
+        return False
+    return power_at is None or power_at < set_at + REPORT_SETTLE
+
+
+def estimated_draw_a(
+    set_a: float, loads: tuple[float, ...], battery_w: float, phases: int, house_phase: int | None
+) -> float:
+    """Issue #212: what a car draws when its charger's power is stale: the
+    current the charger is set to, but never more than the phases carry
+    besides the battery's grid charge -- so a car that isn't charging yet
+    isn't counted with more than what is measured. The phase of a 1-phase
+    car that isn't learned yet is taken as the most loaded one."""
+    carried = [load - amps_per_phase(battery_w) for load in loads]
+    if phases >= 2:
+        most = min(carried)
+    elif house_phase is not None:
+        most = carried[house_phase]
+    else:
+        most = max(carried)
+    return max(min(set_a, most), 0.0)
 
 
 def phase_name(index: int | None) -> str | None:
