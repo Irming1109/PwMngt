@@ -6210,6 +6210,8 @@ const PWM_EV_TEXTS = {
     dailyNotTonight: (limit) => `No daily charge tonight (weekdays only) – daily charge: ${limit}`,
     dailyCarFull: (limit, skipped) => `The car is full – daily charge: ${limit}${skipped ? " (not tonight)" : ""}`,
     fullLower: "full",
+    // Read with "weekdays only" in dailyNotTonight.
+    dailyPeriods: { weekdays: "weekdays", every_day: "every day" },
     dailyNone: (none) => `Daily charge: ${none}`,
     noneLower: "none",
     monitoredOnly: "The charger is only monitored – PwMngt cannot control it",
@@ -6351,6 +6353,7 @@ const PWM_EV_TEXTS = {
     dailyNotTonight: (limit) => `Efterfyldes ikke i nat (kun hverdage) – daglig opladning: ${limit}`,
     dailyCarFull: (limit, skipped) => `Bilen er fuld – daglig opladning: ${limit}${skipped ? " (ikke i nat)" : ""}`,
     fullLower: "fuld",
+    dailyPeriods: { weekdays: "hverdage", every_day: "alle dage" },
     dailyNone: (none) => `Daglig opladning: ${none}`,
     noneLower: "ingen",
     monitoredOnly: "Laderen overvåges kun – PwMngt kan ikke styre den",
@@ -6734,9 +6737,10 @@ class PwMEvCard extends HTMLElement {
       && (this._state("skip") || {}).state !== "on";
   }
 
-  _dailyEntityId() {
+  /** One of the car's own selects (select.py's CAR_SELECTS). */
+  _carSelectId(key) {
     const device = this._carDevice();
-    return device ? pwmFindEntityId(this._hass, device, "select", "daily_charge_limit") : undefined;
+    return device ? pwmFindEntityId(this._hass, device, "select", key) : undefined;
   }
 
   _update() {
@@ -7495,7 +7499,12 @@ class PwMEvCard extends HTMLElement {
     const daily = this._dailyLimit();
     const skip = this._state("skip");
     if (!daily || !skip) return null;
-    const dailyId = this._dailyEntityId();
+    const dailyId = this._carSelectId("daily_charge_limit");
+    // The nights it runs: a link to "Charge period" (Claus 2026-12-19).
+    const periodId = this._carSelectId("charge_period");
+    const period = periodId && this._hass.states[periodId]
+      ? t.dailyPeriods[this._hass.states[periodId].state]
+      : undefined;
     // No daily charge: the word "none" opens the setting to choose one.
     if (daily === PWM_EV_DAILY_NONE) {
       const note = this._div("daily-note", t.dailyNone(t.noneLower));
@@ -7515,14 +7524,19 @@ class PwMEvCard extends HTMLElement {
     const target = daily === PWM_EV_DAILY_FULL ? t.fullLower : t.km(daily);
     if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return line(t.dailyCarFull)(target);
     // "Charge period" leaves the coming night out: nothing to skip.
-    if (this._commandAttr("daily_tonight") === false) return line(t.dailyNotTonight)(target);
+    if (this._commandAttr("daily_tonight") === false) {
+      const note = line(t.dailyNotTonight)(target);
+      pwmLinkText(this, note, t.dailyPeriods.weekdays, periodId, "text-link");
+      return note;
+    }
     // A switch for tonight, with the limit on its own line: "... (80 km) -
     // tap to change" read as if the km were what a tap changes (Claus
     // 2026-12-19). The km open "Daily charge limit" (like the battery
     // card's price, #143) -- the rest of the row is the switch.
     const text = this._div("text", "");
-    const sub = this._div("sub", t.dailyTarget(target));
+    const sub = this._div("sub", period ? `${t.dailyTarget(target)} · ${period}` : t.dailyTarget(target));
     pwmLinkText(this, sub, target, dailyId, "text-link", true);
+    if (period) pwmLinkText(this, sub, period, periodId, "text-link", true);
     text.append(this._div("", skipped ? t.dailyOff : t.dailyOn), sub);
     const button = this._button(text,
       () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
