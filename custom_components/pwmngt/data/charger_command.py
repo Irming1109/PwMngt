@@ -558,6 +558,15 @@ def calc_phases(charger: ChargerInputs, control: ChargerControl) -> int:
     )
 
 
+def phase_ceiling(charger: ChargerInputs, control: ChargerControl) -> int | None:
+    """The most phases the car can charge on: found this session, else
+    remembered on the car -- a car known to use 1 phase isn't tried on 3
+    at every plug-in (Claus 2026-12-19). None: not known."""
+    if charger.session_phases == 3:
+        return 3
+    return control.car_phases or charger.car_phases_known
+
+
 def phases_to_remember(charger: ChargerInputs, control: ChargerControl) -> int | None:
     """Issue #206: the phases this session has shown the car can charge on
     -- None while that isn't certain. Charging on 1 phase says nothing on
@@ -910,7 +919,8 @@ def after_request(
         return 0, REASON_PV_SHARE_LOW if buffer_ok(shared) else REASON_BUFFER_LOW
     if request == CHARGER_MAX_CURRENT_A + 1:
         locked = control.phase_lock_until is not None and now < control.phase_lock_until
-        ceiling_reached = control.car_phases is not None and control.car_phases <= phases
+        ceiling = phase_ceiling(charger, control)
+        ceiling_reached = ceiling is not None and ceiling <= phases
         if (
             phases == 1
             and control.phases != 3
@@ -1087,9 +1097,15 @@ def fuse_room(
 def order_request(charger: ChargerInputs, control: ChargerControl, shared: SharedInputs) -> int:
     """A charge the user ordered: "Charger max load", within the fuse --
     17 (3 phases) first when the car charges on 1 phase and the charger
-    may switch (Node-RED's manual branch)."""
+    may switch (Node-RED's manual branch). A car that only uses 1 phase
+    gets the fuse's and the budget's limit like any other charge."""
     phases = calc_phases(charger, control)
-    if can_switch_phases(charger) and phases == 1 and control.phases != 3:
+    if (
+        can_switch_phases(charger)
+        and phases == 1
+        and control.phases != 3
+        and phase_ceiling(charger, control) != 1
+    ):
         return CHARGER_MAX_CURRENT_A + 1
     limited = fuse_limit(
         charger.manual_max_a, charger.current_a or 0, shared, house_phases=_budget_phases(charger, control, shared)
@@ -1668,7 +1684,8 @@ def _check_phase_attempts(
     """Issue #193: 3 phases ordered, but the car draws fewer after
     PHASE_RETRY_AFTER: a car that drew more earlier this session failed
     to switch -- try again; else up to PHASE_MAX_ATTEMPTS tries, then the
-    measured phases are the car's ceiling for the session."""
+    measured phases are the car's ceiling for the session -- at once when
+    that is what the car is remembered to use."""
     if (
         control.phases != 3
         or control.phase_attempt_at is None
@@ -1678,7 +1695,10 @@ def _check_phase_attempts(
     ):
         return
     measured = charger.measured_phases
-    if (charger.session_phases or 0) > measured or control.phase_attempts < PHASE_MAX_ATTEMPTS:
+    as_remembered = measured == charger.car_phases_known
+    if (charger.session_phases or 0) > measured or (
+        control.phase_attempts < PHASE_MAX_ATTEMPTS and not as_remembered
+    ):
         log(cid, f"phase switch to 3 failed ({measured} phase(s)), trying again")
         _order_phases(cid, control, 3, now, log, REASON_PHASE_RETRY)
         if (charger.session_phases or 0) <= measured:
@@ -1731,6 +1751,8 @@ class ChargerCommandController:
         # Issue #206: the car at each charger.
         self.cars: CarSessions = get_car_sessions(entry.entry_id)
         self._cars_told: object = None
+        # The car and its remembered phases at the previous run.
+        self._known_phases: dict[str, list] = {}
 
     @callback
     def async_register(self, charger_id: str, name: str, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -1776,6 +1798,8 @@ class ChargerCommandController:
         if charger_id in self.learners:
             self.learners[charger_id].restore(data.get("house_phase_learning"))
         self.cars.sessions[charger_id] = session_from_dict(data.get("car_session"))
+        if isinstance(data.get("known_phases"), list):
+            self._known_phases[charger_id] = data["known_phases"]
 
     def stored_data(self, charger_id: str) -> dict:
         until = self.deferred_until.get(charger_id)
@@ -1784,6 +1808,7 @@ class ChargerCommandController:
             "deferred_until": until.isoformat() if until else None,
             "house_phase_learning": self.learners[charger_id].as_dict() if charger_id in self.learners else None,
             "car_session": session_to_dict(self.cars.session(charger_id)),
+            "known_phases": self._known_phases.get(charger_id),
         }
 
     async def _async_setting_changed(self) -> None:
@@ -1835,6 +1860,7 @@ class ChargerCommandController:
         self._update_deferrals(shared.now)
         await self._async_update_cars(shared.now)
         chargers = {c["id"]: self._charger_inputs(c["id"]) for c in self._chargers}
+        self._take_changed_phases()
         await self._async_end_deferrals(shared.now)
         await self._async_end_skip_tonight(shared.now)
         loads = self._raw_fuse_loads()
@@ -1893,6 +1919,21 @@ class ChargerCommandController:
             self._cars_told = told
             async_dispatcher_send(self.hass, signal_cars(self.entry.entry_id))
 
+    def _take_changed_phases(self) -> None:
+        """The car's phases were changed in its dialog: what was found this
+        session no longer counts, or it would be written right back."""
+        for charger_id, control in self.controls.items():
+            car = self.cars.current_car(self.entry, charger_id)
+            known = [car.car_id, car.phases] if car else None
+            before = self._known_phases.get(charger_id)
+            if known and before and before[0] == known[0] and before != known:
+                control.car_phases = None
+                control.phase_attempts = 0
+            if known:
+                self._known_phases[charger_id] = known
+            else:
+                self._known_phases.pop(charger_id, None)
+
     def _remember_phases(self, chargers: dict[str, ChargerInputs]) -> None:
         """Issue #206: the car's phases, kept on the car."""
         for charger_id, charger in chargers.items():
@@ -1900,6 +1941,7 @@ class ChargerCommandController:
             phases = phases_to_remember(charger, self.controls[charger_id])
             if car is not None and phases is not None and phases != car.phases:
                 async_update_car(self.hass, self.entry, car.car_id, {CAR_PHASES: phases})
+                self._known_phases[charger_id] = [car.car_id, phases]
 
     def _learn_house_phases(self, now: datetime, loads: tuple[float | None, float | None, float | None]) -> None:
         """Issue #196: one sample per charger for learning its house phase."""

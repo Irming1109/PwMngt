@@ -668,8 +668,11 @@ CAR_REFRESH_ENTITY = "refresh_entity"
 # Issue #211: the car's own efficiency sensor -- PwMngt then keeps
 # CAR_KM_PER_KWH from it.
 CAR_EFFICIENCY_ENTITY = "efficiency_entity"
-# Measured by PwMngt, not a field in the dialog.
+# Measured by PwMngt; the dialog shows it and can correct it.
 CAR_PHASES = "phases"
+# The dialog's choices for it: PwMngt finds them, or set by hand.
+CAR_PHASES_AUTO = "auto"
+CAR_PHASES_OPTIONS = [CAR_PHASES_AUTO, "1", "2", "3"]
 # "Daily charge limit": km, or one of these two.
 CAR_DAILY_NONE = "none"
 CAR_DAILY_FULL = "full"

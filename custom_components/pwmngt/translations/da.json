@@ -327,6 +327,7 @@
             "km_per_kwh": "Km pr. kWh",
             "daily_charge_limit": "Dagligt mål",
             "charge_period": "Daglig opladning på",
+            "phases": "Faser",
             "standard_chargers": "Standardbil på",
             "soc_entity": "Batteriprocent (valgfri)",
             "range_entity": "Rækkevidde (valgfri)",
@@ -337,6 +338,7 @@
           "data_description": {
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
             "daily_charge_limit": "Km, der lades pr. tilslutning mellem kl. 00 og 06, uanset bilens rækkevidde. Det, laderen allerede har leveret, trækkes fra.",
+            "phases": "De faser, bilen lader på. PwMngt finder dem selv og viser dem her. Sæt feltet til \"Find selv\", hvis tallet er forkert.",
             "standard_chargers": "PwMngt går ud fra, at det er denne bil, der sættes til på disse ladere. En anden bil vælges på ladekortet.",
             "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
@@ -354,6 +356,7 @@
             "km_per_kwh": "Km pr. kWh",
             "daily_charge_limit": "Dagligt mål",
             "charge_period": "Daglig opladning på",
+            "phases": "Faser",
             "standard_chargers": "Standardbil på",
             "soc_entity": "Batteriprocent (valgfri)",
             "range_entity": "Rækkevidde (valgfri)",
@@ -364,6 +367,7 @@
           "data_description": {
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
             "daily_charge_limit": "Km, der lades pr. tilslutning mellem kl. 00 og 06, uanset bilens rækkevidde. Det, laderen allerede har leveret, trækkes fra.",
+            "phases": "De faser, bilen lader på. PwMngt finder dem selv og viser dem her. Sæt feltet til \"Find selv\", hvis tallet er forkert.",
             "standard_chargers": "PwMngt går ud fra, at det er denne bil, der sættes til på disse ladere. En anden bil vælges på ladekortet.",
             "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
@@ -1010,6 +1014,14 @@
         "battery_charging_export_today": "Batteriladning solgt i dag",
         "battery_charging_export_month": "Batteriladning solgt denne måned",
         "battery_charging_export_year": "Batteriladning solgt i år"
+      }
+    },
+    "car_phases": {
+      "options": {
+        "auto": "Find selv",
+        "1": "1 fase",
+        "2": "2 faser",
+        "3": "3 faser"
       }
     },
     "car_daily_limit": {

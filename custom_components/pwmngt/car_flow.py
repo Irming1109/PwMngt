@@ -25,6 +25,9 @@ from .const import (
     CAR_NAME,
     CAR_PERIOD_WEEKDAYS,
     CAR_PERIODS,
+    CAR_PHASES,
+    CAR_PHASES_AUTO,
+    CAR_PHASES_OPTIONS,
     CAR_RANGE_ENTITY,
     CAR_REFRESH_ENTITY,
     CAR_SOC_ENTITY,
@@ -95,6 +98,8 @@ def car_schema(charger_options: list[selector.SelectOptionDict], km_from_car: bo
             **fields,
             vol.Required(CAR_DAILY_LIMIT, default=CAR_DAILY_NONE): _choice(CAR_DAILY_LIMITS, "car_daily_limit"),
             vol.Required(CAR_CHARGE_PERIOD, default=CAR_PERIOD_WEEKDAYS): _choice(CAR_PERIODS, "car_charge_period"),
+            # What PwMngt has found; a wrong one can be put right here.
+            vol.Required(CAR_PHASES, default=CAR_PHASES_AUTO): _choice(CAR_PHASES_OPTIONS, "car_phases"),
             vol.Optional(CAR_STANDARD_CHARGERS, default=[]): selector.SelectSelector(
                 selector.SelectSelectorConfig(
                     options=charger_options, multiple=True, mode=selector.SelectSelectorMode.LIST
@@ -151,6 +156,8 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
         name = data.pop(CAR_NAME).strip()
         for key in _OPTIONAL_ENTITIES:
             data[key] = data.get(key) or None
+        if CAR_PHASES in data:
+            data[CAR_PHASES] = None if data[CAR_PHASES] == CAR_PHASES_AUTO else int(data[CAR_PHASES])
         data[CAR_STANDARD_CHARGERS] = sorted(data.get(CAR_STANDARD_CHARGERS) or [])
         # Issue #211: the sensor's value at once, when it has one -- else
         # the typed km/kWh (or the last one) until it reports.
@@ -188,6 +195,9 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
             if not errors:
                 title, data = self._take(user_input, subentry.subentry_id)
                 return self.async_update_and_abort(entry, subentry, title=title, data_updates=data)
-        return self._form(
-            "reconfigure", user_input or {**subentry.data, CAR_NAME: subentry.title}, errors, km_from_car
-        )
+        saved = {
+            **subentry.data,
+            CAR_NAME: subentry.title,
+            CAR_PHASES: str(subentry.data.get(CAR_PHASES) or CAR_PHASES_AUTO),
+        }
+        return self._form("reconfigure", user_input or saved, errors, km_from_car)
