@@ -336,7 +336,7 @@
           },
           "data_description": {
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
-            "daily_charge_limit": "Km, som bilen fyldes op til hver nat mellem kl. 00 og 06.",
+            "daily_charge_limit": "Km, der lades pr. tilslutning mellem kl. 00 og 06, uanset bilens rækkevidde. Det, laderen allerede har leveret, trækkes fra.",
             "standard_chargers": "PwMngt går ud fra, at det er denne bil, der sættes til på disse ladere. En anden bil vælges på ladekortet.",
             "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
@@ -363,7 +363,7 @@
           },
           "data_description": {
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
-            "daily_charge_limit": "Km, som bilen fyldes op til hver nat mellem kl. 00 og 06.",
+            "daily_charge_limit": "Km, der lades pr. tilslutning mellem kl. 00 og 06, uanset bilens rækkevidde. Det, laderen allerede har leveret, trækkes fra.",
             "standard_chargers": "PwMngt går ud fra, at det er denne bil, der sættes til på disse ladere. En anden bil vælges på ladekortet.",
             "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",

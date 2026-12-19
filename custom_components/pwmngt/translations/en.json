@@ -336,7 +336,7 @@
           },
           "data_description": {
             "charge_limit": "The percent the car itself stops at. 100 % unless you have set a limit in the car.",
-            "daily_charge_limit": "Km the car is topped up to every night between 00 and 06.",
+            "daily_charge_limit": "Km charged per plug-in between 00 and 06, whatever the car's range is. What the charger has already delivered is subtracted.",
             "standard_chargers": "PwMngt takes this car to be the one plugged in to these chargers. Another car is picked on the charger card.",
             "soc_entity": "The car's own sensor for the battery in percent. With this or the range, PwMngt knows how much is on the car.",
             "range_entity": "The car's own sensor for the range. Percent is used when both are filled in.",
@@ -363,7 +363,7 @@
           },
           "data_description": {
             "charge_limit": "The percent the car itself stops at. 100 % unless you have set a limit in the car.",
-            "daily_charge_limit": "Km the car is topped up to every night between 00 and 06.",
+            "daily_charge_limit": "Km charged per plug-in between 00 and 06, whatever the car's range is. What the charger has already delivered is subtracted.",
             "standard_chargers": "PwMngt takes this car to be the one plugged in to these chargers. Another car is picked on the charger card.",
             "soc_entity": "The car's own sensor for the battery in percent. With this or the range, PwMngt knows how much is on the car.",
             "range_entity": "The car's own sensor for the range. Percent is used when both are filled in.",
