@@ -6819,7 +6819,7 @@ class PwMEvCard extends HTMLElement {
     }
     // Charger type "Other" (#89): only its meter's power is known -- no
     // state, km or orders, and PwMngt can never control it.
-    if ((this._state("type") || {}).state === PWM_EV_TYPE_OTHER) {
+    if (this._monitoredOnly()) {
       content.append(this._gauge(t), this._div("reason", t.monitoredOnly), this._links(t));
       return;
     }
@@ -6898,8 +6898,9 @@ class PwMEvCard extends HTMLElement {
     if (charging && Number.isFinite(current)) details.push(`${Math.round(current)} A`);
     if (charging && phases > 0) details.push(t.phases(phases));
     // The car plugged in and its km per kWh (#206); with no car, the
-    // charger -- no car is shown then (Claus 2026-12-19).
-    const car = this._noCar() ? undefined : this._state("car");
+    // charger -- no car is shown then (Claus 2026-12-19). Nor for a charger
+    // that is only measured: PwMngt can't tell if a car is plugged in.
+    const car = this._noCar() || this._monitoredOnly() ? undefined : this._state("car");
     const chargerName = this._config.name || t.title(String(this._config.charger).replace("charger", ""));
     const name = car && car.state && car.state !== "unknown" && car.state !== "unavailable"
       ? (car.state === PWM_EV_GUEST ? t.carGuest : car.state)
@@ -7175,6 +7176,11 @@ class PwMEvCard extends HTMLElement {
     // A limited current shows on the order, without opening the panel.
     const maxLoad = this._maxLoad();
     return Number.isFinite(maxLoad) && maxLoad < PWM_EV_MAX_A ? `${text} · ${t.maxAmps(maxLoad)}` : text;
+  }
+
+  /** Charger type "Other" (#89): only its meter's power is known. */
+  _monitoredOnly() {
+    return (this._state("type") || {}).state === PWM_EV_TYPE_OTHER;
   }
 
   /** No car plugged in: "Charge now" is then an order that waits for one
