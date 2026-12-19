@@ -384,6 +384,7 @@ class PwMngtSolarDataCoordinator(DataUpdateCoordinator[dict[str, float | None]])
         self._tomorrow_entity_id = entity_map.get(ENTITY_KEY_PV_FORECAST_TOMORROW) or None
         self._unsubscribers: list = []
         self._battery_selects_unsub = None
+        self._startup_unsub = None
         self.data = {}
         self._pv_total_entity_id: str | None = None
         self._pv_shift_state = PvShiftState()
@@ -429,10 +430,11 @@ class PwMngtSolarDataCoordinator(DataUpdateCoordinator[dict[str, float | None]])
                 event.async_call_later(self.hass, _STARTUP_DELAY_SECONDS, self._handle_startup)
             )
         else:
-            self._unsubscribers.append(
-                self.hass.bus.async_listen_once(
-                    EVENT_HOMEASSISTANT_STARTED, self._handle_startup
-                )
+            # A listen_once listener removes itself when it fires, and
+            # removing it again on unload makes Home Assistant log an error
+            # -- so it is only removed while still waiting.
+            self._startup_unsub = self.hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STARTED, self._handle_startup
             )
         self._unsubscribers.append(
             event.async_track_time_interval(
@@ -443,19 +445,18 @@ class PwMngtSolarDataCoordinator(DataUpdateCoordinator[dict[str, float | None]])
     @callback
     def async_stop(self) -> None:
         for unsub in self._unsubscribers:
-            try:
-                unsub()
-            except ValueError:
-                # A listen_once listener that already fired can't be
-                # removed again.
-                pass
+            unsub()
         self._unsubscribers.clear()
+        if self._startup_unsub is not None:
+            self._startup_unsub()
+            self._startup_unsub = None
         if self._battery_selects_unsub is not None:
             self._battery_selects_unsub()
             self._battery_selects_unsub = None
 
     @callback
     def _handle_startup(self, _event_or_time=None) -> None:
+        self._startup_unsub = None
         # Battery size and Battery minimum SoC both change the target.
         battery_select_ids = [
             entity_id
