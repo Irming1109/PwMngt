@@ -231,6 +231,7 @@ from ..const import (
 from ..devices import pv_device_info
 from ..helpers.entity_registry_helper import find_entity_by_name
 from ..helpers.state_helper import read_float_state
+from ..helpers.time_average_helper import TimeAverage
 from ..properties import charger_properties, pv_properties
 from ..select import signal_set_battery_command
 
@@ -377,6 +378,12 @@ _TENANTS_START_SECONDS = 120
 _TENANTS_STOP_W = 150.0
 _TENANTS_STOP_SECONDS = 15 * 60
 _TENANTS_FLOOR_HYSTERESIS = 2.0
+# Issue #213: the cover goes by the average of the main meter, the tenants
+# and the house over this long -- one run's interval. A load switching on
+# and off about once a minute (an oven, a hob) otherwise hits the runs at
+# the same point of its cycle every time: on 2026-12-19 the main meter read
+# 0 W at every run and bought 2 kW in between.
+_TENANTS_AVERAGE_SECONDS = 60
 # Issue #187: the evening hours the battery always covers (#50) -- the
 # house's floor while "Prioritize tenants" covers them on a day without
 # a grid charged plan.
@@ -604,10 +611,13 @@ class BatteryHoldInputs:
     # Issue #187: "Cover tenants from battery" (pv_properties.
     # tenants_cover_on()), the tenants' power (W, Tenants power) and the
     # house's floor (SoC %, tenants_house_floor()) -- the battery covers
-    # the tenants only above it.
+    # the tenants only above it. Issue #213: the tenants', the main meter's
+    # and the house's power are averages over _TENANTS_AVERAGE_SECONDS.
     tenants_cover: bool = False
     tenants_power: float | None = None
     tenants_floor: float | None = None
+    main_meter_average: float | None = None
+    house_average: float | None = None
 
 
 @dataclass
@@ -857,14 +867,16 @@ def _tenants_target(st: BatteryHoldState, inputs: BatteryHoldInputs, starting: b
     """Issue #187: the power (W) that brings the main meter to 0 W -- the
     house and the tenants -- like #171's _zero_export_target(): the power
     last written plus the main meter's power once that write has settled.
-    Between 0 and the house plus the tenants plus a margin."""
-    house_power = inputs.house_power or 0.0
+    Between 0 and the house plus the tenants plus a margin. All of them
+    averages (issue #213): a load that switches on and off is covered by
+    its average, so the main meter buys and sells around 0 W."""
+    house_power = inputs.house_average or 0.0
     cap = house_power + max(inputs.tenants_power or 0.0, 0.0) + _TENANTS_CAP_MARGIN_W
     if starting or st.power_w is None:
         return max(0.0, cap - _TENANTS_CAP_MARGIN_W)
     target = st.power_w
     if inputs.now - st.last_write >= _BLOCK_SETTLE_SECONDS:
-        target += inputs.main_meter_power or 0.0
+        target += inputs.main_meter_average or 0.0
     target = min(max(target, 0.0), cap)
     if (inputs.soc or 0.0) >= _FULL_SOC:
         # A full battery can't take the PV surplus: export it, as the
@@ -882,13 +894,15 @@ def _tenants_wanted(
     write -- so it starts at once when the tenants use above
     _TENANTS_START_W, instead of the hold letting go first and waiting
     _MIN_SWITCH_SECONDS to start again (Claus 2026-12-11: the day hold let
-    go at 17:00 and the tenants waited until 17:10, at two writes)."""
+    go at 17:00 and the tenants waited until 17:10, at two writes). The
+    averages matter here too (issue #213): the two meters behind Tenants
+    power report at different moments, so a single reading dips below 0."""
     now = inputs.now
     usable = (
         inputs.tenants_cover
         and inputs.tenants_power is not None
         and inputs.tenants_floor is not None
-        and inputs.main_meter_power is not None
+        and inputs.main_meter_average is not None
         and not inputs.car_charging
     )
     if not usable:
@@ -898,7 +912,7 @@ def _tenants_wanted(
     tenants_power = inputs.tenants_power
     # Starting needs the main meter to buy as well -- tenants covered by
     # the PV surplus already need nothing from the battery.
-    if min(tenants_power, inputs.main_meter_power) >= _TENANTS_START_W:
+    if min(tenants_power, inputs.main_meter_average) >= _TENANTS_START_W:
         st.tenants_high_start = st.tenants_high_start or now
     else:
         st.tenants_high_start = 0.0
@@ -1299,6 +1313,10 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             hass, GROWATT_MODBUS_PLATFORM, GROWATT_MODBUS_HOUSE_CONSUMPTION
         )
         self._house_readings: deque[float] = deque(maxlen=_HOUSE_MEDIAN_READINGS)
+        # Issue #213: what the tenants' cover goes by.
+        self._house_average = TimeAverage(_TENANTS_AVERAGE_SECONDS)
+        self._main_meter_average = TimeAverage(_TENANTS_AVERAGE_SECONDS)
+        self._tenants_average = TimeAverage(_TENANTS_AVERAGE_SECONDS)
 
     @property
     def extra_restore_state_data(self) -> PwMngtBatteryHoldStoredData:
@@ -1343,7 +1361,27 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
                     self.hass, [self._house_entity_id], self._handle_house_changed
                 )
             )
+        # Issue #213: collect the main meter's and the tenants' readings for
+        # their averages -- no run of its own either.
+        if self._main_meter_entity_id:
+            self.async_on_remove(
+                event.async_track_state_change_event(
+                    self.hass, [self._main_meter_entity_id], self._handle_main_meter_changed
+                )
+            )
         self._run()
+
+    @callback
+    def _handle_main_meter_changed(self, _event) -> None:
+        self._add_tenants_readings()
+
+    def _add_tenants_readings(self) -> None:
+        """Tenants power follows the main meter, so both are read here."""
+        now = dt_util.utcnow().timestamp()
+        self._main_meter_average.add(now, self._read_main_meter_power())
+        self._tenants_average.add(
+            now, self._read(pv_properties.tenants_power_entity_id(self.hass, self._entry))
+        )
 
     @callback
     def _handle_house_changed(self, _event) -> None:
@@ -1353,6 +1391,7 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
         value = self._read(self._house_entity_id)
         if value is not None:
             self._house_readings.append(value)
+            self._house_average.add(dt_util.utcnow().timestamp(), value)
 
     def _house_power(self) -> float | None:
         """Issue #42: the median of the last House Consumption readings,
@@ -1444,10 +1483,16 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             self._read(pv_properties.battery_size_entity_id(self.hass, self._entry)) or 0.0,
             pv_properties.battery_factor(self.hass, self._entry),
         )
+        # The latest readings too, so a sensor that has gone unavailable
+        # stops the cover.
+        self._add_tenants_readings()
+        timestamp = now.timestamp()
         return {
             "tenants_cover": True,
-            "tenants_power": self._read(pv_properties.tenants_power_entity_id(self.hass, self._entry)),
+            "tenants_power": self._tenants_average.average(timestamp),
             "tenants_floor": floor,
+            "main_meter_average": self._main_meter_average.average(timestamp),
+            "house_average": self._house_average.average(timestamp),
         }
 
     def _house_hourly_kwh(self) -> dict[int, float] | None:
