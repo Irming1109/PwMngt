@@ -913,6 +913,8 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
             "standard_car": standard.name if standard else None,
             "cars": len(cars(self._entry)),
             "km_per_kwh": car.km_per_kwh if car else DEFAULT_KM_PER_KWH,
+            # Issue #211: from the car's own efficiency sensor.
+            "km_per_kwh_from_car": bool(car and car.efficiency_entity),
             "daily_charge_limit": car.daily_limit if car else None,
             "intelligent": car.intelligent if car else False,
         }

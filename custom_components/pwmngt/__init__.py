@@ -14,7 +14,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.loader import async_get_integration
 
 from .config_check import async_start_config_check
-from .data.car_data import signal_cars
+from .data.car_data import async_follow_car_efficiency, signal_cars
 from .devices import CHARGERS, async_register_hub_device
 from .helpers.charger_options_helper import async_migrate_charger_options
 from .properties.car_properties import structure as car_structure
@@ -100,6 +100,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.config_entries.async_schedule_reload(entry.entry_id)
 
     _async_listen_for_cars(entry)
+    # Issue #211: a car's km/kWh from its own efficiency sensor.
+    entry.async_on_unload(async_follow_car_efficiency(hass, entry))
 
     _async_check_dependencies(hass)
     # Issue #20: Repairs for fields that point at a missing, long

@@ -6,7 +6,8 @@ on the car's device and each charger's "Standard car" show them and write
 a change back here, so a car that is deleted takes everything with it.
 
 A car's data also holds what PwMngt has measured about it
-(CAR_PHASES). A charger without a car -- none created, or "Guest car" --
+(CAR_PHASES) -- and, with an efficiency sensor chosen (issue #211), its
+km per kWh as the sensor last gave it. A charger without a car -- none created, or "Guest car" --
 is a guest: it charges on sun and when ordered, but has no daily charge.
 """
 
@@ -23,6 +24,7 @@ from ..const import (
     CAR_CHARGE_PERIOD,
     CAR_DAILY_LIMIT,
     CAR_DATA_UPDATED_ENTITY,
+    CAR_EFFICIENCY_ENTITY,
     CAR_KM_PER_KWH,
     CAR_PHASES,
     CAR_PERIOD_WEEKDAYS,
@@ -38,6 +40,30 @@ from ..const import (
 # a kWh: the old charger setting's default.
 DEFAULT_KM_PER_KWH = 5.0
 DEFAULT_CHARGE_LIMIT = 100.0
+
+# Issue #211: a car's efficiency is used between these (the dialog's own
+# limits for km/kWh) ...
+KM_PER_KWH_MIN = 2.0
+KM_PER_KWH_MAX = 12.0
+# ... and its sensor may report it in these units -- to km/kWh.
+_MILE_KM = 1.609344
+EFFICIENCY_UNITS = {
+    "km/kWh": lambda value: value,
+    "kWh/100km": lambda value: 100 / value,
+    "kWh/100 km": lambda value: 100 / value,
+    "Wh/km": lambda value: 1000 / value,
+    "mi/kWh": lambda value: value * _MILE_KM,
+}
+
+
+def km_per_kwh_from(value: float | None, unit: str | None) -> float | None:
+    """A car efficiency sensor's value in km/kWh -- None when it can't be
+    read, has an unknown unit or is outside KM_PER_KWH_MIN/MAX."""
+    convert = EFFICIENCY_UNITS.get(unit or "")
+    if value is None or convert is None or value <= 0:
+        return None
+    km_per_kwh = round(convert(value), 1)
+    return km_per_kwh if KM_PER_KWH_MIN <= km_per_kwh <= KM_PER_KWH_MAX else None
 
 
 @dataclass(frozen=True)
@@ -56,6 +82,7 @@ class Car:
     range_entity: str | None = None
     data_updated_entity: str | None = None
     refresh_entity: str | None = None
+    efficiency_entity: str | None = None
     standard_chargers: tuple[str, ...] = field(default_factory=tuple)
 
     @property
@@ -79,6 +106,7 @@ def car_from_subentry(subentry: ConfigSubentry) -> Car:
         range_entity=data.get(CAR_RANGE_ENTITY) or None,
         data_updated_entity=data.get(CAR_DATA_UPDATED_ENTITY) or None,
         refresh_entity=data.get(CAR_REFRESH_ENTITY) or None,
+        efficiency_entity=data.get(CAR_EFFICIENCY_ENTITY) or None,
         standard_chargers=tuple(data.get(CAR_STANDARD_CHARGERS) or ()),
     )
 
@@ -109,7 +137,9 @@ def standard_car(entry: ConfigEntry, charger_id: str) -> Car | None:
 def structure(entry: ConfigEntry) -> tuple:
     """What decides which devices and entities the cars have -- a change
     needs a reload, any other setting is read live."""
-    return tuple((car.car_id, car.name, car.intelligent) for car in cars(entry))
+    return tuple(
+        (car.car_id, car.name, car.intelligent, car.efficiency_entity) for car in cars(entry)
+    )
 
 
 @callback

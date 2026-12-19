@@ -331,7 +331,8 @@
             "soc_entity": "Batteriprocent (valgfri)",
             "range_entity": "Rækkevidde (valgfri)",
             "data_updated_entity": "Sidst opdateret (valgfri)",
-            "refresh_entity": "Anmod om nye data (valgfri)"
+            "refresh_entity": "Anmod om nye data (valgfri)",
+            "efficiency_entity": "Effektivitet fra bilen (valgfri)"
           },
           "data_description": {
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
@@ -340,7 +341,8 @@
             "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
             "data_updated_entity": "Sensoren med tidspunktet for bilens seneste data.",
-            "refresh_entity": "En knap eller et script, der får bilen til at sende nye data. Bruges højst 3 gange pr. tilslutning, fordi det vækker bilen. Har din integration en handling i stedet, så læg den i et script."
+            "refresh_entity": "En knap eller et script, der får bilen til at sende nye data. Bruges højst 3 gange pr. tilslutning, fordi det vækker bilen. Har din integration en handling i stedet, så læg den i et script.",
+            "efficiency_entity": "Bilens egen effektivitetssensor, som bruges i stedet for km pr. kWh: km/kWh, kWh/100 km, Wh/km eller mi/kWh. Km pr. kWh kan så ikke sættes i hånden."
           }
         },
         "reconfigure": {
@@ -356,7 +358,8 @@
             "soc_entity": "Batteriprocent (valgfri)",
             "range_entity": "Rækkevidde (valgfri)",
             "data_updated_entity": "Sidst opdateret (valgfri)",
-            "refresh_entity": "Anmod om nye data (valgfri)"
+            "refresh_entity": "Anmod om nye data (valgfri)",
+            "efficiency_entity": "Effektivitet fra bilen (valgfri)"
           },
           "data_description": {
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
@@ -365,14 +368,16 @@
             "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
             "data_updated_entity": "Sensoren med tidspunktet for bilens seneste data.",
-            "refresh_entity": "En knap eller et script, der får bilen til at sende nye data. Bruges højst 3 gange pr. tilslutning, fordi det vækker bilen. Har din integration en handling i stedet, så læg den i et script."
+            "refresh_entity": "En knap eller et script, der får bilen til at sende nye data. Bruges højst 3 gange pr. tilslutning, fordi det vækker bilen. Har din integration en handling i stedet, så læg den i et script.",
+            "efficiency_entity": "Bilens egen effektivitetssensor, som bruges i stedet for km pr. kWh: km/kWh, kWh/100 km, Wh/km eller mi/kWh. Km pr. kWh kan så ikke sættes i hånden."
           }
         }
       },
       "error": {
         "car_name_taken": "Der er allerede en bil med det navn.",
         "car_name_invalid": "Vælg et andet navn.",
-        "car_refresh_without_state": "Udfyld også batteriprocent eller rækkevidde, ellers er der intet at spørge efter."
+        "car_refresh_without_state": "Udfyld også batteriprocent eller rækkevidde, ellers er der intet at spørge efter.",
+        "car_efficiency_unit": "Sensoren skal melde km/kWh, kWh/100 km, Wh/km eller mi/kWh."
       },
       "abort": {
         "no_chargers": "Sæt først en lader op: Konfigurer – EV Charging.",

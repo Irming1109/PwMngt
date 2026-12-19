@@ -6116,7 +6116,7 @@ const PWM_EV_TEXTS = {
     carPhases: (n) => `Car: ${n}-phase`,
     phaseAttempts: (n, max) => `Phase attempt ${n}/${max}`,
     kmCharged: (km, kwh) => `${km} km charged${kwh ? ` (${kwh} kWh)` : ""}`,
-    kmPerKwh: (value) => `${value} km/kWh`,
+    kmPerKwh: (value, fromCar) => `${value} km/kWh${fromCar ? " from the car" : ""}`,
     kmRemaining: (km) => `${km} km to go`,
     kmOfOrder: (done, ordered) => `${done} of ${ordered} km`,
     kmBefore: (before, total) => `+${before} km charged before the order · ${total} km in all`,
@@ -6257,7 +6257,7 @@ const PWM_EV_TEXTS = {
     carPhases: (n) => `Bil: ${n}-faset`,
     phaseAttempts: (n, max) => `Faseforsøg ${n}/${max}`,
     kmCharged: (km, kwh) => `${km} km ladet${kwh ? ` (${kwh} kWh)` : ""}`,
-    kmPerKwh: (value) => `${value} km/kWh`,
+    kmPerKwh: (value, fromCar) => `${value} km/kWh${fromCar ? " fra bilen" : ""}`,
     kmRemaining: (km) => `mangler ${km} km`,
     kmOfOrder: (done, ordered) => `${done} af ${ordered} km`,
     kmBefore: (before, total) => `+${before} km ladet før bestillingen · ${total} km i alt`,
@@ -6877,7 +6877,7 @@ class PwMEvCard extends HTMLElement {
       : chargerName;
     const kmPerKwh = car ? Number(this._carAttr("km_per_kwh")) : NaN;
     const efficiency = Number.isFinite(kmPerKwh)
-      ? t.kmPerKwh(kmPerKwh.toLocaleString(pwmLanguage(this._hass)))
+      ? t.kmPerKwh(kmPerKwh.toLocaleString(pwmLanguage(this._hass)), Boolean(this._carAttr("km_per_kwh_from_car")))
       : "";
     const carPage = pwmDevicePath(this._hass, this._carDevice());
     // The phases the car charges on (measured, #192) as L1/L2/L3 in the

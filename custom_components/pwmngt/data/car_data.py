@@ -27,6 +27,7 @@ Rules (Claus 2026-12-18):
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta
 
@@ -35,12 +36,20 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
-from ..const import CAR_GUEST, DOMAIN
+from ..const import CAR_GUEST, CAR_KM_PER_KWH, DOMAIN
 from ..devices import car_device_info
 from ..helpers.state_helper import read_float_state
-from ..properties.car_properties import Car, car_by_id, standard_car
+from ..properties.car_properties import (
+    Car,
+    async_update_car,
+    car_by_id,
+    cars,
+    km_per_kwh_from,
+    standard_car,
+)
 
 REQUEST_EVERY = timedelta(minutes=15)
 REQUESTS_MAX = 3
@@ -298,6 +307,40 @@ class CarSessions:
         state = car_state(car, session, reading, session_kwh)
         self.states[charger_id] = state
         return car if connected and should_request(car, session, state.known, now) else None
+
+
+# Issue #211: a car's km/kWh follows its efficiency sensor in steps of at
+# least this much -- each write is a change of the config entry.
+_EFFICIENCY_STEP = 0.1
+
+
+@callback
+def async_follow_car_efficiency(hass: HomeAssistant, entry: ConfigEntry) -> Callable[[], None]:
+    """Issue #211: keep each car's km/kWh from its own efficiency sensor.
+    Only a valid value is written (km_per_kwh_from()), so a car that is
+    offline keeps its last one. Which cars have a sensor is fixed until
+    the next reload (car_properties.structure() holds it)."""
+    by_entity = {car.efficiency_entity: car.car_id for car in cars(entry) if car.efficiency_entity}
+
+    @callback
+    def _take(entity_id: str) -> None:
+        car = car_by_id(entry, by_entity.get(entity_id))
+        state = hass.states.get(entity_id)
+        if car is None or state is None:
+            return
+        km_per_kwh = km_per_kwh_from(read_float_state(state), state.attributes.get("unit_of_measurement"))
+        if km_per_kwh is not None and abs(km_per_kwh - car.km_per_kwh) >= _EFFICIENCY_STEP - 1e-9:
+            async_update_car(hass, entry, car.car_id, {CAR_KM_PER_KWH: km_per_kwh})
+
+    @callback
+    def _handle(event) -> None:
+        _take(event.data["entity_id"])
+
+    if not by_entity:
+        return lambda: None
+    for entity_id in by_entity:
+        _take(entity_id)
+    return async_track_state_change_event(hass, list(by_entity), _handle)
 
 
 _SESSIONS: dict[str, CarSessions] = {}
