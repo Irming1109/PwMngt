@@ -14,6 +14,8 @@ Rules (Claus 2026-12-17):
   what is left goes to the battery in its steps. When there isn't room for
   both, the cars win and the battery pauses -- the night plan (#157) then
   takes the shortfall in the cheapest free night hours.
+- The battery's level is held for LEVEL_HOLD after it changed, unless a
+  phase is over fuse x 0.95 or a car waits to start.
 - A solar charge isn't part of the budget (it charges on surplus); its
   current stays in the measured loads.
 - Only while "Charger control" is on -- without it PwMngt can't steer the
@@ -53,6 +55,12 @@ LOWEST_LEVEL_FACTOR = 0.95
 STEP_UP_MARGIN_A = 0.5
 VOLTAGE = 230.0
 MIN_CAR_A = 6
+# Issue #196: the battery's level changes at most this often. The house
+# load swings a few amps around the limit, and the battery's own grid
+# charge power reports later than the phases, so without a hold its level
+# flapped 75 <-> 50 every minute. A phase over fuse x 0.95 or a car waiting
+# to start lowers it at once.
+LEVEL_HOLD = timedelta(minutes=5)
 # A battery wish is good for this long without being renewed -- the
 # automatic charge renews it every hour, a manual charge every 30 s.
 BATTERY_WISH_FOR = timedelta(minutes=65)
@@ -128,9 +136,13 @@ class Allocation:
     car_phases: dict[str, tuple[int, ...] | None] = field(default_factory=dict)
     battery_wanted: bool = False
     battery_pct: int | None = None
+    # The level the allocation itself would give, when LEVEL_HOLD kept the
+    # running one instead.
+    battery_held_from: int | None = None
 
     def attributes(self) -> dict:
         return {
+            "battery_held_from": self.battery_held_from,
             "limit_a": round(self.limit_a, 1),
             "headroom_l1": round(self.headroom_a[0], 1),
             "headroom_l2": round(self.headroom_a[1], 1),
@@ -384,10 +396,50 @@ class PowerBudget:
         self.cars: list[CarWish] = []
         self.last: Allocation | None = None
         self._listeners: list[Callable[[], None]] = []
+        # The battery's running level and when it last changed (LEVEL_HOLD).
+        self._level = 0
+        self._level_since: datetime | None = None
 
     def set_battery(self, wish: BatteryWish | None, now: datetime) -> None:
         self._battery = wish
         self._battery_until = now + BATTERY_WISH_FOR if wish is not None else None
+        level = wish.current_pct if wish is not None else 0
+        if level != self._level:
+            self._level = level
+            self._level_since = now
+
+    def _hold_level(
+        self,
+        allocation: Allocation,
+        fuse_a: float,
+        loads: tuple[float, ...],
+        now: datetime,
+    ) -> Allocation:
+        """LEVEL_HOLD: keep the battery's running level for a while after it
+        changed -- not when a phase is over fuse x 0.95 (the battery's lowest
+        level is allowed up to there, so it is a real overload) or a car
+        waits to start (the cars come first)."""
+        running = self._level
+        wanted = allocation.battery_pct
+        if (
+            running <= 0
+            or self.battery(now) is None
+            or wanted == running
+            or self._level_since is None
+            or now - self._level_since >= LEVEL_HOLD
+        ):
+            return allocation
+        lowering = wanted is None or wanted < running
+        if lowering and (
+            any(load > fuse_a * LOWEST_LEVEL_FACTOR for load in loads)
+            or any(car.current_a < MIN_CAR_A for car in self.cars)
+        ):
+            return allocation
+        allocation.battery_pct = running
+        allocation.battery_held_from = wanted
+        if allocation.state == STATE_CARS_FIRST:
+            allocation.state = STATE_SHARED
+        return allocation
 
     def battery(self, now: datetime) -> BatteryWish | None:
         if self._battery_until is None or now >= self._battery_until:
@@ -400,6 +452,8 @@ class PowerBudget:
         """Allocate with what the battery and the chargers last wanted, and
         tell the sensor."""
         self.last = allocate(fuse_a, loads, self.battery(now), self.cars) if self.active else None
+        if self.last is not None and fuse_a:
+            self.last = self._hold_level(self.last, fuse_a, tuple(float(load) for load in loads), now)
         for listener in list(self._listeners):
             listener()
         return self.last
