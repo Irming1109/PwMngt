@@ -6868,8 +6868,14 @@ class PwMEvCard extends HTMLElement {
     const details = [];
     if (charging && Number.isFinite(current)) details.push(`${Math.round(current)} A`);
     if (charging && phases > 0) details.push(t.phases(phases));
-    const name = this._config.name || t.title(String(this._config.charger).replace("charger", ""));
-    const kmPerKwh = Number(this._carAttr("km_per_kwh"));
+    // The car plugged in and its km per kWh (#206); with no car, the
+    // charger -- no car is shown then (Claus 2026-12-19).
+    const car = this._noCar() ? undefined : this._state("car");
+    const chargerName = this._config.name || t.title(String(this._config.charger).replace("charger", ""));
+    const name = car && car.state && car.state !== "unknown" && car.state !== "unavailable"
+      ? (car.state === PWM_EV_GUEST ? t.carGuest : car.state)
+      : chargerName;
+    const kmPerKwh = car ? Number(this._carAttr("km_per_kwh")) : NaN;
     const efficiency = Number.isFinite(kmPerKwh)
       ? t.kmPerKwh(kmPerKwh.toLocaleString(pwmLanguage(this._hass)))
       : "";
@@ -7369,6 +7375,9 @@ class PwMEvCard extends HTMLElement {
       if (admin) box.appendChild(this._button(t.carCreate, () => pwmNavigate(PWM_INTEGRATION_PATH)));
       return box;
     }
+    // No car plugged in: no car to show or change -- the choice goes back
+    // to the charger's standard car when a car is unplugged anyway.
+    if (this._noCar()) return null;
     box.className = "car";
     const name = (option) => (option === PWM_EV_GUEST ? t.carGuest : option);
     const figures = [];
