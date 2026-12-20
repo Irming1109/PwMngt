@@ -6122,6 +6122,7 @@ const PWM_EV_TEXTS = {
     carPhases: (n) => `Car: ${n}-phase`,
     phaseAttempts: (n, max) => `Phase attempt ${n}/${max}`,
     kmCharged: (km, kwh) => `${km} km charged${kwh ? ` (${kwh} kWh)` : ""}`,
+    lastCharge: (when, km, kwh) => `Last charged ${when}: ${km} km (${kwh} kWh)`,
     kmPerKwh: (value, fromCar) => `${value} km/kWh${fromCar ? " from the car" : ""}`,
     kmRemaining: (km) => `${km} km to go`,
     kmOfOrder: (done, ordered) => `${done} of ${ordered} km`,
@@ -6266,6 +6267,7 @@ const PWM_EV_TEXTS = {
     carPhases: (n) => `Bil: ${n}-faset`,
     phaseAttempts: (n, max) => `Faseforsøg ${n}/${max}`,
     kmCharged: (km, kwh) => `${km} km ladet${kwh ? ` (${kwh} kWh)` : ""}`,
+    lastCharge: (when, km, kwh) => `Sidst ladet ${when}: ${km} km (${kwh} kWh)`,
     kmPerKwh: (value, fromCar) => `${value} km/kWh${fromCar ? " fra bilen" : ""}`,
     kmRemaining: (km) => `mangler ${km} km`,
     kmOfOrder: (done, ordered) => `${done} af ${ordered} km`,
@@ -6990,6 +6992,8 @@ class PwMEvCard extends HTMLElement {
     if (state && t.states[state.state]) add(PWM_EV_STATE_CHIP_CLASSES[state.state] || "", t.states[state.state]);
     const km = this._number("km");
     if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km), this._sessionKwh())}`);
+    const last = this._noCar() ? this._lastCharge(t) : "";
+    if (last) add("", last);
     const carPhases = Number(this._commandAttr("car_phases"));
     if (carPhases > 0 && carPhases < 3) add("warn", t.carPhases(carPhases));
     // The phase attempts belong to a charge -- noise once the car is full
@@ -7071,6 +7075,17 @@ class PwMEvCard extends HTMLElement {
     const kwh = Number(km && km.attributes.session_energy_kwh);
     if (!(kwh > 0)) return "";
     return kwh.toLocaleString(pwmLanguage(this._hass), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  }
+
+  /** What the last car charged, once it has left -- a night's charge is
+   * often over and the car gone before anyone looks (Claus 2026-12-20). */
+  _lastCharge(t) {
+    const km = this._state("km");
+    const { last_session_km: lastKm, last_session_energy_kwh: kwh, last_session_end: end } = (km && km.attributes) || {};
+    if (!(lastKm > 0) || !(kwh > 0) || !end) return "";
+    const language = pwmLanguage(this._hass);
+    const when = new Date(end).toLocaleString(language, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    return t.lastCharge(when, lastKm, kwh.toLocaleString(language, { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
   }
 
   /** Km charged against what is still missing -- an order or the daily charge. */
