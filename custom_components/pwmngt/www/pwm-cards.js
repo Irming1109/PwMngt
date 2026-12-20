@@ -6789,9 +6789,10 @@ class PwMEvCard extends HTMLElement {
       (entity) => (entity === this._ids.power ? this._color() : ""));
     header.classList.toggle("empty", !this._config.title && states.childElementCount === 0);
 
-    // Nothing to order or change while the operator runs the charger (#202).
+    // Nothing to order or change while the operator runs the charger (#202)
+    // -- only the car can still be picked (Claus 2026-12-20).
     if (this._operatorControlled()) {
-      this._panel = null;
+      if (this._panel !== "car") this._panel = null;
       this._draggingMaxLoad = false;
       this._error = undefined;
     }
