@@ -917,6 +917,9 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
             "km_per_kwh_from_car": bool(car and car.efficiency_entity),
             "daily_charge_limit": car.daily_limit if car else None,
             "intelligent": car.intelligent if car else False,
+            # The cars plugged in to the other chargers, and whether they
+            # charge -- the card warns before taking one (Claus 2026-12-20).
+            "elsewhere": get_car_sessions(self._entry.entry_id).elsewhere(self._entry, self._charger_id),
         }
         state = get_car_sessions(self._entry.entry_id).states.get(self._charger_id)
         if car is not None and car.intelligent and state is not None:
@@ -931,14 +934,22 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
     async def async_select_option(self, option: str) -> None:
         LOGGER.info("%s set to '%s'", self.entity_id, option)
         car_id = self._car_id_of(option)
+        sessions = get_car_sessions(self._entry.entry_id)
+        before = self._car()
         standard = standard_car(self._entry, self._charger_id)
         pick = CAR_GUEST if car_id is None else car_id
         if pick == (standard.car_id if standard is not None else CAR_GUEST):
             # Back on the standard car: it follows that setting again.
             pick = None
-        session = get_car_sessions(self._entry.entry_id).session(self._charger_id)
+        session = sessions.session(self._charger_id)
         if pick != session.pick:
             change_car(session, pick)
+        # A car is at one charger at a time: the other charger changes to
+        # the car this one had (Claus 2026-12-20).
+        for charger_id, car in sessions.resolve_shared_cars(
+            self._entry, keep=self._charger_id, preferred=before.car_id if before else None
+        ):
+            LOGGER.info("%s: car changed to '%s', the car is at %s now", charger_id, car.name if car else CAR_GUEST, self._charger_id)
         self._changed()
 
 

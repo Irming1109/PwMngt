@@ -15,6 +15,11 @@ Rules (Claus 2026-12-18):
 - A charger's standard car is taken to be the one plugged in. Another car,
   or "Guest car", is only picked by hand, and unplugging goes back to the
   standard car.
+- A car is at one charger at a time (Claus 2026-12-20): two chargers with
+  a car plugged in never have the same car. The one picked by hand keeps
+  it -- else the one it was plugged in to first -- and the other changes
+  to the car the first one had before, else a car at no charger, else
+  "Guest car" (resolve_shared_cars()).
 - The car's battery percent or range counts when it is from after the car
   was plugged in; what the charger has delivered since is added, so the
   car needn't be asked again. Anything older is "not known" -- the car is
@@ -260,6 +265,9 @@ class CarSessions:
     def __init__(self) -> None:
         self.sessions: dict[str, CarSession] = {}
         self.states: dict[str, CarState] = {}
+        # Whether each charger is charging now -- the card warns before
+        # a car it charges is moved to the other charger.
+        self.charging: dict[str, bool] = {}
 
     def session(self, charger_id: str) -> CarSession:
         return self.sessions.setdefault(charger_id, CarSession())
@@ -271,6 +279,56 @@ class CarSessions:
         if pick == CAR_GUEST:
             return None
         return car_by_id(entry, pick) or standard_car(entry, charger_id)
+
+    def connected(self) -> list[str]:
+        return [cid for cid, session in self.sessions.items() if session.connected_since is not None]
+
+    def resolve_shared_cars(
+        self, entry: ConfigEntry, keep: str | None = None, preferred: str | None = None
+    ) -> list[tuple[str, Car | None]]:
+        """Two chargers with a car plugged in never have the same car.
+        keep: the charger a car was just picked on -- it keeps it, and the
+        other charger gets preferred (the car keep had before), else a car
+        at no charger, else the guest car. Returns the chargers changed and
+        their new car."""
+        changed: list[tuple[str, Car | None]] = []
+
+        def rank(charger_id: str) -> tuple:
+            # Only chargers with a car plugged in: connected_since is set.
+            session = self.sessions[charger_id]
+            return (charger_id != keep, session.pick is None, session.connected_since.timestamp(), charger_id)
+
+        owners: set[str] = set()
+        connected = sorted(self.connected(), key=rank)
+        for charger_id in connected:
+            car = self.current_car(entry, charger_id)
+            if car is None:
+                continue
+            if car.car_id not in owners:
+                owners.add(car.car_id)
+                continue
+            used = {
+                other.car_id
+                for cid in connected
+                if cid != charger_id and (other := self.current_car(entry, cid)) is not None
+            }
+            ids = [c.car_id for c in cars(entry) if c.car_id not in used]
+            pick = preferred if preferred in ids else next(iter(ids), CAR_GUEST)
+            change_car(self.session(charger_id), pick)
+            new = self.current_car(entry, charger_id)
+            if new is not None:
+                owners.add(new.car_id)
+            changed.append((charger_id, new))
+        return changed
+
+    def elsewhere(self, entry: ConfigEntry, charger_id: str) -> dict[str, dict]:
+        """The cars plugged in to the other chargers, by name."""
+        found: dict[str, dict] = {}
+        for cid in self.connected():
+            car = self.current_car(entry, cid) if cid != charger_id else None
+            if car is not None:
+                found[car.name] = {"charger_id": cid, "charging": self.charging.get(cid, False)}
+        return found
 
     def state_of(self, entry: ConfigEntry, car_id: str) -> CarState | None:
         """A car's state at the charger it is plugged in to, if any."""
@@ -290,8 +348,10 @@ class CarSessions:
         connected: bool | None,
         session_kwh: float | None,
         now: datetime,
+        charging: bool = False,
     ) -> Car | None:
         """One run for a charger; returns the car to ask for new data."""
+        self.charging[charger_id] = bool(connected and charging)
         session = self.session(charger_id)
         car = self.current_car(entry, charger_id)
         reading = read_car(hass, car) if car is not None else CarReading()

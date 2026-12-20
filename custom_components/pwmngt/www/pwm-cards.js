@@ -2467,46 +2467,13 @@ class PwMBatteryCard extends HTMLElement {
    * card can't remove it) -- "save" runs only on the confirming button.
    */
   _confirmNoSale(t, sale, chosen, save) {
-    const dialog = document.createElement("dialog");
-    dialog.style.cssText =
-      "max-width:min(420px,90vw);padding:20px;border:none;border-radius:12px;" +
-      "background:var(--card-background-color,#fff);color:var(--primary-text-color,#000);" +
-      "font-family:var(--paper-font-body1_-_font-family,inherit);box-shadow:0 8px 32px rgba(0,0,0,.4)";
-    const title = document.createElement("div");
-    title.style.cssText = "font-size:18px;font-weight:600;margin-bottom:10px;color:var(--warning-color,#ffa600)";
-    title.textContent = t.noSaleTitle;
-    const text = document.createElement("div");
-    text.style.cssText = "font-size:15px;line-height:1.4;margin-bottom:18px";
-    text.textContent = t.noSaleText(t.kwh(sale.kwh), pwmHourRanges(sale.hours), Math.round(sale.profit), chosen);
-    const buttons = document.createElement("div");
-    buttons.style.cssText = "display:grid;grid-template-columns:1fr 1fr;gap:8px";
-    const button = (labelText, primary, onClick) => {
-      const b = document.createElement("button");
-      b.textContent = labelText;
-      b.style.cssText =
-        "font:inherit;font-size:14px;padding:12px 8px;border-radius:8px;cursor:pointer;" +
-        (primary
-          ? "border:none;background:var(--warning-color,#ffa600);color:var(--text-primary-color,#fff)"
-          : "border:1px solid var(--divider-color,#ccc);background:var(--secondary-background-color,#eee);" +
-            "color:var(--primary-text-color,#000)");
-      b.addEventListener("click", onClick);
-      return b;
-    };
-    const close = () => {
-      dialog.close();
-      dialog.remove();
-    };
-    buttons.append(
-      button(t.noSaleBack, false, close),
-      button(t.noSaleConfirm(chosen), true, () => {
-        close();
-        save();
-      })
+    pwmConfirmDialog(
+      t.noSaleTitle,
+      t.noSaleText(t.kwh(sale.kwh), pwmHourRanges(sale.hours), Math.round(sale.profit), chosen),
+      t.noSaleBack,
+      t.noSaleConfirm(chosen),
+      save
     );
-    dialog.addEventListener("cancel", () => dialog.remove());
-    dialog.append(title, text, buttons);
-    document.body.appendChild(dialog);
-    dialog.showModal();
   }
 
   _callNightService(service, data) {
@@ -3026,6 +2993,50 @@ class PwMBatteryCard extends HTMLElement {
   }
 }
 pwmDefine("pwm-battery-card", PwMBatteryCard);
+
+/** A warning that asks before going on: Back, or confirmText runs onConfirm. */
+function pwmConfirmDialog(titleText, bodyText, backText, confirmText, onConfirm) {
+  const dialog = document.createElement("dialog");
+  dialog.style.cssText =
+    "max-width:min(420px,90vw);padding:20px;border:none;border-radius:12px;" +
+    "background:var(--card-background-color,#fff);color:var(--primary-text-color,#000);" +
+    "font-family:var(--paper-font-body1_-_font-family,inherit);box-shadow:0 8px 32px rgba(0,0,0,.4)";
+  const title = document.createElement("div");
+  title.style.cssText = "font-size:18px;font-weight:600;margin-bottom:10px;color:var(--warning-color,#ffa600)";
+  title.textContent = titleText;
+  const text = document.createElement("div");
+  text.style.cssText = "font-size:15px;line-height:1.4;margin-bottom:18px";
+  text.textContent = bodyText;
+  const buttons = document.createElement("div");
+  buttons.style.cssText = "display:grid;grid-template-columns:1fr 1fr;gap:8px";
+  const button = (labelText, primary, onClick) => {
+    const b = document.createElement("button");
+    b.textContent = labelText;
+    b.style.cssText =
+      "font:inherit;font-size:14px;padding:12px 8px;border-radius:8px;cursor:pointer;" +
+      (primary
+        ? "border:none;background:var(--warning-color,#ffa600);color:var(--text-primary-color,#fff)"
+        : "border:1px solid var(--divider-color,#ccc);background:var(--secondary-background-color,#eee);" +
+          "color:var(--primary-text-color,#000)");
+    b.addEventListener("click", onClick);
+    return b;
+  };
+  const close = () => {
+    dialog.close();
+    dialog.remove();
+  };
+  buttons.append(
+    button(backText, false, close),
+    button(confirmText, true, () => {
+      close();
+      onConfirm();
+    })
+  );
+  dialog.addEventListener("cancel", () => dialog.remove());
+  dialog.append(title, text, buttons);
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
 
 /**
  * Issue #50: hours as clock ranges -- [17, 18, 19, 20, 22] -> "17-21, 22-23".
@@ -6175,7 +6186,7 @@ const PWM_EV_TEXTS = {
       fuse_paused: "Paused – no room on the fuses, goes on by itself",
       combined_limit: "Turned down – the chargers' combined maximum",
     },
-    operatorNote: "Can't be controlled from Home Assistant while Enkel Energi runs the charger",
+    operatorNote: "Charging can't be controlled from Home Assistant while Enkel Energi runs the charger",
     chargeNow: "Charge now",
     maxAmpsTitle: "Max current",
     maxAmps: (a) => `max ${a} A`,
@@ -6228,6 +6239,12 @@ const PWM_EV_TEXTS = {
     carAdd: "Add car",
     carGuest: "Guest car",
     carStandard: "standard",
+    carAt: (charger) => `at ${charger}`,
+    carMoveTitle: "The car is charging",
+    carMoveText: (car, charger, other) =>
+      `${car} is charging on ${charger}. Picked here, ${charger} changes to ${other} – the charge there goes on with that car.`,
+    carMoveBack: "Back",
+    carMoveConfirm: (car) => `Pick ${car}`,
     carChange: "Change",
     carChangeNote: "Holds until the car is unplugged – then back to the standard car.",
     carData: (time) => `Data from the car: ${time}`,
@@ -6320,7 +6337,7 @@ const PWM_EV_TEXTS = {
       fuse_paused: "På pause – ikke plads på sikringerne, fortsætter selv",
       combined_limit: "Skruet ned – ladernes samlede max",
     },
-    operatorNote: "Kan ikke betjenes fra Home Assistant, mens Enkel Energi styrer laderen",
+    operatorNote: "Ladningen kan ikke betjenes fra Home Assistant, mens Enkel Energi styrer laderen",
     chargeNow: "Lad nu",
     maxAmpsTitle: "Max ampere",
     maxAmps: (a) => `max ${a} A`,
@@ -6371,6 +6388,12 @@ const PWM_EV_TEXTS = {
     carAdd: "Tilføj bil",
     carGuest: "Gæstebil",
     carStandard: "standard",
+    carAt: (charger) => `på ${charger}`,
+    carMoveTitle: "Bilen lader",
+    carMoveText: (car, charger, other) =>
+      `${car} lader på ${charger}. Vælges den her, skifter ${charger} til ${other} – ladningen dér fortsætter med den bil.`,
+    carMoveBack: "Tilbage",
+    carMoveConfirm: (car) => `Vælg ${car}`,
     carChange: "Skift",
     carChangeNote: "Gælder, til bilen kobles fra – derefter standardbilen igen.",
     carData: (time) => `Data fra bilen: ${time}`,
@@ -6859,11 +6882,11 @@ class PwMEvCard extends HTMLElement {
     const chips = this._chips(t);
     content.append(this._gauge(t), chips);
     if (this._operatorControlled()) {
-      content.append(
-        this._div("operator", t.reasons[PWM_EV_OPERATOR_REASON]),
-        this._div("daily-note", t.operatorNote),
-        this._links(t)
-      );
+      content.append(this._div("operator", t.reasons[PWM_EV_OPERATOR_REASON]), this._div("daily-note", t.operatorNote));
+      // Which car is plugged in is still ours to say (Claus 2026-12-20).
+      const operatorCar = this._carBox(t);
+      if (operatorCar) content.appendChild(operatorCar);
+      content.appendChild(this._links(t));
       return;
     }
     // Not twice: the charger's State chip often says the same ("No car
@@ -7492,11 +7515,28 @@ class PwMEvCard extends HTMLElement {
     list.className = "list";
     // The guest car last.
     const options = [...(select.attributes.options || [])].sort((a, b) => (a === PWM_EV_GUEST) - (b === PWM_EV_GUEST));
+    // A car is at one charger at a time: one plugged in to another
+    // charger moves here, and that charger changes car (Claus 2026-12-20).
+    const elsewhere = this._carAttr("elsewhere") || {};
+    const chargerName = (id) => t.title(String(id).replace("charger", ""));
     for (const option of options) {
-      const standard = option === (this._carAttr("standard_car") || PWM_EV_GUEST);
-      list.appendChild(this._button(standard ? `${name(option)} (${t.carStandard})` : name(option), () => {
+      const notes = [];
+      if (option === (this._carAttr("standard_car") || PWM_EV_GUEST)) notes.push(t.carStandard);
+      const at = option !== select.state ? elsewhere[option] : undefined;
+      if (at) notes.push(t.carAt(chargerName(at.charger_id)));
+      const label = notes.length ? `${name(option)} (${notes.join(", ")})` : name(option);
+      const pick = () => {
         this._panel = null;
         this._callHa("select", "select_option", { entity_id: this._ids.car, option });
+      };
+      list.appendChild(this._button(label, () => {
+        if (!at || !at.charging) return pick();
+        // What the other charger gets: this charger's car, else a car at
+        // no charger, else the guest car -- as PwMngt decides it.
+        const free = options.find((o) => o !== PWM_EV_GUEST && o !== option && !elsewhere[o]);
+        const other = select.state !== PWM_EV_GUEST && !elsewhere[select.state] ? select.state : free || PWM_EV_GUEST;
+        const text = t.carMoveText(name(option), chargerName(at.charger_id), name(other));
+        pwmConfirmDialog(t.carMoveTitle, text, t.carMoveBack, t.carMoveConfirm(name(option)), pick);
       }, option === select.state ? "active" : ""));
     }
     if (admin) list.appendChild(this._button(`+ ${t.carAdd}`, () => pwmOpenAddCar(), "add"));

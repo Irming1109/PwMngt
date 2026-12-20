@@ -38,7 +38,10 @@ from .properties.car_properties import (
     DEFAULT_CHARGE_LIMIT,
     DEFAULT_KM_PER_KWH,
     EFFICIENCY_UNITS,
-    async_release_chargers,
+    async_apply_standard,
+    cars,
+    reassign_standard,
+    standard_cars,
     car_name_error,
     km_per_kwh_from,
     standard_car,
@@ -100,10 +103,9 @@ def car_schema(charger_options: list[selector.SelectOptionDict], km_from_car: bo
             vol.Required(CAR_CHARGE_PERIOD, default=CAR_PERIOD_WEEKDAYS): _choice(CAR_PERIODS, "car_charge_period"),
             # What PwMngt has found; a wrong one can be put right here.
             vol.Required(CAR_PHASES, default=CAR_PHASES_AUTO): _choice(CAR_PHASES_OPTIONS, "car_phases"),
-            vol.Optional(CAR_STANDARD_CHARGERS, default=[]): selector.SelectSelector(
-                selector.SelectSelectorConfig(
-                    options=charger_options, multiple=True, mode=selector.SelectSelectorMode.LIST
-                )
+            # One charger at most (Claus 2026-12-20) -- stored as a list.
+            vol.Optional(CAR_STANDARD_CHARGERS): selector.SelectSelector(
+                selector.SelectSelectorConfig(options=charger_options, mode=selector.SelectSelectorMode.DROPDOWN)
             ),
             vol.Optional(CAR_SOC_ENTITY): _entity("sensor"),
             vol.Optional(CAR_RANGE_ENTITY): _entity("sensor"),
@@ -158,7 +160,10 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
             data[key] = data.get(key) or None
         if CAR_PHASES in data:
             data[CAR_PHASES] = None if data[CAR_PHASES] == CAR_PHASES_AUTO else int(data[CAR_PHASES])
-        data[CAR_STANDARD_CHARGERS] = sorted(data.get(CAR_STANDARD_CHARGERS) or [])
+        chosen = data.get(CAR_STANDARD_CHARGERS) or None
+        if isinstance(chosen, list):
+            chosen = chosen[0] if chosen else None
+        data[CAR_STANDARD_CHARGERS] = [chosen] if chosen else []
         # Issue #211: the sensor's value at once, when it has one -- else
         # the typed km/kWh (or the last one) until it reports.
         if data[CAR_EFFICIENCY_ENTITY]:
@@ -168,8 +173,23 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
             )
             if km_per_kwh is not None:
                 data[CAR_KM_PER_KWH] = km_per_kwh
-        async_release_chargers(self.hass, self._entry_of_flow, data[CAR_STANDARD_CHARGERS], car_id)
+        self._move_standard(chosen, car_id)
         return name, data
+
+    @callback
+    def _move_standard(self, chosen: str | None, car_id: str | None) -> None:
+        """The other cars follow: a charger has one standard car and a car
+        one charger (reassign_standard())."""
+        entry = self._entry_of_flow
+        current = standard_cars(entry)
+        if car_id is not None and chosen is not None:
+            car_ids = [car.car_id for car in cars(entry)]
+            mapping = reassign_standard(current, chosen, car_id, car_ids)
+        else:
+            # A new car takes the charger from its former standard car; a car
+            # that leaves its charger leaves it without one.
+            mapping = {cid: car for cid, car in current.items() if cid != chosen and car != car_id}
+        async_apply_standard(self.hass, entry, mapping, skip_car_id=car_id)
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
         entry = self._entry_of_flow
@@ -183,7 +203,8 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
                 return self.async_create_entry(title=title, data=data)
         # Suggested: every charger that has no standard car yet.
         free = [c["id"] for c in installed_chargers(entry) if standard_car(entry, c["id"]) is None]
-        return self._form("user", user_input or {CAR_STANDARD_CHARGERS: free}, errors)
+        suggested = {CAR_STANDARD_CHARGERS: free[0]} if free else {}
+        return self._form("user", user_input or suggested, errors)
 
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
         entry = self._entry_of_flow
@@ -200,4 +221,8 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
             CAR_NAME: subentry.title,
             CAR_PHASES: str(subentry.data.get(CAR_PHASES) or CAR_PHASES_AUTO),
         }
+        standard = subentry.data.get(CAR_STANDARD_CHARGERS) or []
+        saved.pop(CAR_STANDARD_CHARGERS, None)
+        if standard:
+            saved[CAR_STANDARD_CHARGERS] = standard[0]
         return self._form("reconfigure", user_input or saved, errors, km_from_car)

@@ -162,18 +162,79 @@ def async_update_car(hass: HomeAssistant, entry: ConfigEntry, car_id: str, updat
     hass.config_entries.async_update_subentry(entry, subentry, data={**subentry.data, **updates})
 
 
-@callback
-def async_release_chargers(
-    hass: HomeAssistant, entry: ConfigEntry, charger_ids: list[str], keep_car_id: str | None
-) -> None:
-    """A charger has one standard car: take charger_ids from every other
-    car than keep_car_id."""
+def standard_cars(entry: ConfigEntry) -> dict[str, str]:
+    """Each charger's standard car id, from the cars' data."""
+    found: dict[str, str] = {}
     for car in cars(entry):
-        if car.car_id == keep_car_id:
+        for charger_id in car.standard_chargers:
+            found.setdefault(charger_id, car.car_id)
+    return found
+
+
+def reassign_standard(
+    current: dict[str, str], charger_id: str, car_id: str | None, car_ids: list[str]
+) -> dict[str, str]:
+    """A car is the standard car of one charger only (Claus 2026-12-20):
+    made the standard car here, it leaves the other charger, which gets
+    this charger's former standard car -- else a car that is no charger's
+    standard car, else none."""
+    new = {cid: car for cid, car in current.items() if cid != charger_id}
+    if car_id is not None:
+        new[charger_id] = car_id
+    previous = current.get(charger_id)
+    for other in [cid for cid, car in new.items() if cid != charger_id and car == car_id]:
+        del new[other]
+        used = set(new.values())
+        if previous is not None and previous != car_id and previous not in used:
+            new[other] = previous
+        elif free := next((car for car in car_ids if car not in used and car != car_id), None):
+            new[other] = free
+    return new
+
+
+def single_standard(cars_chargers: list[tuple[str, tuple[str, ...]]]) -> dict[str, str]:
+    """Before Claus's rule a car could be the standard car of several
+    chargers: it keeps the first, the others get a car that is no
+    charger's standard car, else none."""
+    new: dict[str, str] = {}
+    surplus: list[str] = []
+    for car_id, chargers in cars_chargers:
+        for index, charger_id in enumerate(sorted(chargers)):
+            if charger_id in new:
+                continue
+            if index == 0:
+                new[charger_id] = car_id
+            else:
+                surplus.append(charger_id)
+    for charger_id in surplus:
+        if charger_id in new:
             continue
-        left = [cid for cid in car.standard_chargers if cid not in charger_ids]
-        if len(left) != len(car.standard_chargers):
-            async_update_car(hass, entry, car.car_id, {CAR_STANDARD_CHARGERS: left})
+        used = set(new.values())
+        if free := next((car for car, _ in cars_chargers if car not in used), None):
+            new[charger_id] = free
+    return new
+
+
+@callback
+def async_apply_standard(
+    hass: HomeAssistant, entry: ConfigEntry, mapping: dict[str, str], skip_car_id: str | None = None
+) -> None:
+    """Write charger -> standard car back to the cars (skip_car_id: the car
+    a dialog is about to save itself)."""
+    for car in cars(entry):
+        if car.car_id == skip_car_id:
+            continue
+        chargers = sorted(cid for cid, car_id in mapping.items() if car_id == car.car_id)
+        if chargers != sorted(car.standard_chargers):
+            async_update_car(hass, entry, car.car_id, {CAR_STANDARD_CHARGERS: chargers})
+
+
+@callback
+def async_single_standard(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """At startup: no car is the standard car of more than one charger."""
+    found = [(car.car_id, car.standard_chargers) for car in cars(entry)]
+    if any(len(chargers) > 1 for _, chargers in found):
+        async_apply_standard(hass, entry, single_standard(found))
 
 
 @callback
@@ -181,9 +242,7 @@ def async_set_standard_car(
     hass: HomeAssistant, entry: ConfigEntry, charger_id: str, car_id: str | None
 ) -> None:
     """Make a car a charger's standard car (None: a guest car)."""
-    async_release_chargers(hass, entry, [charger_id], car_id)
-    car = car_by_id(entry, car_id)
-    if car is not None and charger_id not in car.standard_chargers:
-        async_update_car(
-            hass, entry, car.car_id, {CAR_STANDARD_CHARGERS: sorted([*car.standard_chargers, charger_id])}
-        )
+    car_ids = [car.car_id for car in cars(entry)]
+    if car_id is not None and car_id not in car_ids:
+        return
+    async_apply_standard(hass, entry, reassign_standard(standard_cars(entry), charger_id, car_id, car_ids))

@@ -18,6 +18,7 @@ from .data.car_data import async_follow_car_efficiency, signal_cars
 from .devices import CHARGERS, async_register_hub_device
 from .helpers.car_name_helper import async_follow_car_names, async_take_car_names
 from .helpers.charger_options_helper import async_migrate_charger_options
+from .properties.car_properties import async_single_standard
 from .properties.car_properties import structure as car_structure
 from .services import async_setup_services
 from .const import (
@@ -92,6 +93,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_remove_retired_entities(hass, entry)
     # Issue #206: before the platforms, so the cars are set up by that name.
     async_take_car_names(hass, entry)
+    # A car is the standard car of one charger only (Claus 2026-12-20).
+    async_single_standard(hass, entry)
 
     # Forward config entry setup to the sensor platform
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

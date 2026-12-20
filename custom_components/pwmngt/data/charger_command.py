@@ -1905,12 +1905,16 @@ class ChargerCommandController:
             charger_id = charger["id"]
             data = self.trackers[charger_id].data
             connected = None if data.state in (None, CHARGER_STATE_UNKNOWN) else data.state != STATE_NO_CAR
-            ask = self.cars.update(self.hass, self.entry, charger_id, connected, data.session_kwh, now)
+            charging = data.state in _ACTIVE_STATES
+            ask = self.cars.update(self.hass, self.entry, charger_id, connected, data.session_kwh, now, charging)
             if ask is None or self.controls[charger_id].operator:
                 continue
             session = self.cars.session(charger_id)
             if await async_request_data(self.hass, ask, session, now):
                 self._log(Event_(charger_id, f"asked {ask.name} for new data ({session.requests})"))
+        # A car is at one charger at a time (Claus 2026-12-20).
+        for charger_id, car in self.cars.resolve_shared_cars(self.entry):
+            self._log(Event_(charger_id, f"car changed to {car.name if car else 'guest'}: the car is at the other charger"))
         told = {
             charger_id: (self.cars.current_car(self.entry, charger_id), state)
             for charger_id, state in self.cars.states.items()
