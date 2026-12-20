@@ -6639,8 +6639,6 @@ const PWM_EV_CARD_STYLE = `
   .daily.off .switch { background: var(--disabled-text-color, #8a8a8a); }
   .daily.off .switch::after { left:2px; }
   .text-link { color: var(--primary-color); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
-  text.efficiency { fill: var(--secondary-text-color); }
-  text.efficiency-link { fill: var(--primary-color); cursor: pointer; }
   .daily-note { margin-top:8px; text-align:center; font-size:.9em; color: var(--pwm-ev-note, var(--secondary-text-color)); }
   .links { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px; margin-top:12px; font-size:.85em; }
   .links a { color: var(--primary-color); text-decoration:none; cursor:pointer;
@@ -6953,19 +6951,9 @@ class PwMEvCard extends HTMLElement {
     const details = [];
     if (charging && Number.isFinite(current)) details.push(`${Math.round(current)} A`);
     if (charging && phases > 0) details.push(t.phases(phases));
-    // The car plugged in and its km per kWh (#206); with no car, the
-    // charger -- no car is shown then (Claus 2026-12-19). Nor for a charger
-    // that is only measured: PwMngt can't tell if a car is plugged in.
-    const car = this._noCar() || this._monitoredOnly() ? undefined : this._state("car");
-    const chargerName = this._config.name || t.title(String(this._config.charger).replace("charger", ""));
-    const name = car && car.state && car.state !== "unknown" && car.state !== "unavailable"
-      ? (car.state === PWM_EV_GUEST ? t.carGuest : car.state)
-      : chargerName;
-    const kmPerKwh = car ? Number(this._carAttr("km_per_kwh")) : NaN;
-    const efficiency = Number.isFinite(kmPerKwh)
-      ? t.kmPerKwh(kmPerKwh.toLocaleString(pwmLanguage(this._hass)), Boolean(this._carAttr("km_per_kwh_from_car")))
-      : "";
-    const carPage = pwmDevicePath(this._hass, this._carDevice());
+    // Always the charger's name -- the car is in the car row under the
+    // chips (Claus 2026-12-20).
+    const name = this._config.name || t.title(String(this._config.charger).replace("charger", ""));
     // The phases the car charges on (measured, #192) as L1/L2/L3 in the
     // phase load card's colours.
     const bars = PWM_PHASES.map((phase, i) => {
@@ -6975,7 +6963,7 @@ class PwMEvCard extends HTMLElement {
     }).join("");
     const wrap = document.createElement("div");
     wrap.innerHTML = `
-      <svg viewBox="0 0 200 ${efficiency ? 190 : 175}">
+      <svg viewBox="0 0 200 175">
         ${pwmRingSegment(0, 100, "var(--divider-color)", "", "round")}
         ${sources ? this._sourceSegments(sources, power, share) : pwmRingSegment(0, share, color, charging ? "live" : "")}
         <text x="100" y="92" text-anchor="middle" font-size="36" font-weight="600"
@@ -6984,23 +6972,8 @@ class PwMEvCard extends HTMLElement {
           details.length ? details.join(" · ") : t.idle}</text>
         ${bars}
         <text x="100" y="170" text-anchor="middle" font-size="13" fill="var(--secondary-text-color)">${pwmEscape(name)}</text>
-        ${efficiency ? `<text x="100" y="187" text-anchor="middle" font-size="11" class="${carPage ? "efficiency-link" : "efficiency"}"
-          ${carPage ? 'role="link" tabindex="0"' : ""}>${pwmEscape(efficiency)}</text>` : ""}
       </svg>`;
     if (sources) wrap.appendChild(this._div("mix", this._mixText(sources, power)));
-    // The car's km per kWh on its own line under the name -- every km on
-    // the card is kWh times this -- opens the car (#206).
-    const link = wrap.querySelector(".efficiency-link");
-    if (link) {
-      const open = (event) => {
-        event.stopPropagation();
-        pwmNavigate(carPage);
-      };
-      link.addEventListener("click", open);
-      link.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") open(event);
-      });
-    }
     return wrap;
   }
 
@@ -7489,14 +7462,20 @@ class PwMEvCard extends HTMLElement {
     if (this._noCar()) return null;
     box.className = "car";
     const name = (option) => (option === PWM_EV_GUEST ? t.carGuest : option);
+    // What the car itself says.
     const figures = [];
     const battery = this._carAttr("battery");
     const range = this._carAttr("range_km");
     if (Number.isFinite(battery)) figures.push(`${battery} %`);
     if (Number.isFinite(range)) figures.push(t.km(range));
+    // The car's km per kWh -- every km on the card is kWh times this (#206).
+    const kmPerKwh = Number(this._carAttr("km_per_kwh"));
+    const efficiency = Number.isFinite(kmPerKwh)
+      ? [t.kmPerKwh(kmPerKwh.toLocaleString(pwmLanguage(this._hass)), Boolean(this._carAttr("km_per_kwh_from_car")))]
+      : [];
     const line = document.createDocumentFragment();
     line.append(
-      this._div("name", [`🚗 ${name(select.state)}`, ...figures].join(" · ")),
+      this._div("name", [`🚗 ${name(select.state)}`, ...efficiency, ...figures].join(" · ")),
       this._div("change", t.carChange)
     );
     const open = this._panel === "car";
