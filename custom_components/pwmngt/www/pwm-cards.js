@@ -7480,10 +7480,13 @@ class PwMEvCard extends HTMLElement {
       ? [t.kmPerKwh(kmPerKwh.toLocaleString(pwmLanguage(this._hass)), Boolean(this._carAttr("km_per_kwh_from_car")))]
       : [];
     const line = document.createDocumentFragment();
-    line.append(
-      this._div("name", [`🚗 ${name(select.state)}`, ...efficiency, ...figures].join(" · ")),
-      this._div("change", t.carChange)
-    );
+    const label = this._div("name", [`🚗 ${name(select.state)}`, ...efficiency, ...figures].join(" · "));
+    // The shortcut to where it is changed -- not when the car reports it.
+    const carPage = pwmDevicePath(this._hass, this._carDevice());
+    if (carPage && !this._carAttr("km_per_kwh_from_car")) {
+      pwmLinkText(this, label, efficiency[0], () => pwmNavigate(carPage), "text-link");
+    }
+    line.append(label, this._div("change", t.carChange));
     const open = this._panel === "car";
     box.appendChild(this._button(line, () => this._toggle("car"), open ? "open" : ""));
     // How old the car's own figures are: from before it was plugged in,
@@ -7635,13 +7638,14 @@ class PwMEvCard extends HTMLElement {
 pwmDefine("pwm-ev-card", PwMEvCard);
 
 /**
- * Makes the first `phrase` (the last with `last`) in el's text nodes a link that opens entityId's
- * more-info dialog (where the setting is changed), sent from `host` --
+ * Makes the first `phrase` (the last with `last`) in el's text nodes a link
+ * that runs `target` (a function) or opens that entity's more-info dialog
+ * (where the setting is changed), sent from `host` --
  * nothing when the entity isn't found or the phrase isn't there. The click
  * stops there, so a link inside a button doesn't press the button.
  */
-function pwmLinkText(host, el, phrase, entityId, className, last = false) {
-  if (!entityId || !phrase) return;
+function pwmLinkText(host, el, phrase, target, className, last = false) {
+  if (!target || !phrase) return;
   const nodes = Array.from(el.childNodes).filter(
     (child) => child.nodeType === Node.TEXT_NODE && child.textContent.includes(phrase)
   );
@@ -7657,7 +7661,8 @@ function pwmLinkText(host, el, phrase, entityId, className, last = false) {
   link.tabIndex = 0;
   const open = (event) => {
     event.stopPropagation();
-    host.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
+    if (typeof target === "function") return target();
+    host.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: target }, bubbles: true, composed: true }));
   };
   link.addEventListener("click", open);
   link.addEventListener("keydown", (event) => {
