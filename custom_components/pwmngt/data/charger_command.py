@@ -2007,6 +2007,7 @@ class ChargerCommandController:
         await self._async_update_cars(shared.now)
         chargers = {c["id"]: self._charger_inputs(c["id"]) for c in self._chargers}
         self._take_changed_phases()
+        await self._async_reset_max_load(chargers)
         await self._async_end_deferrals(shared.now)
         await self._async_end_skip_tonight(shared.now)
         loads = self._raw_fuse_loads()
@@ -2034,6 +2035,19 @@ class ChargerCommandController:
             listener()
         for run_listener in list(self._run_listeners):
             run_listener()
+
+    async def _async_reset_max_load(self, chargers: dict[str, ChargerInputs]) -> None:
+        """"Charger max load" is for the car plugged in: unplugging sets it
+        back to 16 A, like the orders it limits (Claus 2026-12-21)."""
+        for charger_id, charger in chargers.items():
+            if not (self.controls[charger_id].car_connected and charger.state == STATE_NO_CAR):
+                continue
+            charger.manual_max_a = CHARGER_MAX_CURRENT_A
+            entity_id = self._charger_entity_id("select", charger_id, "charger_max_load")
+            if entity_id and self._state(entity_id) not in (None, str(CHARGER_MAX_CURRENT_A)):
+                await self.hass.services.async_call(
+                    "select", "select_option", {"entity_id": entity_id, "option": str(CHARGER_MAX_CURRENT_A)}
+                )
 
     async def _async_end_deferrals(self, now: datetime) -> None:
         """"4 hours" and "Until tomorrow" go back to "Inactive" when the
