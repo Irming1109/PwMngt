@@ -785,7 +785,10 @@
               "fuse_limit": "Turned down for the main fuse",
               "operator_control": "Run by Enkel Energi",
               "fuse_paused": "Paused, no room on the fuses",
-              "combined_limit": "Turned down for the chargers' combined maximum"
+              "combined_limit": "Turned down for the chargers' combined maximum",
+              "waiting_for_cheap_hours": "Waiting for cheaper hours",
+              "waking_car": "Waking the car",
+              "car_not_starting": "The car doesn't charge"
             }
           },
           "stage": {
@@ -826,6 +829,9 @@
           },
           "charge_tonight_full": {
             "name": "Charge tonight full"
+          },
+          "charge_tonight_periods": {
+            "name": "Charge tonight periods"
           }
         }
       },
@@ -891,6 +897,9 @@
           },
           "missing_kwh": {
             "name": "Energy after 06"
+          },
+          "replanned": {
+            "name": "Replanned"
           }
         }
       },

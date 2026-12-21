@@ -680,7 +680,10 @@
               "fuse_limit": "Skruet ned for hovedsikringen",
               "operator_control": "Styres af Enkel Energi",
               "fuse_paused": "På pause, ikke plads på sikringerne",
-              "combined_limit": "Skruet ned for ladernes samlede max"
+              "combined_limit": "Skruet ned for ladernes samlede max",
+              "waiting_for_cheap_hours": "Venter på billigere timer",
+              "waking_car": "Vækker bilen",
+              "car_not_starting": "Bilen lader ikke"
             }
           },
           "stage": {
@@ -721,6 +724,9 @@
           },
           "charge_tonight_full": {
             "name": "Lad i nat fuld"
+          },
+          "charge_tonight_periods": {
+            "name": "Lad i nat perioder"
           }
         }
       },
@@ -785,6 +791,9 @@
           },
           "missing_kwh": {
             "name": "Energi efter kl. 06"
+          },
+          "replanned": {
+            "name": "Planlagt igen"
           }
         }
       },

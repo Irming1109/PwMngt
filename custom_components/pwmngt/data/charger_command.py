@@ -87,6 +87,10 @@ Differences from Node-RED (#40, #193):
 - The phases used are measured (data/charger_data.py), not ordered; a
   phase-up that the car doesn't follow is retried, and after 2 attempts
   the car's measured phases are its ceiling for the session.
+- Issue #198 (Claus 2026-12-21): "Charge tonight" for a number of km
+  charges in the cheapest hours before 06 (data/car_night_plan.py) instead
+  of from midnight; between two periods the order and its km are kept. A
+  car that doesn't start is woken by switching the charger off and on.
 - A phase switch is only for Easee: Node-RED stopped a Wallbox instead.
 - Node-RED bugs not ported (#191): the second charger's minimum power is
   its own (Node-RED used charger 1's when the battery discharges), and
@@ -217,6 +221,9 @@ REASON_FUSE = "fuse_limit"
 REASON_OPERATOR = "operator_control"
 REASON_FUSE_PAUSED = "fuse_paused"
 REASON_COMBINED = "combined_limit"
+REASON_CHEAPER_LATER = "waiting_for_cheap_hours"
+REASON_WAKING = "waking_car"
+REASON_NOT_STARTING = "car_not_starting"
 _ORDER_REASONS = {MODE_MANUAL: REASON_MANUAL, MODE_TONIGHT: REASON_TONIGHT, MODE_DAILY: REASON_DAILY}
 REASONS = [
     REASON_NOT_INSTALLED,
@@ -253,6 +260,9 @@ REASONS = [
     REASON_OPERATOR,
     REASON_FUSE_PAUSED,
     REASON_COMBINED,
+    REASON_CHEAPER_LATER,
+    REASON_WAKING,
+    REASON_NOT_STARTING,
 ]
 
 # Start checks run on every balance update (Node-RED's trigger-state on
@@ -276,6 +286,12 @@ PHASE_MAX_ATTEMPTS = 2
 # Issue #194: a charge started outside PwMngt is followed through a short
 # "Paused" -- an Easee pauses for a moment while a charge starts.
 EXTERNAL_PAUSE_GRACE = timedelta(minutes=1)
+# Issue #198: a car that has waited for its hours may have gone to sleep.
+# Not charging WAKE_AFTER from the start, the charger is switched off for
+# WAKE_OFF_FOR and on again -- WAKE_MAX times; then it just stays on.
+WAKE_AFTER = timedelta(minutes=4)
+WAKE_OFF_FOR = timedelta(minutes=1)
+WAKE_MAX = 2
 # Node-RED waits 6 runs (of 45 s) while a charger is offline.
 OFFLINE_HOLD_RUNS = 6
 # Issue #194, "Beregninger på nat ladning": charge tonight and the daily
@@ -400,6 +416,9 @@ class ChargerInputs:
     house_phase: int | None = None
     # Issue #206: the phases the car is remembered to charge on.
     car_phases_known: int | None = None
+    # Issue #198: "Charge tonight" waits for a cheaper hour
+    # (data/car_night_plan.py).
+    night_hold: bool = False
 
 
 @dataclass
@@ -493,8 +512,15 @@ class ChargerControl:
     fuse_paused_mode: str | None = None
     fuse_room_since: datetime | None = None
     fuse_over_since: datetime | None = None
-    # The order a lost charger stopped -- it goes on to the same km.
+    # The order a lost charger stopped, or tonight's between two periods of
+    # its plan (#198) -- it goes on to the same km.
     offline_mode: str | None = None
+    # Issue #198: tonight's order was started but the car hasn't charged
+    # yet -- since when, how often it was woken, and until when the charger
+    # is off for that.
+    wake_since: datetime | None = None
+    wake_tries: int = 0
+    wake_off_until: datetime | None = None
     # The running (or paused) order was replaced by a new one of its kind.
     order_replaced: bool = False
     # The car took no more power -- kept until it charges again or is
@@ -1006,6 +1032,13 @@ def clear_order(control: ChargerControl, when: str) -> None:
     else:
         control.tonight_km, control.tonight_full = None, False
         control.tonight_night = None
+        clear_wake(control)
+
+
+def clear_wake(control: ChargerControl) -> None:
+    control.wake_since = None
+    control.wake_tries = 0
+    control.wake_off_until = None
 
 
 def daily_missing(charger: ChargerInputs) -> tuple[int | None, bool]:
@@ -1030,6 +1063,8 @@ def wanted_order(
     if not in_night(now):
         return None
     if has_tonight_order(control) and control.tonight_night == now.date():
+        if charger.night_hold:
+            return None
         return MODE_TONIGHT, control.tonight_km, control.tonight_full
     if (
         control.daily_done_night != now.date()
@@ -1245,8 +1280,37 @@ def run(
         control.reason = _ORDER_REASONS[mode]
         control.last_adjust = None if takeover else now
         control.wait_since = None
+        if control.wake_off_until is None:
+            control.wake_tries = 0
+        control.wake_off_until = None
+        watched = mode == MODE_TONIGHT and shared.charger_control and not takeover
+        control.wake_since = now if watched else None
         amount = "full" if control.target_full else f"{km} km" if not resume else f"to {control.target_km} km"
         log(cid, f"{'resume' if resume else 'start'} {mode} ({amount}), {control.phases} phase(s)")
+
+    def wake_car(cid: str, charger: ChargerInputs) -> bool:
+        """Issue #198: watch that tonight's charge gets going. True when
+        the charger was switched off to wake the car, or the car still has
+        time to start."""
+        control = ctl[cid]
+        if charger.state in _ACTIVE_STATES and (charger.power_w or 0) >= _CHARGING_AGAIN_W:
+            clear_wake(control)
+            return False
+        if control.wake_since is None:
+            return False
+        if now - control.wake_since < WAKE_AFTER:
+            return True
+        control.wake_since = None
+        if control.wake_tries >= WAKE_MAX:
+            control.wake_tries += 1
+            log(cid, "the car still doesn't charge -- the charger stays on")
+            return False
+        control.wake_tries += 1
+        control.offline_mode = control.mode
+        log(cid, f"the car doesn't charge, switching off and on ({control.wake_tries}/{WAKE_MAX})")
+        stop(cid, REASON_WAKING, STAGE_IDLE)
+        control.wake_off_until = now + WAKE_OFF_FOR
+        return True
 
     combined_a = combined_room_a(chargers, ctl, shared)
 
@@ -1321,6 +1385,11 @@ def run(
                 clear_fuse_pause(control)
                 finish(cid, REASON_ORDER_RESET)
                 continue
+            if control.fuse_paused_mode == MODE_TONIGHT and charger.night_hold:
+                # Issue #198: its period ended meanwhile.
+                control.offline_mode = MODE_TONIGHT
+                clear_fuse_pause(control)
+        if control.fuse_pause_since is not None:
             # An order placed meanwhile waits for the same room.
             order = wanted_order(charger, control, now)
             if order is not None and (
@@ -1355,7 +1424,10 @@ def run(
             if control.mode == MODE_TONIGHT and not has_tonight_order(control):
                 finish(cid, REASON_ORDER_RESET, charger)
                 continue
-            if charger.state == STATE_NO_DEMAND:
+            waking = control.mode == MODE_TONIGHT and wake_car(cid, charger)
+            if control.command != COMMAND_CHARGE:
+                continue
+            if charger.state == STATE_NO_DEMAND and not waking:
                 finish(cid, REASON_CAR_FULL)
                 continue
             if (
@@ -1365,26 +1437,37 @@ def run(
             ):
                 finish(cid, REASON_KM_REACHED, charger)
                 continue
+            if control.mode == MODE_TONIGHT and charger.night_hold:
+                control.offline_mode = MODE_TONIGHT
+                clear_wake(control)
+                # Not STAGE_IDLE: the charger still reads active for a moment.
+                stop(cid, REASON_CHEAPER_LATER)
+                continue
         wanted = wanted_order(charger, control, now)
         if wanted is not None and wanted[0] != control.mode:
             mode, km, full = wanted
-            if charger.state == STATE_NO_DEMAND:
+            waking = mode == MODE_TONIGHT and control.wake_off_until is not None
+            if waking and now < control.wake_off_until:
+                control.reason = REASON_WAKING
+                continue
+            if charger.state == STATE_NO_DEMAND and not waking:
                 if mode == MODE_MANUAL:
                     clear_order(control, WHEN_NOW)
                     control.reason = REASON_CAR_FULL
                 elif mode == MODE_DAILY:
                     control.daily_done_night = now.date()
                 continue
-            if charger.state in _IDLE_STATES or charger.state in _ACTIVE_STATES:
+            if charger.state in _IDLE_STATES or charger.state in _ACTIVE_STATES or waking:
+                resume = control.offline_mode == mode and (control.target_full or control.target_km is not None)
                 # A new order takes over whatever charges now; "Charge now"
                 # also over tonight's and the daily charge.
                 if not charging and not fuse_room(charger, control, shared, combined_a, FUSE_CUT_FACTOR):
                     # Issue #202: no room for even 6 A -- wait for it.
-                    control.target_km, control.target_full = order_target(charger, mode, km, full)
+                    if not resume:
+                        control.target_km, control.target_full = order_target(charger, mode, km, full)
                     control.mode = mode
                     pause(cid)
                     continue
-                resume = control.offline_mode == mode and (control.target_full or control.target_km is not None)
                 start_order(cid, charger, mode, km, full, resume)
                 charging = True
         if charging and control.mode in ORDER_MODES:
@@ -1449,6 +1532,8 @@ def run(
         if charging:
             _check_phase_attempts(cid, charger, control, now, log)
             active.append(cid)
+        elif has_tonight_order(control) and charger.night_hold:
+            control.reason = REASON_CHEAPER_LATER
         elif control.stage == STAGE_STOPPED:
             control.reason = REASON_STOP_HOLD
         elif has_tonight_order(control):
@@ -1548,6 +1633,11 @@ def run(
     if overloaded is not None:
         pause(overloaded)
 
+    for cid in running:
+        control = ctl[cid]
+        if control.command == COMMAND_CHARGE and control.mode == MODE_TONIGHT and control.wake_tries > WAKE_MAX:
+            control.reason = REASON_NOT_STARTING
+
     # Pass 3: starts.
     for cid, charger in chargers.items():
         control = ctl[cid]
@@ -1571,7 +1661,8 @@ def run(
         reason = start_reason(charger, control, other, shared)
         if reason is None:
             if has_tonight_order(control):
-                control.reason = REASON_ORDERED_TONIGHT
+                if control.wake_off_until is None:
+                    control.reason = _tonight_reason(charger)
             elif not price_ok(charger, shared):
                 control.reason = REASON_PRICE
             elif control.priority_repeats:
@@ -1590,6 +1681,10 @@ def run(
         control.last_adjust = now
         log(cid, f"start pv ({reason}), {control.phases} phase(s)")
     return result
+
+
+def _tonight_reason(charger: ChargerInputs) -> str:
+    return REASON_CHEAPER_LATER if charger.night_hold else REASON_ORDERED_TONIGHT
 
 
 def _watch_operator(charger: ChargerInputs, control: ChargerControl, now: datetime) -> None:
@@ -1750,8 +1845,7 @@ def _check_phase_attempts(
 # ---------------------------------------------------------------------------
 
 
-# The chargers' inputs, the main fuse (A) and the time of a run.
-RunListener = Callable[[dict[str, ChargerInputs], float | None, datetime], None]
+RunListener = Callable[[], None]
 
 
 class ChargerCommandController:
@@ -1773,7 +1867,11 @@ class ChargerCommandController:
         # select platform is set up after the sensors.
         self._defer_options: dict[str, str | None] = {}
         self._listeners: dict[str, Callable[[], None]] = {}
-        # Issue #198: told the inputs of each run (data/car_night_plan.py).
+        # Issue #198: when tonight's orders charge. Imported here, as the
+        # plan builds on this module.
+        from .car_night_plan import NightPlanner
+
+        self.planner = NightPlanner(hass, entry)
         self._run_listeners: list[RunListener] = []
         self._names: dict[str, str] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
@@ -1834,6 +1932,7 @@ class ChargerCommandController:
         self.cars.sessions[charger_id] = session_from_dict(data.get("car_session"))
         if isinstance(data.get("known_phases"), list):
             self._known_phases[charger_id] = data["known_phases"]
+        self.planner.restore(charger_id, data.get("night_plan"))
 
     def stored_data(self, charger_id: str) -> dict:
         until = self.deferred_until.get(charger_id)
@@ -1843,6 +1942,7 @@ class ChargerCommandController:
             "house_phase_learning": self.learners[charger_id].as_dict() if charger_id in self.learners else None,
             "car_session": session_to_dict(self.cars.session(charger_id)),
             "known_phases": self._known_phases.get(charger_id),
+            "night_plan": self.planner.stored(charger_id),
         }
 
     async def _async_setting_changed(self) -> None:
@@ -1899,6 +1999,10 @@ class ChargerCommandController:
         await self._async_end_skip_tonight(shared.now)
         loads = self._raw_fuse_loads()
         self._learn_house_phases(shared.now, loads)
+        for charger_id, charger in chargers.items():
+            self.planner.update(
+                charger_id, charger, self.controls[charger_id], self.cars, shared.fuse_a, shared.now
+            )
         shared.fuse_readable = all(load is not None for load in loads)
         if self._budget.battery(dt_util.utcnow()) is not None:
             shared.battery_grid_w = max(-(shared.battery_power_w or 0.0), 0.0)
@@ -1917,7 +2021,7 @@ class ChargerCommandController:
         for listener in list(self._listeners.values()):
             listener()
         for run_listener in list(self._run_listeners):
-            run_listener(chargers, shared.fuse_a, shared.now)
+            run_listener()
 
     async def _async_end_deferrals(self, now: datetime) -> None:
         """"4 hours" and "Until tomorrow" go back to "Inactive" when the
@@ -2266,6 +2370,8 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             "charge_now_full": control.now_full,
             "charge_tonight_km": control.tonight_km,
             "charge_tonight_full": control.tonight_full,
+            # Issue #198, for the card: when tonight's order charges.
+            "charge_tonight_periods": self._controller.planner.followed_periods(self._charger["id"], control),
             "car_phases": control.car_phases,
             "car_full": control.car_full,
             "phase_attempts": control.phase_attempts,

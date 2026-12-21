@@ -1,5 +1,7 @@
-"""When a car should charge tonight (issue #198, step 1): the plan is only
-shown -- data/charger_command.py still starts a night charge at midnight.
+"""When a car should charge tonight (issue #198). An order for a number of
+km ("Charge tonight") follows the plan (step 2a): data/charger_command.py
+waits while the plan says so (ChargerInputs.night_hold). For "full" and the
+daily charge the plan is only shown -- they still start at midnight.
 
 No Node-RED counterpart: "Beregninger på nat ladning" starts at midnight.
 
@@ -14,24 +16,28 @@ Rules (Claus 2026-12-18 / 2026-12-19):
 - A car whose phases aren't known is planned on 1 phase, so it reaches its
   target even if it can't use 3.
 
-Not included yet: the house's own load and the battery's charge in the
-same hours (step 3), and another end time than 06 (step 2).
+- A charge that falls BEHIND_KWH behind its plan (the fuse, a car that
+  wakes up late) gets the rest of the night planned again. It only stops
+  for cheaper hours later when that saves more than SPLIT_MIN_SAVING_KR,
+  and never when the plan has no more periods: then it goes on until done.
 
-From midnight the plan is kept as it was, so it can be held against what
-the charger did; only a new or cancelled order changes it.
+Not included yet: the house's own load and the battery's charge in the
+same hours (step 3), and another end time than 06 (step 2b).
+
+From midnight the plan is kept; only a new or cancelled order, or falling
+behind, changes it.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from ..const import CHARGER_TYPE_OTHER
@@ -39,12 +45,14 @@ from ..devices import charger_device_info
 from ..properties import hub_properties
 from ..properties.car_properties import DEFAULT_KM_PER_KWH, Car
 from .battery_charge_decision import auto_detect_tomorrow_prices_entity_id
-from .car_data import CHARGE_EFFICIENCY, CarState
+from .car_data import CHARGE_EFFICIENCY, CarSessions, CarState
 from .charger_command import (
+    COMMAND_CHARGE,
     FUSE_FACTOR,
     MODE_DAILY,
     MODE_TONIGHT,
     NIGHT_END_HOUR,
+    STAGE_RUNNING,
     VOLTAGE,
     ChargerCommandController,
     ChargerControl,
@@ -79,6 +87,11 @@ REASON_NO_PRICES = "no_prices"
 SPLIT_MIN_SAVING_KR = 2.0
 # Below this (kWh) nothing is left to charge.
 _MIN_KWH = 0.05
+# The km are whole numbers and a start takes a few minutes, so a little
+# less than planned isn't falling behind.
+BEHIND_KWH = 0.5
+# A lower power than this isn't used for planning the rest (6 A on 1 phase).
+_MIN_POWER_KW = 1.38
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +133,8 @@ class NightPlan:
     split: bool = False
     # What doesn't fit before 06 -- the charge then goes on until it is done.
     missing_kwh: float = 0.0
+    # How often the rest was planned again because the charge fell behind.
+    replanned: int = 0
 
 
 def _whole(hour: int, start_min: float, power_kw: float, price: float) -> HourCharge:
@@ -315,11 +330,13 @@ def plan_night(
     plan.state = PLAN_CHEAPEST
     plan.missing_kwh = round(missing, 1)
     plan.split = is_split(charges)
-    plan.hours = [
-        {"hour": c.hour, "kwh": round(c.kwh, 1), "price": round(c.price, 2)} for c in charges
-    ]
+    plan.hours = _shown_hours(charges)
     plan.periods = _periods(charges, midnight)
     return plan
+
+
+def _shown_hours(charges: list[HourCharge]) -> list[dict]:
+    return [{"hour": c.hour, "kwh": round(c.kwh, 1), "price": round(c.price, 2)} for c in charges]
 
 
 def _periods(charges: list[HourCharge], midnight: datetime) -> list[dict]:
@@ -375,6 +392,139 @@ def keep_plan(
     return control.daily_done_night == now.date() and night_order(charger, control, now) is None
 
 
+def is_followed(plan: NightPlan, control: ChargerControl) -> bool:
+    """Whether the order for tonight charges by this plan (step 2a: km)."""
+    return (
+        plan.state == PLAN_CHEAPEST
+        and plan.mode == MODE_TONIGHT
+        and not plan.full
+        and control.tonight_km is not None
+        and control.tonight_km == plan.km
+        and control.tonight_night is not None
+        and control.tonight_night.isoformat() == plan.night
+    )
+
+
+def _spans(plan: NightPlan) -> list[tuple[datetime, datetime]]:
+    return [
+        (datetime.fromisoformat(p["start"]), datetime.fromisoformat(p["end"])) for p in plan.periods
+    ]
+
+
+def _minutes_left(plan: NightPlan, now: datetime) -> float:
+    return sum(max(0.0, (end - max(start, now)).total_seconds() / 60) for start, end in _spans(plan))
+
+
+def _runs_tonight(control: ChargerControl) -> bool:
+    return control.command == COMMAND_CHARGE and control.mode == MODE_TONIGHT
+
+
+def night_hold(plan: NightPlan, control: ChargerControl, now: datetime) -> bool:
+    """Whether the order for tonight waits for its next period. Never
+    without a later one: what is left then charges until it is done."""
+    if not in_night(now) or not is_followed(plan, control):
+        return False
+    spans = _spans(plan)
+    if any(start <= now < end for start, end in spans):
+        return False
+    return any(start > now for start, _ in spans)
+
+
+def remaining_kwh(charger: ChargerInputs, control: ChargerControl, km_per_kwh: float) -> float | None:
+    """What the order for tonight still needs -- None when not known now."""
+    if charger.km_charged is None:
+        return None
+    begun = MODE_TONIGHT in (control.mode, control.fuse_paused_mode, control.offline_mode)
+    if begun and control.target_km is not None:
+        km = control.target_km - charger.km_charged
+    else:
+        km = control.tonight_km or 0
+    return max(0.0, km / km_per_kwh)
+
+
+def _plan_power_kw(plan: NightPlan) -> float:
+    return (plan.current_a or 0) * (plan.phases or 1) * VOLTAGE / 1000
+
+
+def is_behind(
+    plan: NightPlan, charger: ChargerInputs, control: ChargerControl, km_per_kwh: float, now: datetime
+) -> bool:
+    """The rest of the plan is too little for what is left -- unless it
+    already takes the whole rest of the night."""
+    left = remaining_kwh(charger, control, km_per_kwh)
+    if left is None:
+        return False
+    minutes = _minutes_left(plan, now)
+    end = datetime.combine(now.date(), datetime.min.time(), tzinfo=now.tzinfo) + timedelta(hours=NIGHT_END_HOUR)
+    if minutes >= (end - now).total_seconds() / 60 - 1:
+        return False
+    return left > minutes / 60 * _plan_power_kw(plan) + BEHIND_KWH
+
+
+def replan_rest(
+    plan: NightPlan,
+    charger: ChargerInputs,
+    control: ChargerControl,
+    km_per_kwh: float,
+    prices: dict[int, float],
+    now: datetime,
+) -> NightPlan:
+    """The rest of the night planned again, from now, at the power the car
+    really gets once it is past its start."""
+    kwh = remaining_kwh(charger, control, km_per_kwh) or 0.0
+    power_kw = _plan_power_kw(plan)
+    running = _runs_tonight(control)
+    if running and control.stage == STAGE_RUNNING and charger.power_w:
+        power_kw = max(_MIN_POWER_KW, min(power_kw, charger.power_w / 1000))
+    start = now.replace(second=0, microsecond=0)
+    if any(hour not in prices for hour in range(start.hour, NIGHT_END_HOUR)):
+        # Without every price the rest can't be compared: charge now.
+        return replace(
+            plan,
+            state=PLAN_MIDNIGHT,
+            reason=REASON_NO_PRICES,
+            periods=[{"start": start.isoformat(), "end": None}],
+            replanned=plan.replanned + 1,
+        )
+    charges, missing = choose_hours(prices, kwh, power_kw, start)
+    if running:
+        # A running charge only stops when it pays.
+        onwards = _from_now_on(prices, kwh, power_kw, start)
+        if sum(c.cost for c in onwards) - sum(c.cost for c in charges) <= SPLIT_MIN_SAVING_KR:
+            charges = onwards
+    midnight = datetime.combine(now.date(), datetime.min.time(), tzinfo=now.tzinfo)
+    past = [
+        {"start": begin.isoformat(), "end": min(end, start).isoformat()}
+        for begin, end in _spans(plan)
+        if begin < start
+    ]
+    rest = _periods(charges, midnight)
+    if past and rest and past[-1]["end"] == rest[0]["start"]:
+        rest[0]["start"] = past.pop()["start"]
+    return replace(
+        plan,
+        periods=past + rest,
+        hours=_shown_hours(charges),
+        split=len(past) + len(rest) > 1,
+        missing_kwh=round(missing, 1),
+        replanned=plan.replanned + 1,
+    )
+
+
+def _from_now_on(prices: dict[int, float], kwh: float, power_kw: float, start: datetime) -> list[HourCharge]:
+    """The charge without a stop, as far as the night goes."""
+    charges: list[HourCharge] = []
+    for hour in range(start.hour, NIGHT_END_HOUR):
+        if kwh <= _MIN_KWH:
+            break
+        charge = _whole(hour, start.minute if hour == start.hour else 0.0, power_kw, prices[hour])
+        if charge.kwh > kwh:
+            charge = _cut(charge, kwh, power_kw, at_end=False)
+        charges.append(charge)
+        kwh -= charge.kwh
+    return charges
+
+
 # ---------------------------------------------------------------------------
 # Home Assistant wiring.
 # ---------------------------------------------------------------------------
@@ -390,16 +540,88 @@ def night_prices(hass: HomeAssistant, entry: ConfigEntry, night: date, now: date
     )
 
 
-class _StoredPlan(ExtraStoredData):
-    def __init__(self, data: dict) -> None:
-        self._data = data
+class NightPlanner:
+    """Issue #198: each charger's night plan, worked out just before every
+    run of the charger command and handed to it as ChargerInputs.night_hold.
+    Kept over a restart with the command's own data."""
 
-    def as_dict(self) -> dict:
-        return self._data
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self._hass = hass
+        self._entry = entry
+        self.plans: dict[str, NightPlan] = {}
+        self._signatures: dict[str, list] = {}
+        self._failed: set[str] = set()
+
+    def restore(self, charger_id: str, data: object) -> None:
+        if not isinstance(data, dict):
+            return
+        try:
+            self.plans[charger_id] = NightPlan(**data["plan"])
+            self._signatures[charger_id] = data["signature"]
+        except (KeyError, TypeError):
+            self.plans.pop(charger_id, None)
+
+    def stored(self, charger_id: str) -> dict | None:
+        plan = self.plans.get(charger_id)
+        return {"plan": asdict(plan), "signature": self._signatures.get(charger_id)} if plan else None
+
+    def update(
+        self,
+        charger_id: str,
+        charger: ChargerInputs,
+        control: ChargerControl,
+        cars: CarSessions,
+        fuse_a: float | None,
+        now: datetime,
+    ) -> None:
+        """An error here must never keep a car from charging: without a
+        plan it starts at midnight. Logged once."""
+        try:
+            charger.night_hold = self._update(charger_id, charger, control, cars, fuse_a, now)
+            self._failed.discard(charger_id)
+        except Exception:  # noqa: BLE001
+            charger.night_hold = False
+            self.plans.pop(charger_id, None)
+            if charger_id not in self._failed:
+                LOGGER.exception("Night plan for %s failed", charger_id)
+                self._failed.add(charger_id)
+
+    def _update(
+        self,
+        charger_id: str,
+        charger: ChargerInputs,
+        control: ChargerControl,
+        cars: CarSessions,
+        fuse_a: float | None,
+        now: datetime,
+    ) -> bool:
+        car = cars.current_car(self._entry, charger_id)
+        signature = order_signature(charger, control, car)
+        plan = self.plans.get(charger_id)
+        if plan is None or not keep_plan(
+            plan, self._signatures.get(charger_id), signature, charger, control, now
+        ):
+            prices = night_prices(self._hass, self._entry, night_of(now), now)
+            car_state = cars.states.get(charger_id) or CarState()
+            plan = plan_night(charger, control, car, car_state, prices, fuse_a, now)
+        if charger.state not in (None, CHARGER_STATE_UNKNOWN):
+            self._signatures[charger_id] = signature
+        if in_night(now) and is_followed(plan, control):
+            km_per_kwh = car.km_per_kwh if car else DEFAULT_KM_PER_KWH
+            if is_behind(plan, charger, control, km_per_kwh, now):
+                prices = night_prices(self._hass, self._entry, night_of(now), now)
+                plan = replan_rest(plan, charger, control, km_per_kwh, prices, now)
+        self.plans[charger_id] = plan
+        return night_hold(plan, control, now)
+
+    def followed_periods(self, charger_id: str, control: ChargerControl) -> list[dict] | None:
+        """For the card: when the order for tonight charges."""
+        plan = self.plans.get(charger_id)
+        return plan.periods if plan is not None and is_followed(plan, control) else None
 
 
-class PwMngtCarNightPlanSensor(RestoreEntity, SensorEntity):
-    """Issue #198: the night plan per charger -- shown, not used."""
+class PwMngtCarNightPlanSensor(SensorEntity):
+    """Issue #198: the night plan per charger -- only shows NightPlanner's."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
@@ -412,67 +634,22 @@ class PwMngtCarNightPlanSensor(RestoreEntity, SensorEntity):
     def __init__(self, entry: ConfigEntry, charger: dict, controller: ChargerCommandController) -> None:
         self._attr_unique_id = f"{entry.entry_id}_{charger['id']}_car_night_plan"
         self._attr_device_info = charger_device_info(entry, charger)
-        self._entry = entry
         self._charger_id = charger["id"]
         self._controller = controller
-        self._plan: NightPlan | None = None
-        self._signature: list | None = None
-        self._failed = False
+        self._shown: NightPlan | None = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        last_data = await self.async_get_last_extra_data()
-        if last_data is not None:
-            self._restore(last_data.as_dict())
         self.async_on_remove(self._controller.async_add_run_listener(self._handle_run))
 
-    def _restore(self, data: dict) -> None:
-        try:
-            self._plan = NightPlan(**data["plan"])
-            self._signature = data["signature"]
-        except (KeyError, TypeError):
-            self._plan = None
-
-    @property
-    def extra_restore_state_data(self) -> ExtraStoredData:
-        return _StoredPlan(
-            {"plan": asdict(self._plan) if self._plan else None, "signature": self._signature}
-        )
-
     @callback
-    def _handle_run(self, chargers: dict[str, ChargerInputs], fuse_a: float | None, now: datetime) -> None:
-        """After each run of the charger command. An error here must never
-        reach the charging, and is logged once."""
-        try:
-            self._update(chargers[self._charger_id], fuse_a, now)
-            self._failed = False
-        except Exception:  # noqa: BLE001
-            if not self._failed:
-                LOGGER.exception("Night plan for %s failed", self._charger_id)
-            self._failed = True
-
-    def _update(self, charger: ChargerInputs, fuse_a: float | None, now: datetime) -> None:
-        control = self._controller.controls[self._charger_id]
-        cars = self._controller.cars
-        car = cars.current_car(self._entry, self._charger_id)
-        signature = order_signature(charger, control, car)
-        if self._plan is not None and keep_plan(
-            self._plan, self._signature, signature, charger, control, now
-        ):
-            plan = self._plan
-        else:
-            prices = night_prices(self.hass, self._entry, night_of(now), now)
-            car_state = cars.states.get(self._charger_id) or CarState()
-            plan = plan_night(charger, control, car, car_state, prices, fuse_a, now)
-        if charger.state not in (None, CHARGER_STATE_UNKNOWN):
-            self._signature = signature
-        if plan == self._plan and self._attr_native_value is not None:
+    def _handle_run(self) -> None:
+        plan = self._controller.planner.plans.get(self._charger_id)
+        if plan is None or plan == self._shown:
             return
-        self._plan = plan
+        self._shown = plan
         self._attr_native_value = plan.state
         self._attr_extra_state_attributes = {
             key: value for key, value in asdict(plan).items() if key != "state"
         }
         self.async_write_ha_state()
-
-    _attr_native_value: str | None = None

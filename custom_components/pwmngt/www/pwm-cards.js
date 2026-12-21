@@ -6185,6 +6185,9 @@ const PWM_EV_TEXTS = {
       operator_control: "Run by Enkel Energi",
       fuse_paused: "Paused – no room on the fuses, goes on by itself",
       combined_limit: "Turned down – the chargers' combined maximum",
+      waiting_for_cheap_hours: "Waiting for cheaper hours",
+      waking_car: "The car doesn't start – trying again",
+      car_not_starting: "The car doesn't charge – the charger is ready",
     },
     operatorNote: "Charging can't be controlled from Home Assistant while Enkel Energi runs the charger",
     chargeNow: "Charge now",
@@ -6198,6 +6201,8 @@ const PWM_EV_TEXTS = {
     chargeTonight: "Charge tonight",
     solar: "Solar charging",
     pausedUntil: (time) => `Paused until ${time}`,
+    chargesTonight: (periods) => `Charges tonight ${periods}`,
+    chargesAgain: (periods) => `Waiting for cheaper hours – charges ${periods}`,
     stoppedUntil: (time) => `Stopped – new start from ${time} at the earliest`,
     pausedMidnight: "Paused until midnight",
     stoppedPrice: (price) => `Stopped – sale ${price}`,
@@ -6337,6 +6342,9 @@ const PWM_EV_TEXTS = {
       operator_control: "Styres af Enkel Energi",
       fuse_paused: "På pause – ikke plads på sikringerne, fortsætter selv",
       combined_limit: "Skruet ned – ladernes samlede max",
+      waiting_for_cheap_hours: "Venter på billigere timer",
+      waking_car: "Bilen starter ikke – prøver igen",
+      car_not_starting: "Bilen lader ikke – laderen er klar",
     },
     operatorNote: "Ladningen kan ikke betjenes fra Home Assistant, mens Enkel Energi styrer laderen",
     chargeNow: "Lad nu",
@@ -6349,6 +6357,8 @@ const PWM_EV_TEXTS = {
     chargeTonight: "Lad i nat",
     solar: "Solladning",
     pausedUntil: (time) => `Pause til ${time}`,
+    chargesTonight: (periods) => `Lader i nat kl. ${periods}`,
+    chargesAgain: (periods) => `Venter på billigere timer – lader kl. ${periods}`,
     stoppedUntil: (time) => `Stoppet – ny start tidligst kl. ${time}`,
     pausedMidnight: "Pause til midnat",
     stoppedPrice: (price) => `Stoppet – salg ${price}`,
@@ -6506,7 +6516,8 @@ const PWM_EV_STATUS_TONES = {
   ok: ["surplus", "start_surplus", "start_battery_full", "startup", "unstable_sun", "phase_down", "phase_up",
     "phase_retry", "phase_switching", "manual_charge", "tonight_charge", "daily_charge", "external_charge"],
   wait: ["waiting_for_surplus", "waiting_for_priority", "stopped_recently", "ordered_tonight",
-    "charger_offline_hold", "deferred", "fuse_limit", "fuse_paused", "combined_limit"],
+    "charger_offline_hold", "deferred", "fuse_limit", "fuse_paused", "combined_limit",
+    "waiting_for_cheap_hours", "waking_car", "car_not_starting"],
   stop: ["price_above_max", "battery_below_buffer", "pv_share_too_low", "charger_offline", "external_stopped"],
   idle: ["no_car", "no_demand", "car_full", "km_reached", "order_reset", "not_installed"],
 };
@@ -6897,7 +6908,7 @@ class PwMEvCard extends HTMLElement {
     const holdUntil = this._commandAttr("stop_hold_until");
     const reason = this._commandAttr("reason") === "stopped_recently" && holdUntil
       ? t.stoppedUntil(this._time(holdUntil))
-      : t.reasons[this._commandAttr("reason")];
+      : this._tonightTimes(t) || t.reasons[this._commandAttr("reason")];
     const shown = [...chips.children].map((chip) => chip.textContent);
     // A full car has nothing to tell -- unless a charge is ordered.
     const quiet = this._carFull() && !this._order("now") && !this._order("tonight");
@@ -7220,6 +7231,17 @@ class PwMEvCard extends HTMLElement {
     const km = Number(this._commandAttr(`${prefix}_km`));
     if (full) return { km: null, full: true };
     return km > 0 ? { km, full: false } : null;
+  }
+
+  /** When tonight's order charges, while it waits (#198): the periods
+   * still to come. */
+  _tonightTimes(t) {
+    const text = { ordered_tonight: t.chargesTonight, waiting_for_cheap_hours: t.chargesAgain }[this._commandAttr("reason")];
+    const periods = this._commandAttr("charge_tonight_periods");
+    if (!text || !Array.isArray(periods)) return "";
+    const coming = periods.filter((period) => new Date(period.start) > new Date());
+    if (!coming.length) return "";
+    return text(coming.map((period) => `${this._time(period.start)}–${this._time(period.end)}`).join(", "));
   }
 
   _orderText(t, order) {
