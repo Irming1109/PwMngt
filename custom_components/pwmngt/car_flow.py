@@ -20,6 +20,7 @@ from .const import (
     CAR_DAILY_LIMITS,
     CAR_DAILY_NONE,
     CAR_DATA_UPDATED_ENTITY,
+    CAR_DEVICE,
     CAR_EFFICIENCY_ENTITY,
     CAR_KM_PER_KWH,
     CAR_NAME,
@@ -45,6 +46,12 @@ from .properties.car_properties import (
     car_name_error,
     km_per_kwh_from,
     standard_car,
+)
+from .helpers.car_detect_helper import (
+    CHARGE_LIMIT_MAX,
+    CHARGE_LIMIT_MIN,
+    car_devices,
+    find_car_fields,
 )
 from .helpers.state_helper import read_float_state
 
@@ -83,15 +90,30 @@ def _entity(*domains: str) -> selector.EntitySelector:
     return selector.EntitySelector(selector.EntitySelectorConfig(domain=list(domains)))
 
 
-def car_schema(charger_options: list[selector.SelectOptionDict], km_from_car: bool = False) -> vol.Schema:
+def _device_field(devices: dict[str, str]) -> dict:
+    """The car's device in Home Assistant (issue #215), {device id: name}."""
+    options = [selector.SelectOptionDict(value=device_id, label=name) for device_id, name in devices.items()]
+    return {
+        vol.Optional(CAR_DEVICE): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=options, mode=selector.SelectSelectorMode.DROPDOWN)
+        )
+    }
+
+
+def car_schema(
+    charger_options: list[selector.SelectOptionDict],
+    km_from_car: bool = False,
+    devices: dict[str, str] | None = None,
+) -> vol.Schema:
     """The dialog. The entity fields have no defaults: an emptied one must
     stay empty. Issue #211: the efficiency sensor comes right above km/kWh,
     which isn't shown while a sensor gives it (km_from_car) -- it can't be
-    set by hand then."""
+    set by hand then. devices: the cars the empty fields can be filled in
+    from, when a car is changed."""
     fields: dict = {
         vol.Required(CAR_NAME): selector.TextSelector(),
         vol.Required(CAR_BATTERY_KWH): _number(5, 250, 0.1, "kWh"),
-        vol.Required(CAR_CHARGE_LIMIT, default=DEFAULT_CHARGE_LIMIT): _number(50, 100, 1, "%"),
+        vol.Required(CAR_CHARGE_LIMIT, default=DEFAULT_CHARGE_LIMIT): _number(CHARGE_LIMIT_MIN, CHARGE_LIMIT_MAX, 1, "%"),
         vol.Optional(CAR_EFFICIENCY_ENTITY): _entity("sensor"),
     }
     if not km_from_car:
@@ -107,6 +129,7 @@ def car_schema(charger_options: list[selector.SelectOptionDict], km_from_car: bo
             vol.Optional(CAR_STANDARD_CHARGERS): selector.SelectSelector(
                 selector.SelectSelectorConfig(options=charger_options, mode=selector.SelectSelectorMode.DROPDOWN)
             ),
+            **(_device_field(devices) if devices else {}),
             vol.Optional(CAR_SOC_ENTITY): _entity("sensor"),
             vol.Optional(CAR_RANGE_ENTITY): _entity("sensor"),
             vol.Optional(CAR_DATA_UPDATED_ENTITY): _entity("sensor"),
@@ -117,6 +140,10 @@ def car_schema(charger_options: list[selector.SelectOptionDict], km_from_car: bo
 
 class PwMngtCarSubentryFlow(ConfigSubentryFlow):
     """Add or change a car."""
+
+    # Issue #215: what the car's own device could fill in -- None until the
+    # user has been asked for it.
+    _found: dict[str, Any] | None = None
 
     @property
     def _entry_of_flow(self):
@@ -138,7 +165,12 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
         return {}
 
     def _form(
-        self, step_id: str, values: dict[str, Any], errors: dict[str, str], km_from_car: bool = False
+        self,
+        step_id: str,
+        values: dict[str, Any],
+        errors: dict[str, str],
+        km_from_car: bool = False,
+        devices: dict[str, str] | None = None,
     ) -> SubentryFlowResult:
         options = [
             selector.SelectOptionDict(value=charger["id"], label=charger["name"])
@@ -146,7 +178,7 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
         ]
         return self.async_show_form(
             step_id=step_id,
-            data_schema=self.add_suggested_values_to_schema(car_schema(options, km_from_car), values),
+            data_schema=self.add_suggested_values_to_schema(car_schema(options, km_from_car, devices), values),
             errors=errors,
         )
 
@@ -195,6 +227,8 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
         entry = self._entry_of_flow
         if not ev_installed(entry) or not installed_chargers(entry):
             return self.async_abort(reason="no_chargers")
+        if user_input is None and self._found is None and car_devices(self.hass, entry, None):
+            return await self.async_step_pick_car()
         errors: dict[str, str] = {}
         if user_input is not None:
             errors = self._errors(user_input, None)
@@ -204,14 +238,34 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
         # Suggested: every charger that has no standard car yet.
         free = [c["id"] for c in installed_chargers(entry) if standard_car(entry, c["id"]) is None]
         suggested = {CAR_STANDARD_CHARGERS: free[0]} if free else {}
-        return self._form("user", user_input or suggested, errors)
+        return self._form("user", user_input or {**suggested, **(self._found or {})}, errors)
+
+    async def async_step_pick_car(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
+        """Issue #215: is the car in Home Assistant already? Only asked when
+        something there looks like a car."""
+        if user_input is None:
+            devices = car_devices(self.hass, self._entry_of_flow, None)
+            return self.async_show_form(
+                step_id="pick_car", data_schema=vol.Schema(_device_field(devices)), last_step=False
+            )
+        device_id = user_input.get(CAR_DEVICE)
+        self._found = find_car_fields(self.hass, device_id) if device_id else {}
+        return await self.async_step_user()
 
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
         entry = self._entry_of_flow
         subentry = self._get_reconfigure_subentry()
         km_from_car = bool(subentry.data.get(CAR_EFFICIENCY_ENTITY))
         errors: dict[str, str] = {}
-        if user_input is not None:
+        if user_input is not None and (device_id := user_input.pop(CAR_DEVICE, None)):
+            # Issue #215: only the empty fields, and shown before they are
+            # saved -- the user's own choices stay.
+            found = find_car_fields(self.hass, device_id)
+            new = {key: found[key] for key in _OPTIONAL_ENTITIES if key in found and not user_input.get(key)}
+            if new:
+                return self._form("reconfigure", {**user_input, **new}, {}, km_from_car)
+            errors = {CAR_DEVICE: "car_nothing_found"}
+        elif user_input is not None:
             errors = self._errors(user_input, subentry.subentry_id)
             if not errors:
                 title, data = self._take(user_input, subentry.subentry_id)
@@ -225,4 +279,7 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
         saved.pop(CAR_STANDARD_CHARGERS, None)
         if standard:
             saved[CAR_STANDARD_CHARGERS] = standard[0]
-        return self._form("reconfigure", user_input or saved, errors, km_from_car)
+        values = user_input or saved
+        missing = any(not values.get(key) for key in _OPTIONAL_ENTITIES)
+        devices = car_devices(self.hass, entry, subentry.subentry_id) if missing else None
+        return self._form("reconfigure", values, errors, km_from_car, devices)

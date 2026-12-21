@@ -317,6 +317,13 @@
         "reconfigure": "Change car"
       },
       "step": {
+        "pick_car": {
+          "title": "Is the car in Home Assistant?",
+          "description": "Choose the car, and PwMngt fills in the fields it can find on the next page, where you can correct them. Leave it empty if the car isn't in the list.",
+          "data": {
+            "car_device": "Car in Home Assistant"
+          }
+        },
         "user": {
           "title": "Add car",
           "description": "The last four fields are for a car that is in Home Assistant. Leave them empty for any other car - it charges as before.",
@@ -362,7 +369,8 @@
             "range_entity": "Range (optional)",
             "data_updated_entity": "Last updated (optional)",
             "refresh_entity": "Request new data (optional)",
-            "efficiency_entity": "Efficiency from the car (optional)"
+            "efficiency_entity": "Efficiency from the car (optional)",
+            "car_device": "Fill in from the car (optional)"
           },
           "data_description": {
             "charge_limit": "The percent the car itself stops at. 100 % unless you have set a limit in the car.",
@@ -373,7 +381,8 @@
             "range_entity": "The car's own sensor for the range. Percent is used when both are filled in.",
             "data_updated_entity": "The sensor with the time of the car's latest data.",
             "refresh_entity": "A button or script that makes the car send new data. Used at most 3 times per plug-in, since it wakes the car. If your integration has an action instead, put it in a script.",
-            "efficiency_entity": "The car's own efficiency sensor, used instead of km per kWh: km/kWh, kWh/100 km, Wh/km or mi/kWh. Km per kWh can't then be set by hand."
+            "efficiency_entity": "The car's own efficiency sensor, used instead of km per kWh: km/kWh, kWh/100 km, Wh/km or mi/kWh. Km per kWh can't then be set by hand.",
+            "car_device": "Choose the car, and the empty fields below are filled in with what PwMngt finds. You see them before they are saved."
           }
         }
       },
@@ -381,7 +390,8 @@
         "car_name_taken": "There is already a car with this name.",
         "car_name_invalid": "Choose another name.",
         "car_refresh_without_state": "Also fill in battery percent or range, otherwise there is nothing to ask for.",
-        "car_efficiency_unit": "The sensor must report km/kWh, kWh/100 km, Wh/km or mi/kWh."
+        "car_efficiency_unit": "The sensor must report km/kWh, kWh/100 km, Wh/km or mi/kWh.",
+        "car_nothing_found": "PwMngt found nothing for the empty fields on this car. Choose them yourself."
       },
       "abort": {
         "no_chargers": "Set up a charger first: Configure - EV Charging.",

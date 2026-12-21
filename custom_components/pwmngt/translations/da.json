@@ -317,6 +317,13 @@
         "reconfigure": "Ret bil"
       },
       "step": {
+        "pick_car": {
+          "title": "Er bilen i Home Assistant?",
+          "description": "Vælg bilen, så udfylder PwMngt de felter, den kan finde, på næste side, hvor du kan rette dem. Lad feltet stå tomt, hvis bilen ikke er på listen.",
+          "data": {
+            "car_device": "Bil i Home Assistant"
+          }
+        },
         "user": {
           "title": "Tilføj bil",
           "description": "De sidste fire felter er til en bil, der er i Home Assistant. Lad dem stå tomme for andre biler – de lader som hidtil.",
@@ -362,7 +369,8 @@
             "range_entity": "Rækkevidde (valgfri)",
             "data_updated_entity": "Sidst opdateret (valgfri)",
             "refresh_entity": "Anmod om nye data (valgfri)",
-            "efficiency_entity": "Effektivitet fra bilen (valgfri)"
+            "efficiency_entity": "Effektivitet fra bilen (valgfri)",
+            "car_device": "Udfyld fra bilen (valgfri)"
           },
           "data_description": {
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
@@ -373,7 +381,8 @@
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
             "data_updated_entity": "Sensoren med tidspunktet for bilens seneste data.",
             "refresh_entity": "En knap eller et script, der får bilen til at sende nye data. Bruges højst 3 gange pr. tilslutning, fordi det vækker bilen. Har din integration en handling i stedet, så læg den i et script.",
-            "efficiency_entity": "Bilens egen effektivitetssensor, som bruges i stedet for km pr. kWh: km/kWh, kWh/100 km, Wh/km eller mi/kWh. Km pr. kWh kan så ikke sættes i hånden."
+            "efficiency_entity": "Bilens egen effektivitetssensor, som bruges i stedet for km pr. kWh: km/kWh, kWh/100 km, Wh/km eller mi/kWh. Km pr. kWh kan så ikke sættes i hånden.",
+            "car_device": "Vælg bilen, så udfyldes de tomme felter herunder med det, PwMngt finder. Du ser dem, før de gemmes."
           }
         }
       },
@@ -381,7 +390,8 @@
         "car_name_taken": "Der er allerede en bil med det navn.",
         "car_name_invalid": "Vælg et andet navn.",
         "car_refresh_without_state": "Udfyld også batteriprocent eller rækkevidde, ellers er der intet at spørge efter.",
-        "car_efficiency_unit": "Sensoren skal melde km/kWh, kWh/100 km, Wh/km eller mi/kWh."
+        "car_efficiency_unit": "Sensoren skal melde km/kWh, kWh/100 km, Wh/km eller mi/kWh.",
+        "car_nothing_found": "PwMngt fandt intet til de tomme felter på denne bil. Vælg dem selv."
       },
       "abort": {
         "no_chargers": "Sæt først en lader op: Konfigurer – EV Charging.",

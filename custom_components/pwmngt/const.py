@@ -670,6 +670,21 @@ CAR_REFRESH_ENTITY = "refresh_entity"
 CAR_EFFICIENCY_ENTITY = "efficiency_entity"
 # Measured by PwMngt; the dialog shows it and can correct it.
 CAR_PHASES = "phases"
+# Issue #215: not saved -- the car's device in Home Assistant, which the
+# dialog fills in the fields above from.
+CAR_DEVICE = "car_device"
+# The translation_keys of the integrations PwMngt knows, by field (see
+# helpers/car_detect_helper.py). Kia/Hyundai: from Claus's Niro 2026-12-21.
+CAR_AUTO_DETECT_KEYS: dict[str, dict[str, str]] = {
+    "kia_uvo": {
+        CAR_SOC_ENTITY: "ev_battery_percentage",
+        CAR_RANGE_ENTITY: "ev_driving_range",
+        CAR_DATA_UPDATED_ENTITY: "last_updated_at",
+        CAR_REFRESH_ENTITY: "force_refresh",
+        CAR_EFFICIENCY_ENTITY: "power_consumption_30d",
+        CAR_CHARGE_LIMIT: "ev_charge_limits_ac",
+    },
+}
 # The dialog's choices for it: PwMngt finds them, or set by hand.
 CAR_PHASES_AUTO = "auto"
 CAR_PHASES_OPTIONS = [CAR_PHASES_AUTO, "1", "2", "3"]
