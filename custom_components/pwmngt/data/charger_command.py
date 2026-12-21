@@ -297,6 +297,9 @@ DAY_END_HOUR = 20
 PRIORITY_REPEATS = 6
 
 VOLTAGE = 230.0
+# A full phase may read a little above 16 A x 230 V (the grid is often
+# 235-240 V) without being two.
+_PHASE_POWER_TOLERANCE = 1.1
 MIN_CURRENT_A = 6
 # Node-RED's start thresholds: 1450 / 2900 / 4350 W for 1/2/3 phases.
 START_W_PER_PHASE = 1450.0
@@ -1058,6 +1061,19 @@ def _paused_order_reset(control: ChargerControl) -> bool:
     return control.fuse_paused_mode == MODE_TONIGHT and not has_tonight_order(control)
 
 
+def operator_phases(charger: ChargerInputs, control: ChargerControl) -> int:
+    """Issue #202: the phases an operator's charge draws on. Until they are
+    measured (about a minute) the charger's last ones may be another car's,
+    so at least as many as the power needs: 9.6 kW counted on 1 phase is
+    42 A and paused the other charger for nothing (Claus 2026-12-21)."""
+    measured = charger.measured_phases or charger.session_phases
+    if measured:
+        return measured
+    amps = (charger.power_w or 0) / VOLTAGE
+    needed = math.ceil(amps / (CHARGER_MAX_CURRENT_A * _PHASE_POWER_TOLERANCE))
+    return min(max(calc_phases(charger, control), needed), 3)
+
+
 def combined_room_a(
     chargers: dict[str, ChargerInputs], ctl: dict[str, ChargerControl], shared: SharedInputs
 ) -> int | None:
@@ -1066,7 +1082,7 @@ def combined_room_a(
     drawn = 0.0
     for cid, charger in chargers.items():
         if charger.installed and ctl[cid].operator and charger.state in _ACTIVE_STATES:
-            drawn += (charger.power_w or 0) / (VOLTAGE * calc_phases(charger, ctl[cid]))
+            drawn += (charger.power_w or 0) / (VOLTAGE * operator_phases(charger, ctl[cid]))
     if drawn < 1:
         return None
     return max(shared.max_combined_a - js_round(drawn), 0)
