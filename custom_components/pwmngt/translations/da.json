@@ -698,6 +698,9 @@
           "car_phases": {
             "name": "Bilens faser"
           },
+          "car_full": {
+            "name": "Bilen er fuld"
+          },
           "phase_attempts": {
             "name": "Faseforsøg"
           },

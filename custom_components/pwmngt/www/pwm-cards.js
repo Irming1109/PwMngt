@@ -6490,7 +6490,8 @@ const PWM_EV_CAR_FULL_STATE = "No demand";
 // const.py's charger type for a charger only measured by an energy meter (#89).
 const PWM_EV_TYPE_OTHER = "Other";
 const PWM_EV_NO_CAR_STATE = "No car connected";
-const PWM_EV_NO_KM_STATES = [PWM_EV_CAR_FULL_STATE, PWM_EV_NO_CAR_STATE];
+// The charger's State with a car that isn't charging.
+const PWM_EV_RESTING_STATES = ["Inactive", "Paused"];
 const PWM_EV_SOLAR_COLOR = "#ffb300";
 const PWM_EV_GRID_COLOR = "#1e88e5";
 // The battery's colour in pwm-power-flow-card.
@@ -6896,8 +6897,9 @@ class PwMEvCard extends HTMLElement {
       ? t.stoppedUntil(this._time(holdUntil))
       : t.reasons[this._commandAttr("reason")];
     const shown = [...chips.children].map((chip) => chip.textContent);
-    const carFull = (this._state("state") || {}).state === PWM_EV_CAR_FULL_STATE;
-    if (reason && !carFull && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
+    // A full car has nothing to tell -- unless a charge is ordered.
+    const quiet = this._carFull() && !this._order("now") && !this._order("tonight");
+    if (reason && !quiet && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
     const car = this._carBox(t);
     if (car) content.appendChild(car);
     const km = this._kmBar(t);
@@ -6986,7 +6988,8 @@ class PwMEvCard extends HTMLElement {
     const mode = this._commandAttr("mode");
     if (command.state === "charge" && t.modes[mode] && !this._operatorControlled()) add(mode === "pv" ? "solar" : "net", t.modes[mode]);
     const state = this._state("state");
-    if (state && t.states[state.state]) add(PWM_EV_STATE_CHIP_CLASSES[state.state] || "", t.states[state.state]);
+    const shown = this._carFull() ? PWM_EV_CAR_FULL_STATE : (state || {}).state;
+    if (t.states[shown]) add(PWM_EV_STATE_CHIP_CLASSES[shown] || "", t.states[shown]);
     const km = this._number("km");
     if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km), this._sessionKwh())}`);
     const last = this._noCar() ? this._lastCharge(t) : "";
@@ -7088,8 +7091,7 @@ class PwMEvCard extends HTMLElement {
   /** Km charged against what is still missing -- an order or the daily charge. */
   _kmBar(t) {
     // Nothing is missing from a car that is full or not there.
-    const charger = this._state("state");
-    if (charger && PWM_EV_NO_KM_STATES.includes(charger.state)) return null;
+    if (this._carFull() || this._noCar()) return null;
     const mode = this._commandAttr("mode");
     const ordering = this._ordering();
     // The daily charge is only missing something when it charges in the
@@ -7238,9 +7240,12 @@ class PwMEvCard extends HTMLElement {
   }
 
   /** "No demand": the car takes no power -- full, or held by its own
-   * charge limit or timer, which the card cannot tell apart. */
+   * charge limit or timer, which the card cannot tell apart. The charger
+   * is stopped right after and then only says "Inactive", so Charger
+   * command remembers it (Claus 2026-12-21). */
   _carFull() {
-    return this._chargerIs(PWM_EV_CAR_FULL_STATE);
+    return this._chargerIs(PWM_EV_CAR_FULL_STATE)
+      || (this._commandAttr("car_full") === true && PWM_EV_RESTING_STATES.some((state) => this._chargerIs(state)));
   }
 
   _chargerIs(state) {
@@ -7552,7 +7557,6 @@ class PwMEvCard extends HTMLElement {
       pwmLinkText(this, note, t.noneLower, dailyId, "text-link");
       return note;
     }
-    const charger = this._state("state");
     const skipped = skip.state === "on";
     // A full car takes nothing tonight (the switch would promise a top-up)
     // -- a line with the limit and the same shortcut to it instead.
@@ -7563,7 +7567,7 @@ class PwMEvCard extends HTMLElement {
       return note;
     };
     const target = daily === PWM_EV_DAILY_FULL ? t.fullLower : t.km(daily);
-    if (charger && charger.state === PWM_EV_CAR_FULL_STATE) return line(t.dailyCarFull)(target);
+    if (this._carFull()) return line(t.dailyCarFull)(target);
     // "Charge period" leaves the coming night out: nothing to skip.
     if (this._commandAttr("daily_tonight") === false) {
       const note = line(t.dailyNotTonight)(target);

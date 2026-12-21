@@ -300,6 +300,9 @@ VOLTAGE = 230.0
 # A full phase may read a little above 16 A x 230 V (the grid is often
 # 235-240 V) without being two.
 _PHASE_POWER_TOLERANCE = 1.1
+# A full car may still draw a little (heating, balancing) -- from here it
+# really charges (6 A on 1 phase is 1380 W).
+_CHARGING_AGAIN_W = 1000
 MIN_CURRENT_A = 6
 # Node-RED's start thresholds: 1450 / 2900 / 4350 W for 1/2/3 phases.
 START_W_PER_PHASE = 1450.0
@@ -494,6 +497,10 @@ class ChargerControl:
     offline_mode: str | None = None
     # The running (or paused) order was replaced by a new one of its kind.
     order_replaced: bool = False
+    # The car took no more power -- kept until it charges again or is
+    # unplugged: "No demand" is gone seconds later, when the charger is
+    # stopped (Claus 2026-12-21). Only shown, nothing is decided from it.
+    car_full: bool = False
 
 
 _DATE_FIELDS = ("tonight_night", "daily_done_night")
@@ -1061,6 +1068,16 @@ def _paused_order_reset(control: ChargerControl) -> bool:
     return control.fuse_paused_mode == MODE_TONIGHT and not has_tonight_order(control)
 
 
+def note_car_full(charger: ChargerInputs, control: ChargerControl) -> None:
+    """Remember for the card that the car is full (ChargerControl.car_full)."""
+    if charger.state == STATE_NO_DEMAND:
+        control.car_full = True
+    elif charger.state == STATE_NO_CAR or (
+        charger.state in _ACTIVE_STATES and (charger.power_w or 0) >= _CHARGING_AGAIN_W
+    ):
+        control.car_full = False
+
+
 def operator_phases(charger: ChargerInputs, control: ChargerControl) -> int:
     """Issue #202: the phases an operator's charge draws on. Until they are
     measured (about a minute) the charger's last ones may be another car's,
@@ -1241,6 +1258,7 @@ def run(
         if not charger.installed:
             stop(cid, REASON_NOT_INSTALLED, STAGE_IDLE)
             continue
+        note_car_full(charger, control)
         if control.operator:
             _watch_operator(charger, control, now)
             continue
@@ -2249,6 +2267,7 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             "charge_tonight_km": control.tonight_km,
             "charge_tonight_full": control.tonight_full,
             "car_phases": control.car_phases,
+            "car_full": control.car_full,
             "phase_attempts": control.phase_attempts,
             "last_phases": control.last_phases,
             "deferred_until": until.isoformat() if until else None,
