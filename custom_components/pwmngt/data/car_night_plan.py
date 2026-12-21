@@ -7,7 +7,8 @@ No Node-RED counterpart: "Beregninger på nat ladning" starts at midnight.
 
 Rules (Claus 2026-12-18 / 2026-12-19):
 - "Charge tonight" and the daily charge run in the cheapest hours between
-  00 and 06. With both, the larger one counts.
+  00 and 06. An order turns the daily charge off for its night, whichever
+  is larger (Claus 2026-12-21).
 - Km are known: km / km per kWh at the charger (how the km charged are
   counted, data/charger_data.py). "Full" needs the car's percent and
   battery size, plus the charging loss; without them it starts at midnight.
@@ -223,22 +224,19 @@ def night_order(
     charger: ChargerInputs, control: ChargerControl, now: datetime
 ) -> tuple[str, int | None, bool] | None:
     """What the coming (or running) night should charge: (mode, km, full).
-    The larger of "Charge tonight" and the daily charge."""
+    "Charge tonight" instead of the daily charge, like wanted_order()."""
     night = night_of(now)
-    tonight = None
     if has_tonight_order(control) and control.tonight_night == night:
-        tonight = (MODE_TONIGHT, control.tonight_km, control.tonight_full)
-        if control.tonight_full:
-            return tonight
+        return MODE_TONIGHT, control.tonight_km, control.tonight_full
     if (
         control.daily_done_night != night
         and not charger.skip_tonight
         and daily_tonight(now, charger.every_day)
     ):
         km, full = daily_missing(charger)
-        if full or (km is not None and (tonight is None or km > (tonight[1] or 0))):
+        if full or km is not None:
             return MODE_DAILY, km, full
-    return tonight
+    return None
 
 
 def plan_phases(charger: ChargerInputs, control: ChargerControl) -> tuple[int, bool]:
@@ -359,14 +357,13 @@ def _periods(charges: list[HourCharge], midnight: datetime) -> list[dict]:
 
 def order_signature(charger: ChargerInputs, control: ChargerControl, car: Car | None) -> list:
     """What the user has asked for -- a change replans a running night.
-    JSON-safe; without the km left, which fall while the car charges."""
+    JSON-safe; without the km left, which fall while the car charges. The
+    daily charge's settings mean nothing while there is an order."""
+    daily = [charger.daily_km, charger.daily_full, charger.every_day, charger.skip_tonight]
     return [
         control.tonight_km,
         control.tonight_full,
-        charger.daily_km,
-        charger.daily_full,
-        charger.every_day,
-        charger.skip_tonight,
+        *([None] * len(daily) if has_tonight_order(control) else daily),
         car.car_id if car else None,
     ]
 

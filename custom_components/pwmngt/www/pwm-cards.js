@@ -6229,6 +6229,8 @@ const PWM_EV_TEXTS = {
     close: "Close",
     dailyOn: "Top up the car tonight",
     dailyOff: "Not topped up tonight",
+    dailyOrdered: "You have ordered Charge tonight",
+    dailyDone: "Tonight's charge is done",
     dailyTarget: (limit) => `Daily charge: ${limit}`,
     dailyNotTonight: (limit) => `No daily charge tonight (weekdays only) – daily charge: ${limit}`,
     dailyCarFull: (limit, skipped) => `The car is full – daily charge: ${limit}${skipped ? " (not tonight)" : ""}`,
@@ -6385,6 +6387,8 @@ const PWM_EV_TEXTS = {
     close: "Luk",
     dailyOn: "Efterfyld bilen i nat",
     dailyOff: "Efterfyldes ikke i nat",
+    dailyOrdered: "Du har bestilt Lad i nat",
+    dailyDone: "Nattens opladning er færdig",
     dailyTarget: (limit) => `Daglig opladning: ${limit}`,
     dailyNotTonight: (limit) => `Efterfyldes ikke i nat (kun hverdage) – daglig opladning: ${limit}`,
     dailyCarFull: (limit, skipped) => `Bilen er fuld – daglig opladning: ${limit}${skipped ? " (ikke i nat)" : ""}`,
@@ -6644,6 +6648,7 @@ const PWM_EV_CARD_STYLE = `
            border-color: var(--primary-color); }
   .daily { width:100%; margin-top:8px; padding:10px 12px; display:flex; align-items:center; gap:12px; text-align:left; }
   .daily.off { border-color: var(--warning-color, #ffa600); }
+  .daily.locked { border-color: var(--divider-color, #444); cursor:default; }
   .daily .text { flex:1; min-width:0; }
   .daily .sub { margin-top:2px; font-size:.85em; color: var(--secondary-text-color); }
   .daily .switch { flex:none; position:relative; width:36px; height:20px; border-radius:10px;
@@ -6772,11 +6777,13 @@ class PwMEvCard extends HTMLElement {
   }
 
   /** Whether the daily charge runs in the coming night: not on a night
-   * "Charge period" leaves out, nor when it is skipped. */
+   * "Charge period" leaves out, nor when it is skipped, done or replaced by
+   * "Charge tonight" (Claus 2026-12-21). */
   _dailyTonight() {
     const daily = this._dailyLimit();
     return Boolean(daily) && daily !== PWM_EV_DAILY_NONE
       && this._commandAttr("daily_tonight") !== false
+      && !this._commandAttr("daily_off")
       && (this._state("skip") || {}).state !== "on";
   }
 
@@ -7606,16 +7613,24 @@ class PwMEvCard extends HTMLElement {
     // tap to change" read as if the km were what a tap changes (Claus
     // 2026-12-19). The km open "Daily charge limit" (like the battery
     // card's price, #143) -- the rest of the row is the switch.
+    // "Charge tonight" turns it off for its night (Claus 2026-12-21): the
+    // switch shows that, and comes back by itself when it is cancelled.
+    const off = { order: t.dailyOrdered, done: t.dailyDone }[this._commandAttr("daily_off")];
+    const isOff = Boolean(off) || skipped;
     const text = this._div("text", "");
     const sub = this._div("sub", period ? `${t.dailyTarget(target)} · ${period}` : t.dailyTarget(target));
     pwmLinkText(this, sub, target, dailyId, "text-link", true);
     if (period) pwmLinkText(this, sub, period, periodId, "text-link", true);
-    text.append(this._div("", skipped ? t.dailyOff : t.dailyOn), sub);
+    text.append(this._div("", isOff ? t.dailyOff : t.dailyOn));
+    if (off) text.appendChild(this._div("sub", off));
+    text.appendChild(sub);
+    // Not disabled: the links in it must still work.
     const button = this._button(text,
-      () => this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
-      skipped ? "daily off" : "daily");
+      () => off || this._callHa("switch", skipped ? "turn_off" : "turn_on", { entity_id: this._ids.skip }),
+      isOff ? `daily off${off ? " locked" : ""}` : "daily");
+    if (off) button.setAttribute("aria-disabled", "true");
     button.setAttribute("role", "switch");
-    button.setAttribute("aria-checked", String(!skipped));
+    button.setAttribute("aria-checked", String(!isOff));
     button.appendChild(this._div("switch", ""));
     return button;
   }

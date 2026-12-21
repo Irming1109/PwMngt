@@ -171,6 +171,9 @@ MODE_PV = "pv"
 MODE_MANUAL = "manual"
 MODE_TONIGHT = "tonight"
 MODE_DAILY = "daily"
+# daily_off(): why the daily charge doesn't run tonight.
+DAILY_OFF_ORDER = "order"
+DAILY_OFF_DONE = "done"
 MODE_EXTERNAL = "external"
 ORDER_MODES = (MODE_MANUAL, MODE_TONIGHT, MODE_DAILY)
 # The charger's State reads "Active - manual" in these modes, which locks
@@ -995,6 +998,15 @@ def daily_tonight(now: datetime, every_day: bool) -> bool:
     promise a charge on a weekend night."""
     midnight = datetime.combine(night_of(now), datetime.min.time(), tzinfo=now.tzinfo)
     return period_ok(midnight, every_day)
+
+
+def daily_off(control: ChargerControl, now: datetime) -> str | None:
+    """Why the daily charge doesn't run (any more) in the coming or running
+    night, for the card: DAILY_OFF_ORDER -- "Charge tonight" runs instead
+    (Claus 2026-12-21) -- or DAILY_OFF_DONE."""
+    if has_tonight_order(control) and control.tonight_night == night_of(now):
+        return DAILY_OFF_ORDER
+    return DAILY_OFF_DONE if control.daily_done_night == night_of(now) else None
 
 
 _ORDER_MODE = {WHEN_NOW: MODE_MANUAL, WHEN_TONIGHT: MODE_TONIGHT}
@@ -2390,5 +2402,6 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             "daily_tonight": (
                 daily_tonight(now, car.charge_period == CAR_PERIOD_EVERY_DAY) if car else None
             ),
+            "daily_off": daily_off(control, now),
         }
         self.async_write_ha_state()
