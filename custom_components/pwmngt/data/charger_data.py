@@ -99,6 +99,10 @@ UPDATE_INTERVAL = timedelta(seconds=10)
 # session energy -- an Easee reports about every 1 kWh.
 MAX_ADD_GAP = timedelta(minutes=1)
 MAX_ADDED_KWH = 2.0
+# A new count climbs in steps of about 1 kWh, so a rise above this back to
+# what was reported before a fall (at most as much over it, for the last
+# kWh the charger kept to itself) is the old count again.
+REPORT_STEP_KWH = 1.5
 # The Easee integration reports 0 for a moment before the real value after a
 # reload or a restart: a session energy that falls within this long of the
 # charger's return is not taken as a new count.
@@ -219,6 +223,14 @@ def session_kwh(
     return energy_kwh
 
 
+def _before_fall(value) -> tuple[float, float] | None:
+    """SessionEnergy.before_fall from the restored attribute."""
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    reported, earlier = _float(value[0]), _float(value[1])
+    return None if reported is None or earlier is None else (reported, earlier)
+
+
 class SessionEnergy:
     """The energy charged since the car was plugged in, from the charger's
     own reports.
@@ -239,6 +251,11 @@ class SessionEnergy:
     the car leaving starts over -- always, also when the charger reported 0
     all along and only the estimate had counted (Rene 2026-12-20).
 
+    But the fall can be a false one: an Easee reported 0 at the end of
+    Enkel's night and the same 45.9 kWh again after a restart, so the night
+    was counted twice (Claus 2026-12-21). When the report comes back to
+    what it was before the fall, the fall is undone (_same_count()).
+
     The estimate survives a restart (restore()): an Easee doesn't send the
     session's last kWh while the car stays plugged in, so a charge that
     stopped between two reports would otherwise fall back to the last
@@ -252,12 +269,20 @@ class SessionEnergy:
     def _reset(self) -> None:
         self.reported_kwh: float | None = None
         self.earlier_kwh = 0.0
+        # The report before it last fell, and earlier_kwh at that time.
+        self.before_fall: tuple[float, float] | None = None
         self.added_kwh = 0.0
         self.shown_kwh: float | None = None
         self._power_w: float | None = None
         self._at: datetime | None = None
 
-    def restore(self, reported_kwh: float | None, shown_kwh: float | None, earlier_kwh: float | None) -> None:
+    def restore(
+        self,
+        reported_kwh: float | None,
+        shown_kwh: float | None,
+        earlier_kwh: float | None,
+        before_fall: tuple[float, float] | None = None,
+    ) -> None:
         """Go on from before a restart. Replaces what an update before it may
         have read; has the car left since, the next update starts over."""
         if reported_kwh is None or shown_kwh is None or shown_kwh < reported_kwh:
@@ -267,7 +292,17 @@ class SessionEnergy:
         self.earlier_kwh = earlier_kwh or 0.0
         self.added_kwh = min(MAX_ADDED_KWH, max(0.0, shown_kwh - reported_kwh - self.earlier_kwh))
         self.shown_kwh = shown_kwh
+        self.before_fall = before_fall
         self._away = True
+
+    def _same_count(self, reported_kwh: float) -> bool:
+        """The report is back at the count it fell from."""
+        if self.before_fall is None:
+            return False
+        over = reported_kwh - self.before_fall[0]
+        return over == 0 or (
+            0 < over <= REPORT_STEP_KWH and reported_kwh - (self.reported_kwh or 0.0) > REPORT_STEP_KWH
+        )
 
     def update(
         self, reported_kwh: float | None, power_w: float | None, now: datetime, connected: bool
@@ -293,9 +328,13 @@ class SessionEnergy:
         elif reported_kwh < self.reported_kwh:
             if self._back_at is not None and now - self._back_at < REPORT_SETTLE:
                 return self.shown_kwh
+            self.before_fall = (self.reported_kwh, self.earlier_kwh)
             self.earlier_kwh = self.shown_kwh or 0.0
             self.added_kwh = 0.0
         elif reported_kwh != self.reported_kwh:
+            if self._same_count(reported_kwh):
+                self.earlier_kwh = self.before_fall[1]
+                self.before_fall = None
             self.added_kwh = 0.0
         elif self._at is not None and self._power_w:
             seconds = min((now - self._at).total_seconds(), MAX_ADD_GAP.total_seconds())
@@ -423,6 +462,9 @@ class ChargerData:
     # Charged before the charger last started its count over, with the same
     # car plugged in (SessionEnergy.earlier_kwh).
     earlier_session_kwh: float = 0.0
+    # What it reported before that, should the count come back
+    # (SessionEnergy.before_fall).
+    before_fall: tuple[float, float] | None = None
     # When the car plugged in last charged.
     session_end: datetime | None = None
     # The last car's charge, kept after it has left: an Enkel night is over
@@ -498,10 +540,14 @@ class ChargerTracker:
 
     @callback
     def restore_session_energy(
-        self, reported_kwh: float | None, shown_kwh: float | None, earlier_kwh: float | None
+        self,
+        reported_kwh: float | None,
+        shown_kwh: float | None,
+        earlier_kwh: float | None,
+        before_fall: tuple[float, float] | None,
     ) -> None:
         """km charged from before a restart (SessionEnergy.restore())."""
-        self._session_energy.restore(reported_kwh, shown_kwh, earlier_kwh)
+        self._session_energy.restore(reported_kwh, shown_kwh, earlier_kwh, before_fall)
 
     @callback
     def restore_sessions(self, current: LastSession | None, last: LastSession | None) -> None:
@@ -568,6 +614,7 @@ class ChargerTracker:
             charger_type, self._session_energy, reported, power_w, now, status not in _STATUS_NO_CAR
         )
         data.earlier_session_kwh = self._session_energy.earlier_kwh
+        data.before_fall = self._session_energy.before_fall
 
     async def _async_update(self, _now: datetime | None = None) -> None:
         self._update()
@@ -792,6 +839,7 @@ PwM_CHARGER_DATA_SENSORS: list[ChargerDataSensorDescription] = [
             "session_energy_kwh": None if data.session_kwh is None else round(data.session_kwh, 3),
             "reported_session_energy_kwh": data.reported_session_kwh,
             "earlier_session_energy_kwh": round(data.earlier_session_kwh, 3),
+            "energy_before_fall": list(data.before_fall) if data.before_fall else None,
             "session_end": data.session_end.isoformat() if data.session_end else None,
             "last_session_energy_kwh": data.last_session.kwh if data.last_session else None,
             "last_session_km": data.last_session.km if data.last_session else None,
@@ -855,6 +903,7 @@ class PwMngtChargerDataSensor(RestoreEntity, SensorEntity):
                     _float(last_state.attributes.get("reported_session_energy_kwh")),
                     _float(last_state.attributes.get("session_energy_kwh")),
                     _float(last_state.attributes.get("earlier_session_energy_kwh")),
+                    _before_fall(last_state.attributes.get("energy_before_fall")),
                 )
                 attributes = last_state.attributes
                 self._tracker.restore_sessions(

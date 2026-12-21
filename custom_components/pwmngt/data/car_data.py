@@ -67,6 +67,8 @@ NIGHT_REQUEST_TO_HOUR = 6
 DATA_TIME_MARGIN = timedelta(minutes=1)
 # The part of the charger's kWh that ends in the car's battery.
 CHARGE_EFFICIENCY = 0.9
+# From here the card says the figures are worked out, not the car's own.
+ESTIMATED_MIN_KWH = 0.5
 KM_PER_MILE = 1.609344
 
 # Refresh entity domain -> the service that triggers it.
@@ -117,6 +119,8 @@ class CarState:
     """The car's battery now -- known only with data from this session."""
 
     known: bool = False
+    # The charge since the car's own data is worked out and added.
+    estimated: bool = False
     soc: float | None = None
     range_km: float | None = None
     updated_at: datetime | None = None
@@ -200,11 +204,14 @@ def car_state(car: Car, session: CarSession, reading: CarReading, session_kwh: f
     if known:
         delivered = max(0.0, (session_kwh or 0.0) - session.base_kwh) * CHARGE_EFFICIENCY
         if soc is not None and car.battery_kwh:
+            # No more than there is room for -- the km follow the percent.
+            delivered = min(delivered, max(0.0, 100 - soc) / 100 * car.battery_kwh)
             soc += delivered / car.battery_kwh * 100
         if range_km is not None:
             range_km += delivered * car.km_per_kwh
     return CarState(
         known=known,
+        estimated=known and delivered >= ESTIMATED_MIN_KWH,
         soc=None if soc is None else min(100.0, max(0.0, soc)),
         range_km=range_km,
         updated_at=reading.updated_at,

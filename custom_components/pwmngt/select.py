@@ -928,6 +928,7 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
                 "range_km": None if state.range_km is None else round(state.range_km),
                 "data_updated": state.updated_at.isoformat() if state.updated_at else None,
                 "data_known": state.known,
+                "data_estimated": state.estimated,
             }
         return attributes
 

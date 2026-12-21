@@ -6248,6 +6248,7 @@ const PWM_EV_TEXTS = {
     carChange: "Change",
     carChangeNote: "Holds until the car is unplugged – then back to the standard car.",
     carData: (time) => `Data from the car: ${time}`,
+    carDataEstimated: (time) => `Worked out from the car's data at ${time} and what was charged since`,
     carDataOld: (time) => `The car's data is from ${time}, before it was plugged in`,
     carNoData: "No data from the car",
     carSettings: "Car settings",
@@ -6397,6 +6398,7 @@ const PWM_EV_TEXTS = {
     carChange: "Skift",
     carChangeNote: "Gælder, til bilen kobles fra – derefter standardbilen igen.",
     carData: (time) => `Data fra bilen: ${time}`,
+    carDataEstimated: (time) => `Beregnet ud fra bilens data ${time} og det, der er ladet siden`,
     carDataOld: (time) => `Bilens data er fra ${time}, før den blev sat til`,
     carNoData: "Ingen data fra bilen",
     carSettings: "Bilens indstillinger",
@@ -7493,7 +7495,8 @@ class PwMEvCard extends HTMLElement {
     // they don't say what is on it now.
     const updated = this._carAttr("data_updated");
     if (updated && figures.length) {
-      const text = this._carAttr("data_known") || this._noCar() ? t.carData : t.carDataOld;
+      const known = this._carAttr("data_estimated") ? t.carDataEstimated : t.carData;
+      const text = this._carAttr("data_known") || this._noCar() ? known : t.carDataOld;
       box.appendChild(this._div("daily-note", text(this._dayTime(updated))));
     } else if (this._carAttr("intelligent") && !figures.length) {
       box.appendChild(this._div("daily-note", t.carNoData));
