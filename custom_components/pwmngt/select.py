@@ -917,18 +917,23 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
             "km_per_kwh_from_car": bool(car and car.efficiency_entity),
             "daily_charge_limit": car.daily_limit if car else None,
             "intelligent": car.intelligent if car else False,
+            # Issue #198, for ordering "Full": the unit and end hour last used.
+            "state_unit": car.state_unit if car else None,
+            "ready_by": car.ready_by if car else None,
             # The cars plugged in to the other chargers, and whether they
             # charge -- the card warns before taking one (Claus 2026-12-20).
             "elsewhere": get_car_sessions(self._entry.entry_id).elsewhere(self._entry, self._charger_id),
         }
         state = get_car_sessions(self._entry.entry_id).states.get(self._charger_id)
-        if car is not None and car.intelligent and state is not None:
+        if car is not None and state is not None and (car.intelligent or state.known):
             attributes |= {
                 "battery": None if state.soc is None else round(state.soc),
                 "range_km": None if state.range_km is None else round(state.range_km),
                 "data_updated": state.updated_at.isoformat() if state.updated_at else None,
                 "data_known": state.known,
                 "data_estimated": state.estimated,
+                # Stated on the card, not the car's own (#198).
+                "data_stated": not car.intelligent,
             }
         return attributes
 

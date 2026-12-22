@@ -93,6 +93,60 @@ charge_car:
           options:
             - "now"
             - "tonight"
+    way:
+      selector:
+        select:
+          options:
+            - "cheapest"
+            - "midnight"
+    ready_by:
+      selector:
+        number:
+          min: 4
+          max: 10
+          step: 1
+          mode: box
+    car_percent:
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          mode: box
+          unit_of_measurement: "%"
+    car_km:
+      selector:
+        number:
+          min: 0
+          max: 1500
+          step: 1
+          mode: box
+          unit_of_measurement: "km"
+set_car_state:
+  fields:
+    charger:
+      required: true
+      selector:
+        select:
+          options:
+            - "charger1"
+            - "charger2"
+    car_percent:
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          mode: box
+          unit_of_measurement: "%"
+    car_km:
+      selector:
+        number:
+          min: 0
+          max: 1500
+          step: 1
+          mode: box
+          unit_of_measurement: "km"
 reset_car_charge:
   fields:
     charger:

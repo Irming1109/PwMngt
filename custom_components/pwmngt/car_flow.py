@@ -24,6 +24,7 @@ from .const import (
     CAR_EFFICIENCY_ENTITY,
     CAR_KM_PER_KWH,
     CAR_NAME,
+    CAR_ONE_PERIOD,
     CAR_PERIOD_WEEKDAYS,
     CAR_PERIODS,
     CAR_PHASES,
@@ -125,6 +126,8 @@ def car_schema(
             vol.Required(CAR_CHARGE_PERIOD, default=CAR_PERIOD_WEEKDAYS): _choice(CAR_PERIODS, "car_charge_period"),
             # What PwMngt has found; a wrong one can be put right here.
             vol.Required(CAR_PHASES, default=CAR_PHASES_AUTO): _choice(CAR_PHASES_OPTIONS, "car_phases"),
+            # Issue #198: found by PwMngt too, and put right here.
+            vol.Required(CAR_ONE_PERIOD, default=False): selector.BooleanSelector(),
             # One charger at most (Claus 2026-12-20) -- stored as a list.
             vol.Optional(CAR_STANDARD_CHARGERS): selector.SelectSelector(
                 selector.SelectSelectorConfig(options=charger_options, mode=selector.SelectSelectorMode.DROPDOWN)

@@ -1,18 +1,23 @@
 """When a car should charge tonight (issue #198). "Charge tonight" and the
-daily charge for a number of km follow the plan (step 2a):
-data/charger_command.py waits while the plan says so
-(ChargerInputs.night_hold). For "full" the plan is only shown -- it still
-starts at midnight.
+daily charge follow the plan: data/charger_command.py waits while the plan
+says so (ChargerInputs.night_hold).
 
 No Node-RED counterpart: "Beregninger på nat ladning" starts at midnight.
 
 Rules (Claus 2026-12-18 / 2026-12-19):
-- "Charge tonight" and the daily charge run in the cheapest hours between
-  00 and 06. An order turns the daily charge off for its night, whichever
+- "Charge tonight" and the daily charge run in the cheapest hours from
+  midnight. An order turns the daily charge off for its night, whichever
   is larger (Claus 2026-12-21).
 - Km are known: km / km per kWh at the charger (how the km charged are
   counted, data/charger_data.py). "Full" needs the car's percent and
   battery size, plus the charging loss; without them it starts at midnight.
+  The percent is the car's own, or stated by the user (data/car_data.py).
+- "Charge tonight" is to be done by the hour chosen (04-10); a car that
+  isn't goes on until it is. The daily charge always ends at 06.
+- "Full" is ordered "From midnight" (without an end hour) or in the
+  "Cheapest hours". A guest car has no battery size and only gets "Full"
+  from midnight.
+- A car that didn't start by itself after a pause gets one period.
 - The night is only split into several periods when that saves more than
   SPLIT_MIN_SAVING_KR against the cheapest single period.
 - A car whose phases aren't known is planned on 1 phase, so it reaches its
@@ -24,7 +29,7 @@ Rules (Claus 2026-12-18 / 2026-12-19):
   and never when the plan has no more periods: then it goes on until done.
 
 Not included yet: the house's own load and the battery's charge in the
-same hours (step 3), and another end time than 06 (step 2b).
+same hours (step 3).
 
 From midnight the plan is kept; only a new or cancelled order, or falling
 behind, changes it.
@@ -56,6 +61,7 @@ from .charger_command import (
     NIGHT_END_HOUR,
     STAGE_RUNNING,
     VOLTAGE,
+    WAY_MIDNIGHT,
     ChargerCommandController,
     ChargerControl,
     ChargerInputs,
@@ -64,8 +70,7 @@ from .charger_command import (
     daily_missing,
     daily_tonight,
     has_tonight_order,
-    in_night,
-    night_of,
+    planned_night,
 )
 from .charger_data import STATE_NO_CAR, STATE_NO_DEMAND, STATE_UNKNOWN as CHARGER_STATE_UNKNOWN
 
@@ -85,6 +90,7 @@ REASON_GUEST = "guest_car"
 REASON_NOT_READABLE = "car_not_readable"
 REASON_NO_CAR_DATA = "no_car_data"
 REASON_NO_PRICES = "no_prices"
+REASON_CHOSEN = "chosen"
 
 SPLIT_MIN_SAVING_KR = 2.0
 # Below this (kWh) nothing is left to charge.
@@ -133,7 +139,9 @@ class NightPlan:
     periods: list[dict] = field(default_factory=list)
     hours: list[dict] = field(default_factory=list)
     split: bool = False
-    # What doesn't fit before 06 -- the charge then goes on until it is done.
+    # The hour the night ends for this charge.
+    end_hour: int = NIGHT_END_HOUR
+    # What doesn't fit before then -- the charge then goes on until it is done.
     missing_kwh: float = 0.0
     # How often the rest was planned again because the charge fell behind.
     replanned: int = 0
@@ -200,13 +208,18 @@ def cheapest_period(available: list[HourCharge], kwh: float, power_kw: float) ->
 
 
 def choose_hours(
-    prices: dict[int, float], kwh: float, power_kw: float, start: datetime
+    prices: dict[int, float],
+    kwh: float,
+    power_kw: float,
+    start: datetime,
+    end_hour: int = NIGHT_END_HOUR,
+    one_period: bool = False,
 ) -> tuple[list[HourCharge], float]:
     """The hours to charge in, from `start` (midnight, or now when the
-    night has begun), and the kWh that don't fit before 06."""
+    night has begun), and the kWh that don't fit before end_hour."""
     available = [
         _whole(hour, start.minute if hour == start.hour else 0.0, power_kw, prices[hour])
-        for hour in range(start.hour, NIGHT_END_HOUR)
+        for hour in range(start.hour, end_hour)
         if hour in prices
     ]
     room = sum(charge.kwh for charge in available)
@@ -216,7 +229,8 @@ def choose_hours(
     if not is_split(split):
         return split, 0.0
     single = cheapest_period(available, kwh, power_kw)
-    if single and sum(c.cost for c in single) - sum(c.cost for c in split) <= SPLIT_MIN_SAVING_KR:
+    saving = sum(c.cost for c in single) - sum(c.cost for c in split)
+    if single and (one_period or saving <= SPLIT_MIN_SAVING_KR):
         return single, 0.0
     return split, 0.0
 
@@ -226,7 +240,7 @@ def night_order(
 ) -> tuple[str, int | None, bool] | None:
     """What the coming (or running) night should charge: (mode, km, full).
     "Charge tonight" instead of the daily charge, like wanted_order()."""
-    night = night_of(now)
+    night = planned_night(control, now)
     if has_tonight_order(control) and control.tonight_night == night:
         return MODE_TONIGHT, control.tonight_km, control.tonight_full
     if (
@@ -263,10 +277,8 @@ def needed_kwh(
         return (km or 0) / (car.km_per_kwh if car else DEFAULT_KM_PER_KWH), None
     if car is None:
         return None, REASON_GUEST
-    if not car.intelligent or not car.battery_kwh:
-        return None, REASON_NOT_READABLE
-    if not car_state.known or car_state.soc is None:
-        return None, REASON_NO_CAR_DATA
+    if not car_state.known or car_state.soc is None or not car.battery_kwh:
+        return None, REASON_NO_CAR_DATA if car.intelligent else REASON_NOT_READABLE
     missing = max(0.0, car.charge_limit - car_state.soc) / 100 * car.battery_kwh
     return missing / CHARGE_EFFICIENCY, None
 
@@ -281,7 +293,8 @@ def plan_night(
     now: datetime,
 ) -> NightPlan:
     """The plan for the coming night, or the rest of the running one."""
-    night = night_of(now)
+    night = planned_night(control, now)
+    running = night == now.date()
     plan = NightPlan(night=night.isoformat())
 
     def none(reason: str) -> NightPlan:
@@ -300,8 +313,12 @@ def plan_night(
     plan.mode, plan.km, plan.full = order
     if charger.state == STATE_NO_DEMAND:
         return none(REASON_CAR_FULL)
+    if plan.mode == MODE_TONIGHT:
+        plan.end_hour = control.tonight_end_hour
     kwh, unknown = needed_kwh(car, car_state, plan.km, plan.full)
-    if kwh is not None and kwh <= _MIN_KWH:
+    if plan.mode == MODE_TONIGHT and plan.full and control.tonight_way == WAY_MIDNIGHT:
+        unknown = REASON_CHOSEN
+    elif kwh is not None and kwh <= _MIN_KWH:
         return none(REASON_CAR_FULL)
 
     current_a = charger.manual_max_a
@@ -311,13 +328,13 @@ def plan_night(
     plan.phases, plan.phases_known = plan_phases(charger, control)
     plan.kwh = round(kwh, 1) if kwh is not None else None
     midnight = datetime.combine(night, datetime.min.time(), tzinfo=now.tzinfo)
-    start = now.replace(second=0, microsecond=0) if in_night(now) else midnight
+    start = now.replace(second=0, microsecond=0) if running else midnight
     if unknown is not None:
         plan.state, plan.reason = PLAN_MIDNIGHT, unknown
         plan.periods = [{"start": start.isoformat(), "end": None}]
         return plan
-    if not any(hour in prices for hour in range(start.hour, NIGHT_END_HOUR)):
-        if in_night(now):
+    if not any(hour in prices for hour in range(start.hour, plan.end_hour)):
+        if running:
             plan.state, plan.reason = PLAN_MIDNIGHT, REASON_NO_PRICES
             plan.periods = [{"start": start.isoformat(), "end": None}]
         else:
@@ -325,7 +342,9 @@ def plan_night(
         return plan
 
     power_kw = current_a * plan.phases * VOLTAGE / 1000
-    charges, missing = choose_hours(prices, kwh, power_kw, start)
+    charges, missing = choose_hours(
+        prices, kwh, power_kw, start, plan.end_hour, car is not None and car.one_period
+    )
     plan.state = PLAN_CHEAPEST
     plan.missing_kwh = round(missing, 1)
     plan.split = is_split(charges)
@@ -356,16 +375,24 @@ def _periods(charges: list[HourCharge], midnight: datetime) -> list[dict]:
     ]
 
 
-def order_signature(charger: ChargerInputs, control: ChargerControl, car: Car | None) -> list:
+def order_signature(
+    charger: ChargerInputs, control: ChargerControl, car: Car | None, stated_at: datetime | None = None
+) -> list:
     """What the user has asked for -- a change replans a running night.
     JSON-safe; without the km left, which fall while the car charges. The
-    daily charge's settings mean nothing while there is an order."""
+    daily charge's settings mean nothing while there is an order. What the
+    user stated is on the car only matters for "Full"."""
     daily = [charger.daily_km, charger.daily_full, charger.every_day, charger.skip_tonight]
     return [
         control.tonight_km,
         control.tonight_full,
         *([None] * len(daily) if has_tonight_order(control) else daily),
         car.car_id if car else None,
+        control.tonight_way,
+        control.tonight_end_hour,
+        stated_at.isoformat()
+        if stated_at and (control.tonight_full if has_tonight_order(control) else charger.daily_full)
+        else None,
     ]
 
 
@@ -378,7 +405,7 @@ def keep_plan(
     now: datetime,
 ) -> bool:
     """Whether the running night's plan stays as it is."""
-    if not in_night(now) or plan.night != now.date().isoformat():
+    if planned_night(control, now) != now.date() or plan.night != now.date().isoformat():
         return False
     if plan.state not in (PLAN_CHEAPEST, PLAN_MIDNIGHT) or charger.state == STATE_NO_CAR:
         return False
@@ -391,22 +418,23 @@ def keep_plan(
 
 
 def is_followed(plan: NightPlan, charger: ChargerInputs, control: ChargerControl) -> bool:
-    """Whether the night's charge runs by this plan (step 2a: km) --
-    "Charge tonight", or the daily charge until it is done."""
-    if plan.state != PLAN_CHEAPEST or plan.full:
+    """Whether the night's charge runs by this plan -- "Charge tonight", or
+    the daily charge until it is done."""
+    if plan.state != PLAN_CHEAPEST:
         return False
     if plan.mode == MODE_TONIGHT:
         return (
-            control.tonight_km is not None
+            has_tonight_order(control)
             and control.tonight_km == plan.km
+            and control.tonight_full == plan.full
             and control.tonight_night is not None
             and control.tonight_night.isoformat() == plan.night
         )
     return (
         plan.mode == MODE_DAILY
         and not has_tonight_order(control)
-        and not charger.daily_full
-        and charger.daily_km is not None
+        and charger.daily_full == plan.full
+        and (plan.full or charger.daily_km is not None)
         and (control.daily_done_night is None or control.daily_done_night.isoformat() != plan.night)
     )
 
@@ -421,6 +449,11 @@ def _minutes_left(plan: NightPlan, now: datetime) -> float:
     return sum(max(0.0, (end - max(start, now)).total_seconds() / 60) for start, end in _spans(plan))
 
 
+def _is_running(plan: NightPlan, now: datetime) -> bool:
+    """Whether it is the plan's night, before its end hour."""
+    return plan.night == now.date().isoformat() and now.hour < plan.end_hour
+
+
 def _runs_plan(plan: NightPlan, control: ChargerControl) -> bool:
     return control.command == COMMAND_CHARGE and control.mode == plan.mode
 
@@ -428,7 +461,7 @@ def _runs_plan(plan: NightPlan, control: ChargerControl) -> bool:
 def night_hold(plan: NightPlan, charger: ChargerInputs, control: ChargerControl, now: datetime) -> bool:
     """Whether the night's charge waits for its next period. Never without
     a later one: what is left then charges until it is done."""
-    if not in_night(now) or not is_followed(plan, charger, control):
+    if not _is_running(plan, now) or not is_followed(plan, charger, control):
         return False
     spans = _spans(plan)
     if any(start <= now < end for start, end in spans):
@@ -437,9 +470,12 @@ def night_hold(plan: NightPlan, charger: ChargerInputs, control: ChargerControl,
 
 
 def remaining_kwh(
-    plan: NightPlan, charger: ChargerInputs, control: ChargerControl, km_per_kwh: float
+    plan: NightPlan, charger: ChargerInputs, control: ChargerControl, car: Car | None, car_state: CarState
 ) -> float | None:
     """What the night's charge still needs -- None when not known now."""
+    if plan.full:
+        return needed_kwh(car, car_state, None, True)[0]
+    km_per_kwh = car.km_per_kwh if car else DEFAULT_KM_PER_KWH
     if charger.km_charged is None:
         return None
     if plan.mode == MODE_DAILY:
@@ -458,15 +494,20 @@ def _plan_power_kw(plan: NightPlan) -> float:
 
 
 def is_behind(
-    plan: NightPlan, charger: ChargerInputs, control: ChargerControl, km_per_kwh: float, now: datetime
+    plan: NightPlan,
+    charger: ChargerInputs,
+    control: ChargerControl,
+    car: Car | None,
+    car_state: CarState,
+    now: datetime,
 ) -> bool:
     """The rest of the plan is too little for what is left -- unless it
     already takes the whole rest of the night."""
-    left = remaining_kwh(plan, charger, control, km_per_kwh)
+    left = remaining_kwh(plan, charger, control, car, car_state)
     if left is None:
         return False
     minutes = _minutes_left(plan, now)
-    end = datetime.combine(now.date(), datetime.min.time(), tzinfo=now.tzinfo) + timedelta(hours=NIGHT_END_HOUR)
+    end = datetime.combine(now.date(), datetime.min.time(), tzinfo=now.tzinfo) + timedelta(hours=plan.end_hour)
     if minutes >= (end - now).total_seconds() / 60 - 1:
         return False
     return left > minutes / 60 * _plan_power_kw(plan) + BEHIND_KWH
@@ -476,19 +517,20 @@ def replan_rest(
     plan: NightPlan,
     charger: ChargerInputs,
     control: ChargerControl,
-    km_per_kwh: float,
+    car: Car | None,
+    car_state: CarState,
     prices: dict[int, float],
     now: datetime,
 ) -> NightPlan:
     """The rest of the night planned again, from now, at the power the car
     really gets once it is past its start."""
-    kwh = remaining_kwh(plan, charger, control, km_per_kwh) or 0.0
+    kwh = remaining_kwh(plan, charger, control, car, car_state) or 0.0
     power_kw = _plan_power_kw(plan)
     running = _runs_plan(plan, control)
     if running and control.stage == STAGE_RUNNING and charger.power_w:
         power_kw = max(_MIN_POWER_KW, min(power_kw, charger.power_w / 1000))
     start = now.replace(second=0, microsecond=0)
-    if any(hour not in prices for hour in range(start.hour, NIGHT_END_HOUR)):
+    if any(hour not in prices for hour in range(start.hour, plan.end_hour)):
         # Without every price the rest can't be compared: charge now.
         return replace(
             plan,
@@ -497,11 +539,13 @@ def replan_rest(
             periods=[{"start": start.isoformat(), "end": None}],
             replanned=plan.replanned + 1,
         )
-    charges, missing = choose_hours(prices, kwh, power_kw, start)
+    one_period = car is not None and car.one_period
+    charges, missing = choose_hours(prices, kwh, power_kw, start, plan.end_hour, one_period)
     if running:
-        # A running charge only stops when it pays.
-        onwards = _from_now_on(prices, kwh, power_kw, start)
-        if sum(c.cost for c in onwards) - sum(c.cost for c in charges) <= SPLIT_MIN_SAVING_KR:
+        # A running charge only stops when it pays -- and never for a car
+        # that doesn't wake after a pause.
+        onwards = _from_now_on(prices, kwh, power_kw, start, plan.end_hour)
+        if one_period or sum(c.cost for c in onwards) - sum(c.cost for c in charges) <= SPLIT_MIN_SAVING_KR:
             charges = onwards
     midnight = datetime.combine(now.date(), datetime.min.time(), tzinfo=now.tzinfo)
     past = [
@@ -522,10 +566,12 @@ def replan_rest(
     )
 
 
-def _from_now_on(prices: dict[int, float], kwh: float, power_kw: float, start: datetime) -> list[HourCharge]:
+def _from_now_on(
+    prices: dict[int, float], kwh: float, power_kw: float, start: datetime, end_hour: int
+) -> list[HourCharge]:
     """The charge without a stop, as far as the night goes."""
     charges: list[HourCharge] = []
-    for hour in range(start.hour, NIGHT_END_HOUR):
+    for hour in range(start.hour, end_hour):
         if kwh <= _MIN_KWH:
             break
         charge = _whole(hour, start.minute if hour == start.hour else 0.0, power_kw, prices[hour])
@@ -609,22 +655,20 @@ class NightPlanner:
         now: datetime,
     ) -> bool:
         car = cars.current_car(self._entry, charger_id)
-        signature = order_signature(charger, control, car)
+        car_state = cars.states.get(charger_id) or CarState()
+        signature = order_signature(charger, control, car, cars.session(charger_id).stated_at)
         plan = self.plans.get(charger_id)
         if plan is None or not keep_plan(
             plan, self._signatures.get(charger_id), signature, charger, control, now
         ):
-            prices = night_prices(self._hass, self._entry, night_of(now), now)
-            car_state = cars.states.get(charger_id) or CarState()
+            prices = night_prices(self._hass, self._entry, planned_night(control, now), now)
             plan = plan_night(charger, control, car, car_state, prices, fuse_a, now)
         if charger.state not in (None, CHARGER_STATE_UNKNOWN):
             self._signatures[charger_id] = signature
         followed = is_followed(plan, charger, control)
-        if in_night(now) and followed:
-            km_per_kwh = car.km_per_kwh if car else DEFAULT_KM_PER_KWH
-            if is_behind(plan, charger, control, km_per_kwh, now):
-                prices = night_prices(self._hass, self._entry, night_of(now), now)
-                plan = replan_rest(plan, charger, control, km_per_kwh, prices, now)
+        if followed and _is_running(plan, now) and is_behind(plan, charger, control, car, car_state, now):
+            prices = night_prices(self._hass, self._entry, now.date(), now)
+            plan = replan_rest(plan, charger, control, car, car_state, prices, now)
         self.plans[charger_id] = plan
         if followed:
             self._followed.add(charger_id)
@@ -636,6 +680,15 @@ class NightPlanner:
         """For the card: when the night's charge runs, as of the latest run."""
         plan = self.plans.get(charger_id)
         return plan.periods if plan is not None and charger_id in self._followed else None
+
+
+    def midnight_reason(self, charger_id: str) -> str | None:
+        """For the card: why the night's charge doesn't get the cheapest
+        hours -- None when it does, or the user chose midnight."""
+        plan = self.plans.get(charger_id)
+        if plan is None or plan.state != PLAN_MIDNIGHT or plan.reason == REASON_CHOSEN:
+            return None
+        return plan.reason
 
 
 class PwMngtCarNightPlanSensor(SensorEntity):

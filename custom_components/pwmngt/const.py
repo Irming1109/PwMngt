@@ -686,6 +686,18 @@ CAR_AUTO_DETECT_KEYS: dict[str, dict[str, str]] = {
     },
 }
 # The dialog's choices for it: PwMngt finds them, or set by hand.
+# Issue #198, for a full charge at night: the hour it is to be done by, the
+# unit ("percent"/"km") the user states the car's battery in, whether the
+# car needs its charge in one period (it didn't wake after a pause), and the
+# km its own range shows per kWh, measured by a full charge.
+CAR_READY_BY = "ready_by"
+CAR_STATE_UNIT = "state_unit"
+CAR_ONE_PERIOD = "one_period"
+CAR_RANGE_KM_PER_KWH = "range_km_per_kwh"
+CAR_UNIT_PERCENT = "percent"
+CAR_UNIT_KM = "km"
+CAR_READY_BY_MIN = 4
+CAR_READY_BY_MAX = 10
 CAR_PHASES_AUTO = "auto"
 CAR_PHASES_OPTIONS = [CAR_PHASES_AUTO, "1", "2", "3"]
 # "Daily charge limit": km, or one of these two.

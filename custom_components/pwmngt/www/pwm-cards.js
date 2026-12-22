@@ -6227,6 +6227,28 @@ const PWM_EV_TEXTS = {
     kmTonight: (km, charged) => `The car gets ${km} km more tonight. The ${charged} km already charged don't count.`,
     cancel: "Cancel order",
     close: "Close",
+    fullWayTitle: "When should it charge?",
+    wayCheapest: "Cheapest hours",
+    wayMidnight: "From midnight",
+    readyByTitle: "Done by",
+    readyByNote: "A car that isn't done by then goes on until it is.",
+    midnightNote: "Charges from midnight until the car is full.",
+    guestMidnight: "A guest car charges from midnight – PwMngt doesn't know its battery.",
+    onCarTitle: "On the car now",
+    onCarMissing: "Enter what is on the car to use the cheapest hours.",
+    onCarInvalid: (max) => `Enter a number from 0 to ${max}.`,
+    onCarSave: "Save",
+    onCarDaily: "Enter what is on the car to use the cheapest hours",
+    onCarChange: "Change what is on the car",
+    carReads: (figures) => `The car says: ${figures}`,
+    carReadsNone: "No data from the car yet – without it, it charges from midnight.",
+    carStated: (time) => `Entered by you: ${time}`,
+    carStatedEstimated: (time) => `Worked out from what you entered at ${time} and what was charged since`,
+    fromMidnight: {
+      no_car_data: "No data from the car – charges from midnight",
+      car_not_readable: "What is on the car isn't known – charges from midnight",
+      no_prices: "No prices – charges from midnight",
+    },
     dailyOn: "Top up the car tonight",
     dailyOff: "Not topped up tonight",
     dailyOrdered: "You have ordered Charge tonight",
@@ -6385,6 +6407,28 @@ const PWM_EV_TEXTS = {
     kmTonight: (km, charged) => `Bilen får ${km} km mere i nat. De ${charged} km, der allerede er ladet, tæller ikke med.`,
     cancel: "Annullér bestilling",
     close: "Luk",
+    fullWayTitle: "Hvornår skal der lades?",
+    wayCheapest: "Billigste timer",
+    wayMidnight: "Fra midnat",
+    readyByTitle: "Færdig senest kl.",
+    readyByNote: "Er bilen ikke færdig til den tid, lader den videre, til den er det.",
+    midnightNote: "Lader fra midnat, til bilen er fuld.",
+    guestMidnight: "En gæstebil lader fra midnat – PwMngt kender ikke dens batteri.",
+    onCarTitle: "På bilen nu",
+    onCarMissing: "Skriv, hvad der er på bilen, for at bruge de billigste timer.",
+    onCarInvalid: (max) => `Skriv et tal fra 0 til ${max}.`,
+    onCarSave: "Gem",
+    onCarDaily: "Skriv, hvad der er på bilen, så bruges de billigste timer",
+    onCarChange: "Ret, hvad der er på bilen",
+    carReads: (figures) => `Bilen siger: ${figures}`,
+    carReadsNone: "Ingen data fra bilen endnu – uden dem lades der fra midnat.",
+    carStated: (time) => `Skrevet af dig: ${time}`,
+    carStatedEstimated: (time) => `Beregnet ud fra det, du skrev ${time}, og det, der er ladet siden`,
+    fromMidnight: {
+      no_car_data: "Ingen data fra bilen – lader fra midnat",
+      car_not_readable: "Bilens stand er ikke kendt – lader fra midnat",
+      no_prices: "Ingen priser – lader fra midnat",
+    },
     dailyOn: "Efterfyld bilen i nat",
     dailyOff: "Efterfyldes ikke i nat",
     dailyOrdered: "Du har bestilt Lad i nat",
@@ -6455,6 +6499,16 @@ const PWM_EV_SLIDER_FULL = 500;
 const PWM_EV_SLIDER_STEP = 10;
 const PWM_EV_DEFAULT_KM = 50;
 const PWM_EV_QUICK_KM = [50, 100, 200];
+// "Charge tonight" (#198): charger_command.py's WAY_* and const.py's
+// CAR_READY_BY_MIN/MAX and CAR_UNIT_*, with services.py's largest values.
+const PWM_EV_WAY_CHEAPEST = "cheapest";
+const PWM_EV_WAY_MIDNIGHT = "midnight";
+const PWM_EV_READY_BY = [4, 5, 6, 7, 8, 9, 10];
+const PWM_EV_READY_BY_DEFAULT = 6;
+const PWM_EV_STATE_UNITS = {
+  percent: { label: "%", max: 100, field: "car_percent" },
+  km: { label: "km", max: 1500, field: "car_km" },
+};
 // data/charger_data.py: 230 V per phase, at most 16 A (CHARGER_MAX_CURRENT_A).
 const PWM_EV_VOLT = 230;
 const PWM_EV_MAX_A = 16;
@@ -6636,6 +6690,20 @@ const PWM_EV_CARD_STYLE = `
   .grid button, .buttons button { padding:10px 6px; }
   .grid button.active { border-color: var(--primary-color); }
   .grid.quick { grid-template-columns: repeat(4, 1fr); }
+  .grid.ways { grid-template-columns: repeat(2, 1fr); }
+  .grid.hours { grid-template-columns: repeat(7, 1fr); }
+  .grid.hours button { padding:10px 0; }
+  .on-car { display:flex; gap:8px; margin-bottom:8px; }
+  .on-car input { flex:1; min-width:0; box-sizing:border-box; padding:10px; font:inherit; font-size:1.1em; border-radius:8px;
+           border:1px solid var(--divider-color); background: var(--secondary-background-color); color: var(--primary-text-color); }
+  .on-car button { flex:none; min-width:52px; padding:10px 6px; }
+  .on-car button.active { border-color: var(--primary-color);
+           background: color-mix(in srgb, var(--primary-color) 12%, var(--secondary-background-color)); }
+  .grid.ways button.active, .grid.hours button.active {
+           background: color-mix(in srgb, var(--primary-color) 12%, var(--secondary-background-color)); }
+  button:disabled { opacity:.5; cursor:default; }
+  .night-choices { margin-top:12px; }
+  .night-choices .daily-note { margin:0 0 8px; }
   .grid.prices { grid-template-columns: repeat(6, 1fr); }
   .panel-title { font-weight:500; margin:4px 0 8px; }
   .panel .daily-note + .panel-title { margin-top:14px; }
@@ -6679,7 +6747,7 @@ class PwMEvCard extends HTMLElement {
         <div class="header"><span class="title"></span><div class="pwm-hs"></div></div>
         <div class="content"></div>
       </ha-card>`;
-    // Which panel is open ("now" | "tonight" | "defer" | "car") and the slider's value.
+    // Which panel is open ("now" | "tonight" | "defer" | "car" | "onCar") and the slider's value.
     this._panel = null;
     this._value = PWM_EV_DEFAULT_KM;
   }
@@ -6819,7 +6887,7 @@ class PwMEvCard extends HTMLElement {
     }
     // An open slider is not rebuilt under the user's finger -- the
     // numbers catch up when it closes.
-    if (this._panel === "now" || this._panel === "tonight" || this._draggingMaxLoad) return;
+    if (["now", "tonight", "onCar"].includes(this._panel) || this._draggingMaxLoad) return;
     const signature = [
       ...Object.keys(this._ids).map((name) => {
         const state = this._state(name);
@@ -6940,6 +7008,8 @@ class PwMEvCard extends HTMLElement {
     if (this._panel === "defer") content.appendChild(this._deferPanel(t));
     const daily = this._dailyButton(t);
     if (daily) content.appendChild(daily);
+    const onCar = this._onCarPanel(t);
+    if (onCar) content.appendChild(onCar);
     if (this._error) content.appendChild(this._div("pwm-warning", t.failed(this._error)));
     content.appendChild(this._links(t));
   }
@@ -7243,6 +7313,9 @@ class PwMEvCard extends HTMLElement {
   /** When tonight's order charges, while it waits (#198): the periods
    * still to come. */
   _tonightTimes(t) {
+    const waits = this._commandAttr("reason") === "ordered_tonight";
+    const midnight = waits && t.fromMidnight[this._commandAttr("charge_tonight_from_midnight")];
+    if (midnight) return midnight;
     const text = { ordered_tonight: t.chargesTonight, waiting_for_cheap_hours: t.chargesAgain }[this._commandAttr("reason")];
     const periods = this._comingPeriods();
     return text && periods ? text(periods) : "";
@@ -7352,9 +7425,176 @@ class PwMEvCard extends HTMLElement {
     if (panel === "now" || panel === "tonight") {
       const order = this._order(panel);
       this._value = order ? (order.full ? PWM_EV_SLIDER_FULL : order.km) : PWM_EV_DEFAULT_KM;
+      this._night = this._nightDefaults(order);
     }
     this._signature = undefined;
     this._render(pwmEvTexts(this._hass));
+  }
+
+  /** What "Charge tonight" starts from (#198): the order's own choices,
+   * else -- for "Full" -- the cheapest hours for a car PwMngt reads itself and "From midnight" for
+   * any other, with the hour and unit last used for the car. */
+  _nightDefaults(order) {
+    const ordered = order && order.full ? this._commandAttr("charge_tonight_way") : undefined;
+    const way = ordered || (this._carAttr("intelligent") ? PWM_EV_WAY_CHEAPEST : PWM_EV_WAY_MIDNIGHT);
+    const orderedHour = order ? this._commandAttr("charge_tonight_ready_by") : undefined;
+    const readyBy = Number(orderedHour || this._carAttr("ready_by")) || PWM_EV_READY_BY_DEFAULT;
+    return { way, readyBy, ...this._onCarDefaults() };
+  }
+
+  /** The unit and figure for "On the car now": what was entered before (with
+   * what was charged since), unless it is typed again. */
+  _onCarDefaults() {
+    const unit = PWM_EV_STATE_UNITS[this._carAttr("state_unit")] ? this._carAttr("state_unit") : "percent";
+    return { unit, text: this._statedFigure(unit), typed: false };
+  }
+
+  _statedFigure(unit) {
+    const figure = this._carAttr("data_stated") ? this._carAttr(unit === "km" ? "range_km" : "battery") : undefined;
+    return Number.isFinite(figure) ? String(figure) : "";
+  }
+
+  /** The typed figure as pwmngt.charge_car's field -- null when it can't be
+   * used, {} when what was entered before still holds. */
+  _onCarData(night) {
+    const unit = PWM_EV_STATE_UNITS[night.unit];
+    const value = Number(night.text.replace(",", "."));
+    if (night.text.trim() === "" || !Number.isFinite(value) || value < 0 || value > unit.max) return null;
+    return night.typed ? { [unit.field]: value } : {};
+  }
+
+  /** "On the car now": a number and its unit. onChange after each change. */
+  _onCarFields(t, night, onChange) {
+    const row = document.createElement("div");
+    row.className = "on-car";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.inputMode = "decimal";
+    input.value = night.text;
+    input.setAttribute("aria-label", t.onCarTitle);
+    input.addEventListener("input", () => {
+      night.text = input.value;
+      night.typed = true;
+      onChange();
+    });
+    row.appendChild(input);
+    const buttons = Object.entries(PWM_EV_STATE_UNITS).map(([unit, { label }]) => {
+      const button = this._button(label, () => {
+        if (night.unit === unit) return;
+        night.unit = unit;
+        // A typed number stays: the user picked the unit after typing it.
+        if (!night.typed) input.value = night.text = this._statedFigure(unit);
+        buttons.forEach((other) => other.classList.toggle("active", other === button));
+        onChange();
+      }, night.unit === unit ? "active" : "");
+      return button;
+    });
+    row.append(...buttons);
+    return row;
+  }
+
+  /** "Done by": the hours 04-10, for km and for "Full" in the cheapest hours. */
+  _readyBy(t) {
+    const box = document.createElement("div");
+    const hours = document.createElement("div");
+    hours.className = "grid hours";
+    const buttons = PWM_EV_READY_BY.map((hour) => {
+      const button = this._button(String(hour).padStart(2, "0"), () => {
+        this._night.readyBy = hour;
+        buttons.forEach((other) => other.classList.toggle("active", other === button));
+      }, this._night.readyBy === hour ? "active" : "");
+      return button;
+    });
+    hours.append(...buttons);
+    box.append(this._div("panel-title", t.readyByTitle), hours, this._div("daily-note", t.readyByNote));
+    return box;
+  }
+
+  /** The choices under "Full" tonight (#198). onChange(ready) tells whether
+   * the order can be sent. */
+  _fullNight(t, onChange) {
+    const night = this._night;
+    const box = document.createElement("div");
+    box.className = "night-choices";
+    if (!this._carAttr("car_id")) {
+      night.way = PWM_EV_WAY_MIDNIGHT;
+      box.appendChild(this._div("daily-note", t.guestMidnight));
+      onChange(true);
+      return box;
+    }
+    const draw = () => {
+      box.innerHTML = "";
+      const ways = document.createElement("div");
+      ways.className = "grid ways";
+      for (const [way, label] of [[PWM_EV_WAY_CHEAPEST, t.wayCheapest], [PWM_EV_WAY_MIDNIGHT, t.wayMidnight]]) {
+        ways.appendChild(this._button(label, () => {
+          night.way = way;
+          draw();
+        }, night.way === way ? "active" : ""));
+      }
+      box.append(this._div("panel-title", t.fullWayTitle), ways);
+      if (night.way === PWM_EV_WAY_MIDNIGHT) {
+        box.appendChild(this._div("daily-note", t.midnightNote));
+        onChange(true);
+        return;
+      }
+      if (this._carAttr("intelligent")) {
+        const figures = this._carAttr("data_known") ? this._carFigures(t) : [];
+        box.appendChild(this._div("daily-note", figures.length ? t.carReads(figures.join(" · ")) : t.carReadsNone));
+        onChange(true);
+      } else {
+        const note = this._div("daily-note", "");
+        const check = () => {
+          const ready = this._onCarData(night) !== null;
+          const empty = night.text.trim() === "";
+          note.textContent = ready ? "" : empty ? t.onCarMissing : t.onCarInvalid(PWM_EV_STATE_UNITS[night.unit].max);
+          note.hidden = ready;
+          onChange(ready);
+        };
+        box.append(this._div("panel-title", t.onCarTitle), this._onCarFields(t, night, check), note);
+        check();
+      }
+      box.appendChild(this._readyBy(t));
+    };
+    draw();
+    return box;
+  }
+
+  /** Whether the daily charge to "Full" could use the cheapest hours if the
+   * user entered what is on the car (#198) -- only for a car PwMngt can't
+   * read, and optional. */
+  _onCarUseful() {
+    return this._dailyLimit() === PWM_EV_DAILY_FULL && Boolean(this._carAttr("car_id")) && !this._carAttr("intelligent")
+      && this._dailyTonight() && !this._carFull() && !this._noCar();
+  }
+
+  /** The link for it under the daily switch, and its small panel. */
+  _onCarPanel(t) {
+    if (!this._onCarUseful()) return null;
+    if (this._panel !== "onCar") {
+      const text = this._carAttr("data_known") ? t.onCarChange : t.onCarDaily;
+      const note = this._div("daily-note", text);
+      pwmLinkText(this, note, text, () => {
+        this._night = this._onCarDefaults();
+        this._toggle("onCar");
+      }, "text-link");
+      return note;
+    }
+    const night = this._night;
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    const save = this._button(t.onCarSave, () => {
+      const data = this._onCarData(night);
+      if (data && Object.keys(data).length) this._call("set_car_state", { charger: this._config.charger, ...data });
+      else this._close();
+    }, "primary");
+    const check = () => { save.disabled = this._onCarData(night) === null; };
+    const buttons = document.createElement("div");
+    buttons.className = "buttons";
+    buttons.append(save, this._button(t.close, () => this._close()));
+    panel.append(this._div("panel-title", t.onCarTitle), this._onCarFields(t, night, check), buttons);
+    check();
+    return panel;
   }
 
   _close() {
@@ -7396,6 +7636,26 @@ class PwMEvCard extends HTMLElement {
       const counted = charged > 0 && this._value < PWM_EV_SLIDER_FULL;
       const text = when === "now" || replaces ? t.kmFromNow : t.kmTonight;
       note.textContent = counted ? text(this._value, charged) : "";
+      showNight();
+    };
+    // Tonight: done by when, and for "Full" also how and what is on the
+    // car (#198). Only rebuilt when the slider goes to or from "Full".
+    const nightBox = document.createElement("div");
+    let nightFull;
+    const order = this._button("", () => send(), "primary");
+    const showNight = () => {
+      const full = this._value >= PWM_EV_SLIDER_FULL;
+      if (when !== "tonight" || full === nightFull) return;
+      nightFull = full;
+      nightBox.innerHTML = "";
+      order.disabled = false;
+      if (full) {
+        nightBox.appendChild(this._fullNight(t, (ready) => { order.disabled = !ready; }));
+        return;
+      }
+      const box = this._readyBy(t);
+      box.className = "night-choices";
+      nightBox.appendChild(box);
     };
     slider.addEventListener("input", () => update(Number(slider.value)));
     row.append(
@@ -7418,17 +7678,27 @@ class PwMEvCard extends HTMLElement {
       const full = this._value >= PWM_EV_SLIDER_FULL;
       const data = { charger: this._config.charger, when, full };
       if (!full) data.km = this._value;
+      if (!full && when === "tonight") data.ready_by = this._night.readyBy;
+      if (full && when === "tonight") {
+        const night = this._night;
+        data.way = night.way;
+        if (night.way === PWM_EV_WAY_CHEAPEST) {
+          data.ready_by = night.readyBy;
+          if (!this._carAttr("intelligent")) Object.assign(data, this._onCarData(night));
+        }
+      }
       this._call("charge_car", data);
     };
     const startText = this._noCar() ? t.startOnPlugIn : t.start;
     const orderText = when === "now" ? startText : t.order;
-    buttons.appendChild(this._button(replaces ? t.startOver : orderText, send, "primary"));
+    order.textContent = replaces ? t.startOver : orderText;
+    buttons.appendChild(order);
     if (this._order(when)) {
       buttons.appendChild(this._button(t.cancel, () =>
         this._call("reset_car_charge", { charger: this._config.charger, when })));
     }
     buttons.appendChild(this._button(t.close, () => this._close()));
-    panel.append(row, quick, note);
+    panel.append(row, quick, note, nightBox);
     // The same "Charger max load" as under a running order, so the current
     // can be limited before the charge starts.
     const maxLoad = this._maxLoadRow(t);
@@ -7505,12 +7775,8 @@ class PwMEvCard extends HTMLElement {
     if (this._noCar()) return null;
     box.className = "car";
     const name = (option) => (option === PWM_EV_GUEST ? t.carGuest : option);
-    // What the car itself says.
-    const figures = [];
-    const battery = this._carAttr("battery");
-    const range = this._carAttr("range_km");
-    if (Number.isFinite(battery)) figures.push(`${battery} %`);
-    if (Number.isFinite(range)) figures.push(t.km(range));
+    // What the car itself says, or what was entered for it.
+    const figures = this._carFigures(t);
     // The car's km per kWh -- every km on the card is kWh times this (#206).
     const kmPerKwh = Number(this._carAttr("km_per_kwh"));
     const efficiency = Number.isFinite(kmPerKwh)
@@ -7530,7 +7796,10 @@ class PwMEvCard extends HTMLElement {
     // they don't say what is on it now.
     const updated = this._carAttr("data_updated");
     if (updated && figures.length) {
-      const known = this._carAttr("data_estimated") ? t.carDataEstimated : t.carData;
+      const [read, estimated] = this._carAttr("data_stated")
+        ? [t.carStated, t.carStatedEstimated]
+        : [t.carData, t.carDataEstimated];
+      const known = this._carAttr("data_estimated") ? estimated : read;
       const text = this._carAttr("data_known") || this._noCar() ? known : t.carDataOld;
       box.appendChild(this._div("daily-note", text(this._dayTime(updated))));
     } else if (this._carAttr("intelligent") && !figures.length) {
@@ -7568,6 +7837,16 @@ class PwMEvCard extends HTMLElement {
     if (admin) list.appendChild(this._button(`+ ${t.carAdd}`, () => pwmOpenAddCar(), "add"));
     box.append(list, this._div("daily-note", t.carChangeNote));
     return box;
+  }
+
+  /** The car's percent and km, as far as they are known. */
+  _carFigures(t) {
+    const figures = [];
+    const battery = this._carAttr("battery");
+    const range = this._carAttr("range_km");
+    if (Number.isFinite(battery)) figures.push(`${battery} %`);
+    if (Number.isFinite(range)) figures.push(t.km(range));
+    return figures;
   }
 
   /** "14:05" today, else "17/12 14:05". */

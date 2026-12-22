@@ -6,7 +6,7 @@ on the car's device and each charger's "Standard car" show them and write
 a change back here, so a car that is deleted takes everything with it.
 
 A car's data also holds what PwMngt has measured about it
-(CAR_PHASES) -- and, with an efficiency sensor chosen (issue #211), its
+(CAR_PHASES, CAR_ONE_PERIOD, CAR_RANGE_KM_PER_KWH) -- and, with an efficiency sensor chosen (issue #211), its
 km per kWh as the sensor last gave it. A charger without a car -- none created, or "Guest car" --
 is a guest: it charges on sun and when ordered, but has no daily charge.
 """
@@ -27,13 +27,18 @@ from ..const import (
     CAR_EFFICIENCY_ENTITY,
     CAR_GUEST,
     CAR_KM_PER_KWH,
+    CAR_ONE_PERIOD,
     CAR_PHASES,
     CAR_PERIOD_WEEKDAYS,
     CAR_DAILY_NONE,
     CAR_RANGE_ENTITY,
+    CAR_RANGE_KM_PER_KWH,
+    CAR_READY_BY,
     CAR_REFRESH_ENTITY,
     CAR_SOC_ENTITY,
     CAR_STANDARD_CHARGERS,
+    CAR_STATE_UNIT,
+    CAR_UNIT_PERCENT,
     SUBENTRY_TYPE_CAR,
 )
 
@@ -41,6 +46,7 @@ from ..const import (
 # a kWh: the old charger setting's default.
 DEFAULT_KM_PER_KWH = 5.0
 DEFAULT_CHARGE_LIMIT = 100.0
+DEFAULT_READY_BY = 6
 
 # Issue #211: a car's efficiency is used between these (the dialog's own
 # limits for km/kWh) ...
@@ -84,6 +90,10 @@ class Car:
     data_updated_entity: str | None = None
     refresh_entity: str | None = None
     efficiency_entity: str | None = None
+    ready_by: int = DEFAULT_READY_BY
+    state_unit: str = CAR_UNIT_PERCENT
+    one_period: bool = False
+    range_km_per_kwh: float | None = None
     standard_chargers: tuple[str, ...] = field(default_factory=tuple)
 
     @property
@@ -108,6 +118,10 @@ def car_from_subentry(subentry: ConfigSubentry) -> Car:
         data_updated_entity=data.get(CAR_DATA_UPDATED_ENTITY) or None,
         refresh_entity=data.get(CAR_REFRESH_ENTITY) or None,
         efficiency_entity=data.get(CAR_EFFICIENCY_ENTITY) or None,
+        ready_by=int(data.get(CAR_READY_BY) or DEFAULT_READY_BY),
+        state_unit=data.get(CAR_STATE_UNIT) or CAR_UNIT_PERCENT,
+        one_period=bool(data.get(CAR_ONE_PERIOD)),
+        range_km_per_kwh=data.get(CAR_RANGE_KM_PER_KWH),
         standard_chargers=tuple(data.get(CAR_STANDARD_CHARGERS) or ()),
     )
 

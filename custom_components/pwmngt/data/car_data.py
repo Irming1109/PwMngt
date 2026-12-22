@@ -28,6 +28,11 @@ Rules (Claus 2026-12-18):
   before the night when the answer is missing: at most every 15 minutes
   (as Node-RED) and 3 times per plug-in, since it wakes the car and some
   brands have a daily limit.
+- For a car PwMngt can't read, the user may state its percent or km (issue
+  #198). It counts like the car's own data until the car is unplugged; stated
+  before the car is plugged in, it counts from when it is.
+- A full charge shows what the car's displayed km are worth
+  (learned_range_km_per_kwh()).
 """
 
 from __future__ import annotations
@@ -44,7 +49,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
-from ..const import CAR_GUEST, CAR_KM_PER_KWH, DOMAIN
+from ..const import CAR_GUEST, CAR_KM_PER_KWH, CAR_STATE_UNIT, CAR_UNIT_KM, CAR_UNIT_PERCENT, DOMAIN
 from ..devices import car_device_info
 from ..helpers.state_helper import read_float_state
 from ..properties.car_properties import (
@@ -70,6 +75,13 @@ CHARGE_EFFICIENCY = 0.9
 # From here the card says the figures are worked out, not the car's own.
 ESTIMATED_MIN_KWH = 0.5
 KM_PER_MILE = 1.609344
+# A stated battery waits this long for the car to be plugged in.
+STATED_FOR = timedelta(hours=24)
+# A full charge only corrects the car's km when it was large enough, began
+# with enough on the car, and gives a likely figure (x the car's km per kWh).
+_LEARN_MIN_KWH = 5.0
+_LEARN_MIN_SHARE = 0.1
+_LEARN_RANGE = (0.5, 1.6)
 
 # Refresh entity domain -> the service that triggers it.
 _REFRESH_SERVICES = {"button": "press", "input_button": "press", "script": "turn_on"}
@@ -97,6 +109,10 @@ class CarSession:
     data_figure: float | None = None
     requests: int = 0
     last_request_at: datetime | None = None
+    # Issue #198: what the user says is on a car PwMngt can't read.
+    stated_soc: float | None = None
+    stated_km: float | None = None
+    stated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -141,7 +157,7 @@ def session_from_dict(data: dict | None) -> CarSession:
         if item.name not in data:
             continue
         value = data[item.name]
-        if item.name in ("connected_since", "data_at", "last_request_at"):
+        if item.name in ("connected_since", "data_at", "last_request_at", "stated_at"):
             value = dt_util.parse_datetime(value) if isinstance(value, str) else None
         setattr(session, item.name, value)
     return session
@@ -183,13 +199,56 @@ def change_car(session: CarSession, pick: str | None) -> None:
     session.data_figure = None
     session.requests = 0
     session.last_request_at = None
+    session.stated_soc = None
+    session.stated_km = None
+    session.stated_at = None
+
+
+def state_car(session: CarSession, soc: float | None, km: float | None, now: datetime) -> None:
+    """Issue #198: the user says what is on the car now."""
+    session.stated_soc = soc
+    session.stated_km = None if soc is not None else km
+    session.stated_at = now
+
+
+def follow_stated(session: CarSession, connected: bool | None, now: datetime) -> None:
+    """Before update_session(): a battery stated before the car was plugged
+    in counts from now, when it is -- or is dropped when it never comes."""
+    if session.stated_at is None or session.connected_since is not None:
+        return
+    if connected:
+        session.stated_at = now
+    elif now - session.stated_at > STATED_FOR:
+        session.stated_soc = session.stated_km = session.stated_at = None
+
+
+def learned_range_km_per_kwh(car: Car, session: CarSession, session_kwh: float | None) -> float | None:
+    """Issue #198: the car has just become full, so what was on it when it
+    showed its km is its full charge minus what was delivered since. The km
+    shown per kWh of that -- None when it can't be trusted, or the car gives
+    percent."""
+    in_km = car.soc_entity is None if car.intelligent else session.stated_km is not None
+    if not in_km or session.data_at is None or not session.data_figure or not car.battery_kwh:
+        return None
+    delivered = ((session_kwh or 0.0) - session.base_kwh) * CHARGE_EFFICIENCY
+    before = car.battery_kwh * car.charge_limit / 100 - delivered
+    if delivered < _LEARN_MIN_KWH or before < car.battery_kwh * _LEARN_MIN_SHARE:
+        return None
+    learned = session.data_figure / before
+    low, high = (limit * car.km_per_kwh for limit in _LEARN_RANGE)
+    return round(learned, 2) if low <= learned <= high else None
 
 
 def car_state(car: Car, session: CarSession, reading: CarReading, session_kwh: float | None) -> CarState:
     """The car's percent and km now: its own figures, the one it doesn't
     give worked out from the other, plus what was charged since."""
     soc, range_km = reading.soc, reading.range_km
-    full_km = car.battery_kwh * car.km_per_kwh if car.battery_kwh else None
+    # The car's displayed km follow driving and temperature: a full charge
+    # has shown what they are worth.
+    km_per_kwh = car.km_per_kwh
+    if soc is None and car.range_km_per_kwh:
+        km_per_kwh = car.range_km_per_kwh
+    full_km = car.battery_kwh * km_per_kwh if car.battery_kwh else None
     if soc is None and range_km is not None and full_km:
         soc = range_km / full_km * 100
     if range_km is None and soc is not None and full_km:
@@ -208,7 +267,7 @@ def car_state(car: Car, session: CarSession, reading: CarReading, session_kwh: f
             delivered = min(delivered, max(0.0, 100 - soc) / 100 * car.battery_kwh)
             soc += delivered / car.battery_kwh * 100
         if range_km is not None:
-            range_km += delivered * car.km_per_kwh
+            range_km += delivered * km_per_kwh
     return CarState(
         known=known,
         estimated=known and delivered >= ESTIMATED_MIN_KWH,
@@ -255,6 +314,13 @@ def read_car(hass: HomeAssistant, car: Car) -> CarReading:
         source = soc_state if soc is not None else range_state if range_km is not None else None
         updated_at = source.last_reported if source is not None else None
     return CarReading(soc, range_km, updated_at, own_time=bool(car.data_updated_entity))
+
+
+def _read(hass: HomeAssistant, car: Car, session: CarSession) -> CarReading:
+    """The car's own figures, or what the user stated for a car that has none."""
+    if car.intelligent:
+        return read_car(hass, car)
+    return CarReading(session.stated_soc, session.stated_km, session.stated_at)
 
 
 def _time(state) -> datetime | None:
@@ -361,19 +427,36 @@ class CarSessions:
         self.charging[charger_id] = bool(connected and charging)
         session = self.session(charger_id)
         car = self.current_car(entry, charger_id)
-        reading = read_car(hass, car) if car is not None else CarReading()
+        follow_stated(session, connected, now)
+        reading = _read(hass, car, session) if car is not None else CarReading()
         update_session(session, connected, reading, session_kwh, now)
         # Unplugging may have gone back to the standard car.
         after = self.current_car(entry, charger_id)
         if after != car:
             car = after
-            reading = read_car(hass, car) if car is not None else CarReading()
+            reading = _read(hass, car, session) if car is not None else CarReading()
         if car is None:
             self.states[charger_id] = CarState()
             return None
         state = car_state(car, session, reading, session_kwh)
         self.states[charger_id] = state
         return car if connected and should_request(car, session, state.known, now) else None
+
+
+@callback
+def async_state_car(
+    hass: HomeAssistant, entry: ConfigEntry, charger_id: str, soc: float | None, km: float | None
+) -> None:
+    """Issue #198: what is on the car at a charger, stated on the card. The
+    unit is remembered on the car. A car PwMngt reads itself isn't stated."""
+    sessions = get_car_sessions(entry.entry_id)
+    car = sessions.current_car(entry, charger_id)
+    if car is None or car.intelligent:
+        return
+    state_car(sessions.session(charger_id), soc, km, dt_util.now())
+    async_update_car(
+        hass, entry, car.car_id, {CAR_STATE_UNIT: CAR_UNIT_PERCENT if soc is not None else CAR_UNIT_KM}
+    )
 
 
 # Issue #211: a car's km/kWh follows its efficiency sensor in steps of at

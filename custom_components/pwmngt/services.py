@@ -4,11 +4,20 @@ import voluptuous as vol
 
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
-from .data.charger_command import WHEN_NOW, WHEN_TONIGHT, signal_car_charge
+from .const import CAR_READY_BY, CAR_READY_BY_MAX, CAR_READY_BY_MIN, DOMAIN
+from .data.car_data import async_state_car, get_car_sessions
+from .data.charger_command import (
+    WAY_CHEAPEST,
+    WAY_MIDNIGHT,
+    WHEN_NOW,
+    WHEN_TONIGHT,
+    signal_car_charge,
+    signal_charger_setting,
+)
 from .devices import CHARGERS, installed_chargers
 from .data.battery_charge_decision import (
     auto_detect_tomorrow_prices_entity_id,
@@ -16,6 +25,7 @@ from .data.battery_charge_decision import (
     signal_manual_charge_target,
 )
 from .properties import charger_properties, pv_properties
+from .properties.car_properties import DEFAULT_READY_BY, async_update_car
 from .select import signal_start_manual_charge
 from .data.savings_data import (
     ADJUSTABLE_SAVINGS_PERIODS,
@@ -71,8 +81,25 @@ CAR_CHARGE_MIN_KM = 10
 CAR_CHARGE_MAX_KM = 490
 _CHARGER_IDS = [charger["id"] for charger in CHARGERS]
 
+# Issue #198: "Full" tonight -- in the cheapest hours, done by an hour, or
+# from midnight -- and what is on a car PwMngt can't read.
+SERVICE_SET_CAR_STATE = "set_car_state"
+ATTR_WAY = "way"
+ATTR_READY_BY = "ready_by"
+ATTR_CAR_PERCENT = "car_percent"
+ATTR_CAR_KM = "car_km"
+_CAR_STATE_FIELDS = {
+    vol.Exclusive(ATTR_CAR_PERCENT, "car_state"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+    vol.Exclusive(ATTR_CAR_KM, "car_state"): vol.All(vol.Coerce(float), vol.Range(min=0, max=1500)),
+}
+
 _CHARGE_CAR_SCHEMA = vol.Schema(
     {
+        **_CAR_STATE_FIELDS,
+        vol.Optional(ATTR_WAY): vol.In([WAY_CHEAPEST, WAY_MIDNIGHT]),
+        vol.Optional(ATTR_READY_BY): vol.All(
+            vol.Coerce(int), vol.Range(min=CAR_READY_BY_MIN, max=CAR_READY_BY_MAX)
+        ),
         vol.Required(ATTR_CHARGER): vol.In(_CHARGER_IDS),
         vol.Optional(ATTR_KM): vol.All(
             vol.Coerce(int), vol.Range(min=CAR_CHARGE_MIN_KM, max=CAR_CHARGE_MAX_KM)
@@ -80,6 +107,11 @@ _CHARGE_CAR_SCHEMA = vol.Schema(
         vol.Optional(ATTR_FULL, default=False): vol.Coerce(bool),
         vol.Optional(ATTR_WHEN, default=WHEN_NOW): vol.In([WHEN_NOW, WHEN_TONIGHT]),
     }
+)
+
+_SET_CAR_STATE_SCHEMA = vol.All(
+    vol.Schema({vol.Required(ATTR_CHARGER): vol.In(_CHARGER_IDS), **_CAR_STATE_FIELDS}),
+    cv.has_at_least_one_key(ATTR_CAR_PERCENT, ATTR_CAR_KM),
 )
 
 _RESET_CAR_CHARGE_SCHEMA = vol.Schema(
@@ -171,7 +203,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         DOMAIN, SERVICE_CHARGE_NOW, _charge_now, schema=_CHARGE_NOW_SCHEMA
     )
 
-    def _send_car_charge(charger: str, when: str, km: int | None, full: bool, reset: bool) -> None:
+    def _check_charger(charger: str, reset: bool = False) -> list:
+        """The entries to act on -- refused for a charger PwMngt can't run."""
         entries = hass.config_entries.async_loaded_entries(DOMAIN)
         # Issue #203: only a charger set up in the wizard exists.
         if not any(charger in (c["id"] for c in installed_chargers(entry)) for entry in entries):
@@ -189,10 +222,45 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 translation_key="charger_operator_control",
                 translation_placeholders={"charger": charger},
             )
-        for entry in entries:
-            async_dispatcher_send(
-                hass, signal_car_charge(entry.entry_id), charger, when, km, full, reset
-            )
+        return entries
+
+    def _state_car(entry, charger: str, data: dict) -> bool:
+        """Issue #198: take what the user stated is on the car, if anything."""
+        percent, km = data.get(ATTR_CAR_PERCENT), data.get(ATTR_CAR_KM)
+        if percent is None and km is None:
+            return False
+        async_state_car(hass, entry, charger, percent, km)
+        return True
+
+    def _ready_by(entry, car, data: dict) -> int:
+        """Issue #198: the hour "Charge tonight" is to be done by -- the one
+        given, else the one last used for the car, where it is remembered."""
+        if car is None:
+            return data.get(ATTR_READY_BY, DEFAULT_READY_BY)
+        ready_by = data.get(ATTR_READY_BY, car.ready_by)
+        async_update_car(hass, entry, car.car_id, {CAR_READY_BY: ready_by})
+        return ready_by
+
+    def _night_way(entry, charger: str, data: dict) -> tuple[str, int]:
+        """Issue #198: how "Charge tonight" is charged, and the hour it is
+        done by. Km always get the cheapest hours. For "Full", left out: the cheapest hours for a car PwMngt reads itself, or
+        whose battery is given with the order. Refused when a chosen
+        "cheapest" can't be planned."""
+        sessions = get_car_sessions(entry.entry_id)
+        car = sessions.current_car(entry, charger)
+        if not data[ATTR_FULL]:
+            return WAY_CHEAPEST, _ready_by(entry, car, data)
+        given = ATTR_CAR_PERCENT in data or ATTR_CAR_KM in data
+        way = data.get(ATTR_WAY)
+        if way is None:
+            way = WAY_CHEAPEST if car is not None and (car.intelligent or given) else WAY_MIDNIGHT
+        if way == WAY_MIDNIGHT:
+            return way, DEFAULT_READY_BY
+        if car is None:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_guest_midnight_only")
+        if not car.intelligent and not given and sessions.session(charger).stated_at is None:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_state_missing")
+        return way, _ready_by(entry, car, data)
 
     async def _charge_car(call: ServiceCall) -> None:
         """Issue #194: order a car charge -- km or full, now or tonight."""
@@ -202,15 +270,43 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(
                 translation_domain=DOMAIN, translation_key="car_charge_km_missing"
             )
-        _send_car_charge(call.data[ATTR_CHARGER], call.data[ATTR_WHEN], None if full else km, full, False)
+        charger, when = call.data[ATTR_CHARGER], call.data[ATTR_WHEN]
+        for entry in _check_charger(charger):
+            way, ready_by = WAY_MIDNIGHT, DEFAULT_READY_BY
+            if when == WHEN_TONIGHT:
+                way, ready_by = _night_way(entry, charger, call.data)
+            _state_car(entry, charger, call.data)
+            async_dispatcher_send(
+                hass,
+                signal_car_charge(entry.entry_id),
+                charger, when, None if full else km, full, False, way, ready_by,
+            )
+
+    async def _set_car_state(call: ServiceCall) -> None:
+        """Issue #198: what is on the car now, for a car PwMngt can't read --
+        the daily charge to "Full" can then use the cheapest hours."""
+        charger = call.data[ATTR_CHARGER]
+        for entry in _check_charger(charger):
+            car = get_car_sessions(entry.entry_id).current_car(entry, charger)
+            if car is None or car.intelligent:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_state_not_used")
+            _state_car(entry, charger, call.data)
+            async_dispatcher_send(hass, signal_charger_setting(entry.entry_id))
 
     async def _reset_car_charge(call: ServiceCall) -> None:
         """Issue #194: drop "Charge now" or "Charge tonight" -- a running
         charge for it stops."""
-        _send_car_charge(call.data[ATTR_CHARGER], call.data[ATTR_WHEN], None, False, True)
+        charger = call.data[ATTR_CHARGER]
+        for entry in _check_charger(charger, reset=True):
+            async_dispatcher_send(
+                hass, signal_car_charge(entry.entry_id), charger, call.data[ATTR_WHEN], None, False, True
+            )
 
     hass.services.async_register(
         DOMAIN, SERVICE_CHARGE_CAR, _charge_car, schema=_CHARGE_CAR_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_SET_CAR_STATE, _set_car_state, schema=_SET_CAR_STATE_SCHEMA
     )
     hass.services.async_register(
         DOMAIN, SERVICE_RESET_CAR_CHARGE, _reset_car_charge, schema=_RESET_CAR_CHARGE_SCHEMA

@@ -45,14 +45,14 @@ Live and working:
 
 *   **Solar PV Plant:** PV production, battery, grid, house consumption and prices, the solar forecast, and savings, export and grid purchase cost per day, month and year.
 *   **Battery control:** plans the night's grid charge from prices, solar forecast and consumption, protects the battery for the expensive hours, sells from it when the price is right, and lets you charge now or pick the night's target yourself. PwMngt can steer the inverter itself (Growatt via Growatt Modbus, and Kostal) with the "Inverter control" switch, which is off by default.
-*   **EV charging:** one or two Easee or Wallbox chargers -- charging on solar surplus, "Charge now", "Charge tonight" and a daily charge, with a number of km placed in the cheapest night hours. The cars and the battery's grid charge share the main fuse. PwMngt steers the chargers with the "Charger control" switch, which is off by default.
+*   **EV charging:** one or two Easee or Wallbox chargers -- charging on solar surplus, "Charge now", "Charge tonight" and a daily charge, placed in the cheapest night hours. A full charge can also run from midnight. The cars and the battery's grid charge share the main fuse. PwMngt steers the chargers with the "Charger control" switch, which is off by default.
 *   **Cars:** add each car with its own battery size, daily target and default charger.
 *   **Dashboard cards:** power flow, battery, battery plan, phase load, EV charger and settings cards, installed with the integration.
 
 Still being tested or built:
 
 *   Charging on solar surplus with "Charger control" on awaits a proper test in the spring.
-*   A "Full" charge tonight still starts at midnight instead of in the cheapest hours.
+*   The house battery's night plan doesn't yet take the cars' night charge into account.
 *   Switching an Easee charger between Easee and Enkel Energi from PwMngt. While Enkel Energi operates the charger, PwMngt leaves it alone.
 
 Not built yet (they can be picked in the setup wizard, but do nothing):

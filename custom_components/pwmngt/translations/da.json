@@ -335,6 +335,7 @@
             "daily_charge_limit": "Dagligt mål",
             "charge_period": "Daglig opladning på",
             "phases": "Faser",
+            "one_period": "Én samlet periode om natten",
             "standard_chargers": "Standardbil på",
             "soc_entity": "Batteriprocent (valgfri)",
             "range_entity": "Rækkevidde (valgfri)",
@@ -346,6 +347,7 @@
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
             "daily_charge_limit": "Km, der lades pr. tilslutning mellem kl. 00 og 06, uanset bilens rækkevidde. Det, laderen allerede har leveret, trækkes fra.",
             "phases": "De faser, bilen lader på. PwMngt finder dem selv og viser dem her. Sæt feltet til \"Find selv\", hvis tallet er forkert.",
+            "one_period": "Slået til, når bilen ikke begynder at lade igen efter en pause. PwMngt slår det selv til; slå det fra, hvis bilen godt kan lade i flere perioder.",
             "standard_chargers": "PwMngt går ud fra, at det er denne bil, der sættes til på denne lader. En bil er kun standardbil på én lader. En anden bil vælges på ladekortet.",
             "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
@@ -364,6 +366,7 @@
             "daily_charge_limit": "Dagligt mål",
             "charge_period": "Daglig opladning på",
             "phases": "Faser",
+            "one_period": "Én samlet periode om natten",
             "standard_chargers": "Standardbil på",
             "soc_entity": "Batteriprocent (valgfri)",
             "range_entity": "Rækkevidde (valgfri)",
@@ -376,6 +379,7 @@
             "charge_limit": "Den procent, bilen selv stopper ved. 100 %, medmindre du har sat en grænse i bilen.",
             "daily_charge_limit": "Km, der lades pr. tilslutning mellem kl. 00 og 06, uanset bilens rækkevidde. Det, laderen allerede har leveret, trækkes fra.",
             "phases": "De faser, bilen lader på. PwMngt finder dem selv og viser dem her. Sæt feltet til \"Find selv\", hvis tallet er forkert.",
+            "one_period": "Slået til, når bilen ikke begynder at lade igen efter en pause. PwMngt slår det selv til; slå det fra, hvis bilen godt kan lade i flere perioder.",
             "standard_chargers": "PwMngt går ud fra, at det er denne bil, der sættes til på denne lader. En bil er kun standardbil på én lader. En anden bil vælges på ladekortet.",
             "soc_entity": "Bilens egen sensor for batteriet i procent. Med den eller rækkevidden ved PwMngt, hvor meget der er på bilen.",
             "range_entity": "Bilens egen sensor for rækkevidden. Er begge udfyldt, bruges procenten.",
@@ -735,6 +739,25 @@
           "charge_tonight_full": {
             "name": "Lad i nat fuld"
           },
+          "charge_tonight_way": {
+            "name": "Lad i nat - måde",
+            "state": {
+              "cheapest": "Billigste timer",
+              "midnight": "Fra midnat"
+            }
+          },
+          "charge_tonight_ready_by": {
+            "name": "Lad i nat - færdig senest"
+          },
+          "charge_tonight_from_midnight": {
+            "name": "Hvorfor fra midnat",
+            "state": {
+              "guest_car": "Gæstebil",
+              "car_not_readable": "Bilen kan ikke aflæses",
+              "no_car_data": "Ingen data fra bilen",
+              "no_prices": "Ingen priser"
+            }
+          },
           "charge_tonight_periods": {
             "name": "Lad i nat perioder"
           }
@@ -759,7 +782,8 @@
               "guest_car": "Gæstebil",
               "car_not_readable": "Bilen kan ikke aflæses",
               "no_car_data": "Ingen data fra bilen",
-              "no_prices": "Ingen priser"
+              "no_prices": "Ingen priser",
+              "chosen": "Valgt af dig"
             }
           },
           "night": {
@@ -777,6 +801,9 @@
           },
           "full": {
             "name": "Fuld"
+          },
+          "end_hour": {
+            "name": "Færdig senest"
           },
           "kwh": {
             "name": "Energi"
@@ -980,7 +1007,7 @@
     },
     "charge_car": {
       "name": "Lad bil",
-      "description": "Bestiller en ladning af bilen på en lader – nu eller i nat mellem midnat og kl. 06 – af et antal km eller til bilen er fuld. Lader med Charger max load uanset pris og sol.",
+      "description": "Bestiller en ladning af bilen på en lader – nu eller i nat fra midnat – af et antal km eller til bilen er fuld. Lader med Charger max load uanset pris og sol.",
       "fields": {
         "charger": {
           "name": "Lader",
@@ -997,6 +1024,40 @@
         "when": {
           "name": "Hvornår",
           "description": "now (nu) eller tonight (i nat)."
+        },
+        "way": {
+          "name": "Måde",
+          "description": "Til Fuld i nat: cheapest (billigste timer) eller midnight (fra midnat)."
+        },
+        "ready_by": {
+          "name": "Færdig senest",
+          "description": "Til Lad i nat: den time (4-10), ladningen skal være færdig. Bruges ikke ved Fuld fra midnat. Huskes på bilen."
+        },
+        "car_percent": {
+          "name": "På bilen nu (%)",
+          "description": "Bilens batteriprocent, for en bil PwMngt ikke kan læse."
+        },
+        "car_km": {
+          "name": "På bilen nu (km)",
+          "description": "De km, bilen viser, i stedet for procent."
+        }
+      }
+    },
+    "set_car_state": {
+      "name": "Angiv bilens stand",
+      "description": "Fortæller PwMngt, hvad der er på en bil, den ikke kan læse. Gælder, til bilen kobles fra.",
+      "fields": {
+        "charger": {
+          "name": "Lader",
+          "description": "Laderen (charger1 eller charger2)."
+        },
+        "car_percent": {
+          "name": "På bilen nu (%)",
+          "description": "Bilens batteriprocent, for en bil PwMngt ikke kan læse."
+        },
+        "car_km": {
+          "name": "På bilen nu (km)",
+          "description": "De km, bilen viser, i stedet for procent."
         }
       }
     },
@@ -1076,6 +1137,15 @@
     },
     "car_charge_km_missing": {
       "message": "Vælg et antal km eller Fuld."
+    },
+    "car_guest_midnight_only": {
+      "message": "En gæstebil kan kun lade fuld fra midnat."
+    },
+    "car_state_missing": {
+      "message": "Skriv, hvad der er på bilen nu (% eller km), for at bruge de billigste timer."
+    },
+    "car_state_not_used": {
+      "message": "Denne bils stand skrives ikke i hånden: PwMngt læser den selv, eller det er en gæstebil."
     },
     "charger_not_installed": {
       "message": "{charger} er ikke sat op i PwMngt-guiden."
