@@ -7244,11 +7244,17 @@ class PwMEvCard extends HTMLElement {
    * still to come. */
   _tonightTimes(t) {
     const text = { ordered_tonight: t.chargesTonight, waiting_for_cheap_hours: t.chargesAgain }[this._commandAttr("reason")];
+    const periods = this._comingPeriods();
+    return text && periods ? text(periods) : "";
+  }
+
+  /** The night plan's periods still to come, as "02.00–03.30, ..." -- for
+   * "Charge tonight" or the daily charge, whichever follows the plan. */
+  _comingPeriods() {
     const periods = this._commandAttr("charge_tonight_periods");
-    if (!text || !Array.isArray(periods)) return "";
+    if (!Array.isArray(periods)) return "";
     const coming = periods.filter((period) => new Date(period.start) > new Date());
-    if (!coming.length) return "";
-    return text(coming.map((period) => `${this._time(period.start)}–${this._time(period.end)}`).join(", "));
+    return coming.map((period) => `${this._time(period.start)}–${this._time(period.end)}`).join(", ");
   }
 
   _orderText(t, order) {
@@ -7623,6 +7629,10 @@ class PwMEvCard extends HTMLElement {
     if (period) pwmLinkText(this, sub, period, periodId, "text-link", true);
     text.append(this._div("", isOff ? t.dailyOff : t.dailyOn));
     if (off) text.appendChild(this._div("sub", off));
+    // When the daily charge runs by the night plan (#198) -- unless the
+    // status line already says it.
+    const periods = isOff || this._tonightTimes(t) ? "" : this._comingPeriods();
+    if (periods) text.appendChild(this._div("sub", t.chargesTonight(periods)));
     text.appendChild(sub);
     // Not disabled: the links in it must still work.
     const button = this._button(text,
