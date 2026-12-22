@@ -4,9 +4,9 @@
 
 # Power Management (PwMngt)
 
-A Home Assistant custom integration for monitoring and managing home power: a Solar PV Plant (production, battery, consumption and spot price) and, as it's built out, EV charger control, a pool segment, and PV-surplus automation. It's a native re-implementation of automations originally built in Node-RED.
+A Home Assistant custom integration for monitoring and managing home power: a Solar PV Plant (production, battery, consumption and spot price) and EV charging, with a pool segment and PV-surplus automation planned. It's a native re-implementation of automations originally built in Node-RED.
 
-Not suitable for general usage yet -- the Solar PV Plant side is live, the rest is still under active development.
+Not suitable for general usage yet -- the Solar PV Plant and EV Charging sides are live, but still under active development (see [Status](#status)).
 
 ## Table of Content
 
@@ -35,7 +35,7 @@ Not suitable for general usage yet -- the Solar PV Plant side is live, the rest 
 
 Go to Home Assistant > Settings > Devices & services > Add integration, and add "Power Management" _(if it doesn't show, try CTRL+F5 to force a refresh of the page)_.
 
-The setup wizard first asks you to map PwMngt's Solar PV Plant fields (battery, PV production, grid, spot price, etc.) to your own existing entities -- this segment is mandatory. You can then opt in to the EV Charging, Pool and PV Surplus segments, which are still being built out (see Status below).
+The setup wizard first asks you to map PwMngt's Solar PV Plant fields (battery, PV production, grid, spot price, etc.) to your own existing entities -- this segment is mandatory. You can then opt in to the EV Charging segment. The Pool and PV Surplus segments can be picked too, but have nothing to set up yet (see Status below).
 
 The same wizard is reachable afterwards from the integration's "Configure" option, to change entity mappings or segments later.
 
@@ -43,10 +43,18 @@ The same wizard is reachable afterwards from the integration's "Configure" optio
 
 Live and working:
 
-*   The Hub and Solar PV Plant sensors (PV production, battery, grid, spot price, and the derived power-balance sensor).
-*   Since-local-midnight consumption tracking (property and per-charger), including backfilling today's readings from Home Assistant history on first setup.
+*   **Solar PV Plant:** PV production, battery, grid, house consumption and prices, the solar forecast, and savings, export and grid purchase cost per day, month and year.
+*   **Battery control:** plans the night's grid charge from prices, solar forecast and consumption, protects the battery for the expensive hours, sells from it when the price is right, and lets you charge now or pick the night's target yourself. PwMngt can steer the inverter itself (Growatt via Growatt Modbus, and Kostal) with the "Inverter control" switch, which is off by default.
+*   **EV charging:** one or two Easee or Wallbox chargers -- charging on solar surplus, "Charge now", "Charge tonight" and a daily charge, with a number of km placed in the cheapest night hours. The cars and the battery's grid charge share the main fuse. PwMngt steers the chargers with the "Charger control" switch, which is off by default.
+*   **Cars:** add each car with its own battery size, daily target and default charger.
+*   **Dashboard cards:** power flow, battery, battery plan, phase load, EV charger and settings cards, installed with the integration.
 
-Still scaffolding (entities exist so the dashboard cards have something to bind to, but nothing behind them does anything yet):
+Still being tested or built:
 
-*   EV charger control (buttons, numbers, selects for each charger).
+*   Charging on solar surplus with "Charger control" on awaits a proper test in the spring.
+*   A "Full" charge tonight still starts at midnight instead of in the cheapest hours.
+*   Switching an Easee charger between Easee and Enkel Energi from PwMngt. While Enkel Energi operates the charger, PwMngt leaves it alone.
+
+Not built yet (they can be picked in the setup wizard, but do nothing):
+
 *   The Pool and PV Surplus segments.

@@ -14,8 +14,9 @@ Rules (Claus 2026-12-17):
   what is left goes to the battery in its steps. When there isn't room for
   both, the cars win and the battery pauses -- the night plan (#157) then
   takes the shortfall in the cheapest free night hours.
-- The battery's level is held for LEVEL_HOLD after it changed, unless a
-  phase is over fuse x 0.95 or a car waits to start.
+- The battery's level is held for LEVEL_HOLD after it changed, and a new
+  one must be asked for LEVEL_CONFIRM in a row -- unless a phase is over
+  fuse x 0.95 or a car waits to start.
 - A solar charge isn't part of the budget (it charges on surplus); its
   current stays in the measured loads.
 - Only while "Charger control" is on -- without it PwMngt can't steer the
@@ -61,6 +62,10 @@ MIN_CAR_A = 6
 # flapped 75 <-> 50 every minute. A phase over fuse x 0.95 or a car waiting
 # to start lowers it at once.
 LEVEL_HOLD = timedelta(minutes=5)
+# Issue #216: after that, a lower (or a higher) level must be what every
+# allocation gives for this long. With the phases right at the limit it
+# changed with every measurement, and each change made the battery check again.
+LEVEL_CONFIRM = timedelta(seconds=60)
 # A battery wish is good for this long without being renewed -- the
 # automatic charge renews it every hour, a manual charge every 30 s.
 BATTERY_WISH_FOR = timedelta(minutes=65)
@@ -168,8 +173,8 @@ class Allocation:
     car_phases: dict[str, tuple[int, ...] | None] = field(default_factory=dict)
     battery_wanted: bool = False
     battery_pct: int | None = None
-    # The level the allocation itself would give, when LEVEL_HOLD kept the
-    # running one instead.
+    # The level the allocation itself would give, when LEVEL_HOLD or
+    # LEVEL_CONFIRM kept the running one instead.
     battery_held_from: int | None = None
 
     def attributes(self) -> dict:
@@ -431,6 +436,10 @@ class PowerBudget:
         # The battery's running level and when it last changed (LEVEL_HOLD).
         self._level = 0
         self._level_since: datetime | None = None
+        # Since when every allocation gave a lower (True) or a higher
+        # (False) level than the running one (LEVEL_CONFIRM).
+        self._change_lowers: bool | None = None
+        self._change_since: datetime | None = None
 
     def set_battery(self, wish: BatteryWish | None, now: datetime) -> None:
         self._battery = wish
@@ -439,6 +448,14 @@ class PowerBudget:
         if level != self._level:
             self._level = level
             self._level_since = now
+            self._note_change(None, now)
+
+    def _note_change(self, lowers: bool | None, now: datetime) -> None:
+        """Remember since when the allocations agree on a direction (None =
+        they give the running level)."""
+        if lowers != self._change_lowers:
+            self._change_lowers = lowers
+            self._change_since = now if lowers is not None else None
 
     def _hold_level(
         self,
@@ -447,21 +464,22 @@ class PowerBudget:
         loads: tuple[float, ...],
         now: datetime,
     ) -> Allocation:
-        """LEVEL_HOLD: keep the battery's running level for a while after it
-        changed -- not when a phase is over fuse x 0.95 (the battery's lowest
-        level is allowed up to there, so it is a real overload) or a car
-        waits to start (the cars come first)."""
+        """Keep the battery's running level for a while after it changed
+        (LEVEL_HOLD) and until a change has been asked for long enough
+        (LEVEL_CONFIRM) -- not when a phase is over fuse x 0.95 (the
+        battery's lowest level is allowed up to there, so it is a real
+        overload) or a car waits to start (the cars come first)."""
         running = self._level
         wanted = allocation.battery_pct
-        if (
-            running <= 0
-            or self.battery(now) is None
-            or wanted == running
-            or self._level_since is None
-            or now - self._level_since >= LEVEL_HOLD
-        ):
+        if running <= 0 or self.battery(now) is None or wanted == running:
+            self._note_change(None, now)
             return allocation
         lowering = wanted is None or wanted < running
+        self._note_change(lowering, now)
+        held = self._level_since is not None and now - self._level_since < LEVEL_HOLD
+        confirmed = self._change_since is not None and now - self._change_since >= LEVEL_CONFIRM
+        if confirmed and not held:
+            return allocation
         if lowering and (
             any(load > fuse_a * LOWEST_LEVEL_FACTOR for load in loads)
             or any(car.current_a < MIN_CAR_A for car in self.cars)
@@ -486,6 +504,8 @@ class PowerBudget:
         self.last = allocate(fuse_a, loads, self.battery(now), self.cars) if self.active else None
         if self.last is not None and fuse_a:
             self.last = self._hold_level(self.last, fuse_a, tuple(float(load) for load in loads), now)
+        else:
+            self._note_change(None, now)
         for listener in list(self._listeners):
             listener()
         return self.last
