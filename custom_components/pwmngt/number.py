@@ -1,6 +1,7 @@
-"""Number entities for PwMngt chargers.
+"""Number entities for PwMngt.
 
-Scaffolding only: pressing/changing these stores the value locally and
+Each car's km per kWh (PwMngtCarKmPerKwhNumber) is in use. The rest is
+scaffolding only: pressing/changing these stores the value locally and
 nothing downstream reacts to it yet. Real behaviour comes in a later step.
 
 min/max/step/unit below were read directly from the matching Node-RED
@@ -14,10 +15,23 @@ from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .base import PwMngtNumberEntityDescription, use_description_key_as_translation_key
-from .devices import charger_device_info, hub_device_info, installed_chargers
+from .const import CAR_KM_PER_KWH, DOMAIN
+from .data.car_data import signal_cars
+from .data.charger_command import signal_charger_setting
+from .devices import car_device_info, charger_device_info, ev_installed, hub_device_info, installed_chargers
+from .properties.car_properties import (
+    KM_PER_KWH_MAX,
+    KM_PER_KWH_MIN,
+    Car,
+    async_update_car,
+    car_by_id,
+    cars,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -37,6 +51,19 @@ PwM_CHARGER_DIAGNOSTIC_NUMBERS: list[PwMngtNumberEntityDescription] = []
 # range) waits for a car integration (minimum range, #40).
 PwM_CHARGER_NUMBERS: list[PwMngtNumberEntityDescription] = []
 
+# Old key="ladeboks_1_effektivitet" (a select on the charger): on the car since
+# issue #206. pwm-ev-card's km/kWh opens it.
+CAR_KM_PER_KWH_NUMBER = PwMngtNumberEntityDescription(
+    key=CAR_KM_PER_KWH,
+    name="Km per kWh",
+    icon="mdi:map-marker-distance",
+    entity_category=EntityCategory.CONFIG,
+    native_min_value=KM_PER_KWH_MIN,
+    native_max_value=KM_PER_KWH_MAX,
+    native_step=0.1,
+    native_unit_of_measurement="km/kWh",
+)
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
     """Set up number entities for the hub and each configured charger."""
@@ -51,6 +78,61 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
     use_description_key_as_translation_key(entities)
     async_add_entities(entities)
+
+    if ev_installed(entry):
+        for car in cars(entry):
+            if car.efficiency_entity:
+                # Issue #211: the car reports it, so it can't be set by hand.
+                _remove_km_per_kwh(hass, entry, car)
+                continue
+            car_entities = [PwMngtCarKmPerKwhNumber(entry, car)]
+            use_description_key_as_translation_key(car_entities)
+            # With the car's subentry, so deleting the car takes it along.
+            async_add_entities(car_entities, config_subentry_id=car.car_id)
+
+
+def _km_per_kwh_unique_id(entry: ConfigEntry, car: Car) -> str:
+    return f"{entry.entry_id}_{car.car_id}_{CAR_KM_PER_KWH}"
+
+
+def _remove_km_per_kwh(hass: HomeAssistant, entry: ConfigEntry, car: Car) -> None:
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id("number", DOMAIN, _km_per_kwh_unique_id(entry, car))
+    if entity_id is not None:
+        registry.async_remove(entity_id)
+
+
+class PwMngtCarKmPerKwhNumber(NumberEntity):
+    """A car's km per kWh, kept in the car's config subentry like the rest
+    of the car -- the same value as in the car's "Reconfigure" dialog."""
+
+    _attr_has_entity_name = True
+    _attr_mode = NumberMode.BOX
+    _attr_should_poll = False
+
+    def __init__(self, entry: ConfigEntry, car: Car) -> None:
+        self.entity_description = CAR_KM_PER_KWH_NUMBER
+        self._attr_unique_id = _km_per_kwh_unique_id(entry, car)
+        self._attr_device_info = car_device_info(entry, car.car_id, car.name)
+        self._entry = entry
+        self._car_id = car.car_id
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, signal_cars(self._entry.entry_id), self.async_write_ha_state)
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        car = car_by_id(self._entry, self._car_id)
+        return car.km_per_kwh if car is not None else None
+
+    async def async_set_native_value(self, value: float) -> None:
+        LOGGER.info("%s set to %s", self.entity_id, value)
+        async_update_car(self.hass, self._entry, self._car_id, {CAR_KM_PER_KWH: round(value, 1)})
+        async_dispatcher_send(self.hass, signal_cars(self._entry.entry_id))
+        async_dispatcher_send(self.hass, signal_charger_setting(self._entry.entry_id))
 
 
 class PwMngtNumber(NumberEntity, RestoreEntity):

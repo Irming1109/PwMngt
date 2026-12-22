@@ -6855,10 +6855,10 @@ class PwMEvCard extends HTMLElement {
       && (this._state("skip") || {}).state !== "on";
   }
 
-  /** One of the car's own selects (select.py's CAR_SELECTS). */
-  _carSelectId(key) {
+  /** One of the car's own settings (select.py's CAR_SELECTS, number.py). */
+  _carEntityId(domain, key) {
     const device = this._carDevice();
-    return device ? pwmFindEntityId(this._hass, device, "select", key) : undefined;
+    return device ? pwmFindEntityId(this._hass, device, domain, key) : undefined;
   }
 
   _update() {
@@ -7784,10 +7784,10 @@ class PwMEvCard extends HTMLElement {
       : [];
     const line = document.createDocumentFragment();
     const label = this._div("name", [`🚗 ${name(select.state)}`, ...efficiency, ...figures].join(" · "));
-    // The shortcut to where it is changed -- not when the car reports it.
-    const carPage = pwmDevicePath(this._hass, this._carDevice());
-    if (carPage && !this._carAttr("km_per_kwh_from_car")) {
-      pwmLinkText(this, label, efficiency[0], () => pwmNavigate(carPage), "text-link");
+    // The shortcut to where it is changed (number.py's "Km per kWh") --
+    // not when the car reports it.
+    if (!this._carAttr("km_per_kwh_from_car")) {
+      pwmLinkText(this, label, efficiency[0], this._carEntityId("number", "km_per_kwh"), "text-link");
     }
     line.append(label, this._div("change", t.carChange));
     const open = this._panel === "car";
@@ -7865,9 +7865,9 @@ class PwMEvCard extends HTMLElement {
     const daily = this._dailyLimit();
     const skip = this._state("skip");
     if (!daily || !skip) return null;
-    const dailyId = this._carSelectId("daily_charge_limit");
+    const dailyId = this._carEntityId("select", "daily_charge_limit");
     // The nights it runs: a link to "Charge period" (Claus 2026-12-19).
-    const periodId = this._carSelectId("charge_period");
+    const periodId = this._carEntityId("select", "charge_period");
     const period = periodId && this._hass.states[periodId]
       ? t.dailyPeriods[this._hass.states[periodId].state]
       : undefined;
