@@ -3743,7 +3743,7 @@ function pwmFormatDecimal(value) {
   return value.toFixed(1).replace(".", ",");
 }
 
-/** Keeps e.g. "approx. 3.55 kr" on one line. */
+/** Keeps e.g. "approx. 4 kr" on one line. */
 function pwmNoBreak(text) {
   return text.replace(/ /g, "\u00a0");
 }
@@ -7205,10 +7205,10 @@ class PwMEvCard extends HTMLElement {
     return this._costText(t, this._state("km").attributes.session_cost);
   }
 
-  /** " · 3,55 kr.", or "" when the cost isn't known (charger_data.py's
+  /** " · 4 kr.", or "" when the cost isn't known (charger_data.py's
    * SessionCost: what was bought, sun and house battery are 0). */
   _costText(t, cost) {
-    return typeof cost === "number" ? ` · ${pwmNoBreak(this._kr(t, cost))}` : "";
+    return typeof cost === "number" ? ` · ${pwmNoBreak(this._wholeKr(t, cost))}` : "";
   }
 
   /** Km charged against what is still missing -- an order or the daily charge. */
@@ -7355,7 +7355,7 @@ class PwMEvCard extends HTMLElement {
   }
 
   /** The night plan's periods still to come, as "02.00–03.30, ... · approx.
-   * 3.55 kr." -- for "Charge tonight" or the daily charge, whichever
+   * 4 kr." -- for "Charge tonight" or the daily charge, whichever
    * follows the plan. The cost is left out when a period's isn't known. */
   _comingPeriods(t) {
     const periods = this._commandAttr("charge_tonight_periods");
@@ -7364,7 +7364,7 @@ class PwMEvCard extends HTMLElement {
     const times = coming.map((period) => `${this._time(period.start)}–${this._time(period.end)}`).join(", ");
     if (!coming.length || !coming.every((period) => Number.isFinite(period.cost))) return times;
     const cost = coming.reduce((sum, period) => sum + period.cost, 0);
-    return `${times} · ${pwmNoBreak(t.approx(this._kr(t, cost)))}`;
+    return `${times} · ${pwmNoBreak(t.approx(this._wholeKr(t, cost)))}`;
   }
 
   _orderText(t, order) {
@@ -7460,6 +7460,12 @@ class PwMEvCard extends HTMLElement {
     const max = this._state("maxPrice");
     if (!max || !Number.isFinite(Number(max.state))) return { text: t.onAlways, active: false };
     return { text: t.onMax(this._kr(t, max.state)), active: false };
+  }
+
+  /** What a charge costs, in whole kr (Claus 2026-12-23) -- a price per kWh
+   * keeps its decimals in _kr(). "+ 0" turns -0 into 0. */
+  _wholeKr(t, cost) {
+    return t.kr((Math.round(cost) + 0).toLocaleString(pwmLanguage(this._hass)));
   }
 
   _kr(t, value) {
