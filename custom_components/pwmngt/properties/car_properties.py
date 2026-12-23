@@ -33,6 +33,9 @@ from ..const import (
     CAR_DAILY_NONE,
     CAR_RANGE_ENTITY,
     CAR_RANGE_KM_PER_KWH,
+    CAR_SKIP_NIGHT,
+    CAR_TONIGHT_ORDER,
+    CAR_DAILY_DONE_NIGHT,
     CAR_READY_BY,
     CAR_REFRESH_ENTITY,
     CAR_SOC_ENTITY,
@@ -94,6 +97,10 @@ class Car:
     state_unit: str = CAR_UNIT_PERCENT
     one_period: bool = False
     range_km_per_kwh: float | None = None
+    # Issue #217. Not compared: Car is used to see whether the car changed.
+    tonight_order: dict | None = field(default=None, compare=False)
+    skip_night: str | None = None
+    daily_done_night: str | None = None
     standard_chargers: tuple[str, ...] = field(default_factory=tuple)
 
     @property
@@ -122,6 +129,9 @@ def car_from_subentry(subentry: ConfigSubentry) -> Car:
         state_unit=data.get(CAR_STATE_UNIT) or CAR_UNIT_PERCENT,
         one_period=bool(data.get(CAR_ONE_PERIOD)),
         range_km_per_kwh=data.get(CAR_RANGE_KM_PER_KWH),
+        tonight_order=data.get(CAR_TONIGHT_ORDER) or None,
+        skip_night=data.get(CAR_SKIP_NIGHT),
+        daily_done_night=data.get(CAR_DAILY_DONE_NIGHT),
         standard_chargers=tuple(data.get(CAR_STANDARD_CHARGERS) or ()),
     )
 

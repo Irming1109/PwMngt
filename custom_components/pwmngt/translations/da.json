@@ -1072,6 +1072,10 @@
         "when": {
           "name": "Hvornår",
           "description": "now (nu) eller tonight (i nat)."
+        },
+        "car": {
+          "name": "Bil",
+          "description": "Id'et på en bil, der er væk: annullerer den Lad i nat, der gemmes til den. Bruges af ladekortet."
         }
       }
     }

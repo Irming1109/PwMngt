@@ -163,3 +163,6 @@ reset_car_charge:
           options:
             - "now"
             - "tonight"
+    car:
+      selector:
+        text:

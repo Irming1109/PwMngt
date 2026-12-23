@@ -1109,6 +1109,10 @@
         "when": {
           "name": "When",
           "description": "now or tonight."
+        },
+        "car": {
+          "name": "Car",
+          "description": "The id of a car that is away: cancels the Charge tonight kept for it. Used by the charger card."
         }
       }
     }

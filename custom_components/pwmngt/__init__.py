@@ -53,6 +53,8 @@ _RETIRED_ENTITIES = (
     ("select", "{charger}_driving_distance_km_per_kwh"),
     ("select", "{charger}_daily_charge_limit"),
     ("select", "{charger}_charge_period"),
+    # Issue #217: on the car as well.
+    ("switch", "{charger}_skip_daily_charge_tonight"),
     ("number", "{charger}_charge_now_amount"),
     ("number", "{charger}_charge_tonight_amount"),
     *(

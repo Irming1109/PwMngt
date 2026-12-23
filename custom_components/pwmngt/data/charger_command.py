@@ -35,7 +35,7 @@ Claus's export dated 28-10-2026 -- Claus's version is the reference:
     select.ladeboks_X_pv (Ja/Nej)       charger_command: mode
     select.ladeboks_X_daglig_opladning  the car's daily_charge_limit (#206)
     select.ladeboks_X_periode           the car's charge_period (#206)
-    select.ladeboks_X_efterfyld         switch skip_daily_charge_tonight
+    select.ladeboks_X_efterfyld         the car's switch skip_daily_charge_tonight (#217)
     sensor.ladeboks_X_mangler           charger_command: km_remaining
 
 The command is the wanted state, not an event: "charge" with current_a
@@ -62,9 +62,11 @@ Differences from Node-RED (#40, #193):
   phase is checked on that phase only.
 - Orders (#194, Claus 2026-12-15): km (10-490) or full -- until the car
   stops, not Node-RED's 1000 km. An order placed before the car is plugged
-  in waits; unplugging ends it. "Charge tonight" that hasn't started by 06
-  is dropped; a night charge running at 06 goes on until it is done.
-  "Skip daily charge tonight" replaces "efterfyld" and is turned off at 06.
+  in waits. Unplugging ends "Charge now"; "Charge tonight" is the car's and
+  goes with it (#217, car_orders.py). One that hasn't started by its end
+  hour (06) is dropped; a night charge running at 06 goes on until it is done.
+  "Skip daily charge tonight" (on the car) replaces "efterfyld"; it is for
+  one night.
   An ordered charge never stops for want of sun. It takes over a running
   charge on the current and phases it has, and when it ends (km reached or
   cancelled, not a full car) with enough surplus, the charge goes on as a
@@ -111,7 +113,7 @@ from datetime import date, datetime, timedelta
 from homeassistant.components.logbook import async_log_entry
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -516,11 +518,19 @@ class ChargerControl:
     # get the cheapest), and the hour the charge is to be done by.
     tonight_way: str = WAY_MIDNIGHT
     tonight_end_hour: int = NIGHT_END_HOUR
+    # Issue #217 (data/car_orders.py): the car the order is for -- a car id,
+    # None for a guest car, "" before the first run -- whether it was placed
+    # since that car was plugged in, and the km left of a started one.
+    order_car: str | None = ""
+    tonight_here: bool = False
+    tonight_left_km: int | None = None
     target_km: int | None = None
     target_full: bool = False
     # The night the daily charge is done for (also when "Charge tonight"
     # ran -- it wins over the daily charge, Claus 2026-12-15).
     daily_done_night: date | None = None
+    # Whether that was since the car was plugged in (#217).
+    daily_done_here: bool = False
     # Whether a car was plugged in at the previous run -- unplugging ends
     # the orders, but an order placed before the car is plugged in waits.
     car_connected: bool = False
@@ -1086,6 +1096,8 @@ def place_order(
         control.tonight_km, control.tonight_full = (None, True) if full else (km, False)
         control.tonight_way = way if full else WAY_MIDNIGHT
         control.tonight_end_hour = end_hour
+        control.tonight_here = True
+        control.tonight_left_km = None
 
 
 def clear_order(control: ChargerControl, when: str) -> None:
@@ -1098,8 +1110,38 @@ def clear_order(control: ChargerControl, when: str) -> None:
         control.tonight_night = None
         control.tonight_way = WAY_MIDNIGHT
         control.tonight_end_hour = NIGHT_END_HOUR
+        control.tonight_here = False
+        control.tonight_left_km = None
         control.plan_paused = False
         clear_wake(control)
+
+
+def unplug_order(control: ChargerControl) -> None:
+    """Issue #217: "Charge tonight" is kept for the car when it is unplugged
+    -- the km still missing, when it had started. A guest car's isn't: the
+    next guest may be another car."""
+    left = control.tonight_left_km
+    control.daily_done_here = False
+    if not control.order_car or (left is not None and left <= 0):
+        clear_order(control, WHEN_TONIGHT)
+        return
+    if not has_tonight_order(control):
+        return
+    if left is not None:
+        control.tonight_km = left
+    if control.offline_mode == MODE_TONIGHT:
+        control.offline_mode = None
+    control.tonight_here = False
+    control.tonight_left_km = None
+    control.plan_paused = False
+    clear_wake(control)
+
+
+def note_tonight_left(charger: ChargerInputs, control: ChargerControl) -> None:
+    """Issue #217: how many km a started "Charge tonight" still needs."""
+    mode = control.mode if control.mode in ORDER_MODES else control.fuse_paused_mode or control.offline_mode
+    if mode == MODE_TONIGHT and control.target_km is not None and charger.km_charged is not None:
+        control.tonight_left_km = max(control.target_km - charger.km_charged, 0)
 
 
 def clear_wake(control: ChargerControl) -> None:
@@ -1413,10 +1455,11 @@ def run(
         ):
             clear_order(control, WHEN_TONIGHT)
         if charger.state == STATE_NO_CAR:
-            # Issue #194: unplugging ends the orders too.
+            # Issue #194: unplugging ends "Charge now" -- "Charge tonight"
+            # is the car's (#217).
             if control.car_connected:
                 clear_order(control, WHEN_NOW)
-                clear_order(control, WHEN_TONIGHT)
+                unplug_order(control)
             control.car_connected = False
             control.plan_paused = False
             clear_fuse_pause(control)
@@ -1436,6 +1479,7 @@ def run(
             continue
         if charger.state is not None:
             control.car_connected = True
+            note_tonight_left(charger, control)
         if charger.measured_phases:
             control.last_phases = charger.measured_phases
         if control.stage == STAGE_STOPPED and control.stage_since and now - control.stage_since >= STOP_HOLD:
@@ -1955,6 +1999,9 @@ class ChargerCommandController:
         from .car_night_plan import NightPlanner
 
         self.planner = NightPlanner(hass, entry)
+        # Issue #217: the chargers with no car, where an order waited at the
+        # previous run.
+        self._waiting: set[str] = set()
         self._run_listeners: list[RunListener] = []
         self._names: dict[str, str] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
@@ -2051,19 +2098,6 @@ class ChargerCommandController:
             place_order(control, when, km, full, dt_util.now(), way, end_hour)
         await self._async_run()
 
-    async def _async_end_skip_tonight(self, now: datetime) -> None:
-        """Issue #194: "Skip daily charge tonight" is for one night --
-        PwMngt turns it off at 06 when it was turned on before then."""
-        if in_night(now):
-            return
-        morning = now.replace(hour=NIGHT_END_HOUR, minute=0, second=0, microsecond=0)
-        for charger in self._chargers:
-            entity_id = self._charger_entity_id("switch", charger["id"], "skip_daily_charge_tonight")
-            state = self.hass.states.get(entity_id) if entity_id else None
-            if state is None or state.state != STATE_ON or state.last_changed >= morning:
-                continue
-            await self.hass.services.async_call("switch", "turn_off", {"entity_id": entity_id})
-
     def _update_deferrals(self, now: datetime) -> None:
         """A changed "Defer surplus charging" option starts or ends a
         deferral: "4 hours" from now, "Until tomorrow" until midnight."""
@@ -2082,14 +2116,17 @@ class ChargerCommandController:
                 self.deferred_until[charger_id] = None
 
     async def _async_run(self, _now: datetime | None = None) -> None:
+        # Imported here, as it builds on this module (like NightPlanner).
+        from .car_orders import follow_cars, remember_daily_done
+
         shared = self._shared_inputs()
         self._update_deferrals(shared.now)
         await self._async_update_cars(shared.now)
         chargers = {c["id"]: self._charger_inputs(c["id"]) for c in self._chargers}
         self._take_changed_phases()
-        await self._async_reset_max_load(chargers)
+        max_loads = follow_cars(self.hass, self.entry, self.cars, chargers, self.controls, shared.now)
+        await self._async_set_max_loads(chargers, max_loads)
         await self._async_end_deferrals(shared.now)
-        await self._async_end_skip_tonight(shared.now)
         loads = self._raw_fuse_loads()
         self._learn_house_phases(shared.now, loads)
         for charger_id, charger in chargers.items():
@@ -2100,11 +2137,13 @@ class ChargerCommandController:
         if self._budget.battery(dt_util.utcnow()) is not None:
             shared.battery_grid_w = max(-(shared.battery_power_w or 0.0), 0.0)
         shared.budget = self._allocate_budget(chargers, shared, loads)
+        done_before = {charger_id: control.daily_done_night for charger_id, control in self.controls.items()}
         result = run(chargers, self.controls, shared)
         was_full = {charger_id: control.car_full for charger_id, control in self.controls.items()}
         self.controls = result.controls
         self._remember_phases(chargers)
         self._remember_night_charge(was_full)
+        remember_daily_done(self.hass, self.entry, self.cars, self.controls, done_before)
         for event in result.events:
             self._log(event)
         for charger_id, control in self.controls.items():
@@ -2118,17 +2157,27 @@ class ChargerCommandController:
         for run_listener in list(self._run_listeners):
             run_listener()
 
-    async def _async_reset_max_load(self, chargers: dict[str, ChargerInputs]) -> None:
+    async def _async_set_max_loads(self, chargers: dict[str, ChargerInputs], max_loads: dict[str, int]) -> None:
         """"Charger max load" is for the car plugged in: unplugging sets it
-        back to 16 A, like the orders it limits (Claus 2026-12-21)."""
+        back to 16 A (Claus 2026-12-21) -- once no order waits there for the
+        car. max_loads: where an order moved with its car (#217)."""
         for charger_id, charger in chargers.items():
-            if not (self.controls[charger_id].car_connected and charger.state == STATE_NO_CAR):
+            control = self.controls[charger_id]
+            no_car = charger.state == STATE_NO_CAR
+            waiting = no_car and has_tonight_order(control)
+            left_empty = no_car and not waiting and (control.car_connected or charger_id in self._waiting)
+            if waiting:
+                self._waiting.add(charger_id)
+            else:
+                self._waiting.discard(charger_id)
+            amps = max_loads.get(charger_id, CHARGER_MAX_CURRENT_A if left_empty else None)
+            if amps is None:
                 continue
-            charger.manual_max_a = CHARGER_MAX_CURRENT_A
+            charger.manual_max_a = amps
             entity_id = self._charger_entity_id("select", charger_id, "charger_max_load")
-            if entity_id and self._state(entity_id) not in (None, str(CHARGER_MAX_CURRENT_A)):
+            if entity_id and self._state(entity_id) not in (None, str(amps)):
                 await self.hass.services.async_call(
-                    "select", "select_option", {"entity_id": entity_id, "option": str(CHARGER_MAX_CURRENT_A)}
+                    "select", "select_option", {"entity_id": entity_id, "option": str(amps)}
                 )
 
     async def _async_end_deferrals(self, now: datetime) -> None:
@@ -2165,6 +2214,8 @@ class ChargerCommandController:
             charger_id: (self.cars.current_car(self.entry, charger_id), state)
             for charger_id, state in self.cars.states.items()
         }
+        # "Skip daily charge tonight" is off again from 06 (#217).
+        told["night"] = night_of(now)
         if told != self._cars_told:
             self._cars_told = told
             async_dispatcher_send(self.hass, signal_cars(self.entry.entry_id))
@@ -2333,7 +2384,7 @@ class ChargerCommandController:
             daily_full=car is not None and car.daily_limit == CAR_DAILY_FULL,
             every_day=car is not None and car.charge_period == CAR_PERIOD_EVERY_DAY,
             car_phases_known=car.phases if car else None,
-            skip_tonight=self._state(self._charger_entity_id("switch", charger_id, "skip_daily_charge_tonight")) == STATE_ON,
+            skip_tonight=car is not None and car.skip_night == night_of(dt_util.now()).isoformat(),
             pv_max_price=None if price in (None, _CHARGE_ALWAYS) else _float(price),
             deferred_until=self.deferred_until.get(charger_id),
             operator_controlled=charger_properties.operator_controlled(self.hass, self.entry, charger_id),
@@ -2469,6 +2520,8 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
 
     @callback
     def _handle_update(self) -> None:
+        from .car_orders import waiting_orders
+
         control = self._controller.controls[self._charger["id"]]
         data = self._controller.trackers[self._charger["id"]].data
         until = self._controller.deferred_until.get(self._charger["id"])
@@ -2498,6 +2551,12 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             "charge_now_full": control.now_full,
             "charge_tonight_km": control.tonight_km,
             "charge_tonight_full": control.tonight_full,
+            # Issue #217: the car an order waits for while it is away, and
+            # the orders waiting for cars no charger shows.
+            "charge_tonight_car": (
+                car.name if car is not None and has_tonight_order(control) and data.state == STATE_NO_CAR else None
+            ),
+            "waiting_orders": waiting_orders(self._controller.entry),
             # Issue #198, for the card: when the night's charge runs.
             "charge_tonight_way": control.tonight_way if control.tonight_full else None,
             "charge_tonight_ready_by": (

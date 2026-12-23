@@ -7,8 +7,8 @@
   the tenants behind the main meter, and the night charge plans for them
   -- see data/battery_hold.py and data/battery_charge_decision.py. Off by
   default, and only created with Main meter power picked.
-- Skip daily charge tonight (PwM Charger1/2, issue #194): no daily charge
-  the coming night -- PwMngt turns it off at 06 (data/charger_command.py).
+- Skip daily charge tonight (on each car, issues #194/#217): no daily
+  charge the coming night -- off again from 06.
   Node-RED's "efterfyld", which had no reset of its own.
 - Charger control (PwM EV, issue #192): one switch for every charger --
   lets PwMngt write each charger's Charger command to the charger itself
@@ -19,11 +19,16 @@ from homeassistant.components.switch import SwitchEntity, SwitchEntityDescriptio
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
 
 from .base import use_description_key_as_translation_key
-from .const import CONF_ENTITY_MAP, ENTITY_KEY_MAIN_METER_POWER
-from .devices import charger_device_info, ev_installed, installed_chargers, pv_device_info
+from .const import CAR_SKIP_NIGHT, CONF_ENTITY_MAP, ENTITY_KEY_MAIN_METER_POWER
+from .data.car_data import signal_cars
+from .data.charger_command import night_of, signal_charger_setting
+from .devices import car_device_info, ev_installed, pv_device_info
+from .properties.car_properties import Car, async_update_car, car_by_id, cars
 from .charger.control import PwMngtChargerControlSwitch
 from .inverter.control import PwMngtInverterControlSwitch
 
@@ -104,22 +109,48 @@ class PwMngtTenantsCoverSwitch(PwMngtSettingSwitch):
         super().__init__(description, f"{entry.entry_id}_pv_{description.key}", pv_device_info(entry))
 
 
-class PwMngtSkipDailyChargeSwitch(PwMngtSettingSwitch):
-    """Issue #194: per charger; turned off by the charger command at 06."""
+class PwMngtSkipDailyChargeSwitch(SwitchEntity):
+    """Issue #217: the car's, so it holds at whichever charger the car is
+    plugged in to. It is kept as the night it is for, so it is off again
+    from 06 by itself."""
 
-    def __init__(self, description: SwitchEntityDescription, entry: ConfigEntry, charger: dict) -> None:
-        super().__init__(
-            description,
-            f"{entry.entry_id}_{charger['id']}_{description.key}",
-            charger_device_info(entry, charger),
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(self, entry: ConfigEntry, car: Car) -> None:
+        self.entity_description = SKIP_DAILY_CHARGE_DESCRIPTION
+        self._attr_unique_id = f"{entry.entry_id}_{car.car_id}_{SKIP_DAILY_CHARGE_DESCRIPTION.key}"
+        self._attr_device_info = car_device_info(entry, car.car_id, car.name)
+        self._entry = entry
+        self._car_id = car.car_id
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, signal_cars(self._entry.entry_id), self.async_write_ha_state)
         )
+
+    @property
+    def is_on(self) -> bool:
+        car = car_by_id(self._entry, self._car_id)
+        return car is not None and car.skip_night == night_of(dt_util.now()).isoformat()
+
+    async def async_turn_on(self, **kwargs) -> None:
+        self._set(night_of(dt_util.now()).isoformat())
+
+    async def async_turn_off(self, **kwargs) -> None:
+        self._set(None)
+
+    def _set(self, night: str | None) -> None:
+        async_update_car(self.hass, self._entry, self._car_id, {CAR_SKIP_NIGHT: night})
+        async_dispatcher_send(self.hass, signal_cars(self._entry.entry_id))
+        async_dispatcher_send(self.hass, signal_charger_setting(self._entry.entry_id))
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
-    """Set up the PV device's, PwM EV's and the chargers' switches."""
+    """Set up the PV device's, PwM EV's and the cars' switches."""
     entities = [
         PwMngtInverterControlSwitch(INVERTER_CONTROL_DESCRIPTION, entry),
-        *(PwMngtSkipDailyChargeSwitch(SKIP_DAILY_CHARGE_DESCRIPTION, entry, charger) for charger in installed_chargers(entry)),
     ]
     if ev_installed(entry):
         entities.append(PwMngtChargerControlSwitch(CHARGER_CONTROL_DESCRIPTION, entry))
@@ -127,3 +158,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         entities.append(PwMngtTenantsCoverSwitch(TENANTS_COVER_DESCRIPTION, entry))
     use_description_key_as_translation_key(entities)
     async_add_entities(entities)
+
+    if ev_installed(entry):
+        for car in cars(entry):
+            car_entities = [PwMngtSkipDailyChargeSwitch(entry, car)]
+            use_description_key_as_translation_key(car_entities)
+            # With the car's subentry, so deleting the car takes it along.
+            async_add_entities(car_entities, config_subentry_id=car.car_id)

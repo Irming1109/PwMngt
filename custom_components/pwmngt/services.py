@@ -8,7 +8,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
-from .const import CAR_READY_BY, CAR_READY_BY_MAX, CAR_READY_BY_MIN, DOMAIN
+from .const import CAR_READY_BY, CAR_READY_BY_MAX, CAR_READY_BY_MIN, CAR_TONIGHT_ORDER, DOMAIN
 from .data.car_data import async_state_car, get_car_sessions
 from .data.charger_command import (
     WAY_CHEAPEST,
@@ -73,6 +73,7 @@ _CHARGE_NOW_SCHEMA = vol.Schema(
 # card's slider (#201) goes on to 500, which it sends as full.
 SERVICE_CHARGE_CAR = "charge_car"
 SERVICE_RESET_CAR_CHARGE = "reset_car_charge"
+ATTR_CAR = "car"
 ATTR_CHARGER = "charger"
 ATTR_KM = "km"
 ATTR_FULL = "full"
@@ -118,6 +119,8 @@ _RESET_CAR_CHARGE_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_CHARGER): vol.In(_CHARGER_IDS),
         vol.Optional(ATTR_WHEN, default=WHEN_NOW): vol.In([WHEN_NOW, WHEN_TONIGHT]),
+        # Issue #217: "Charge tonight" that waits on a car that is away.
+        vol.Optional(ATTR_CAR): vol.All(vol.Coerce(str), vol.Length(min=1)),
     }
 )
 
@@ -243,9 +246,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     def _night_way(entry, charger: str, data: dict) -> tuple[str, int]:
         """Issue #198: how "Charge tonight" is charged, and the hour it is
-        done by. Km always get the cheapest hours. For "Full", left out: the cheapest hours for a car PwMngt reads itself, or
-        whose battery is given with the order. Refused when a chosen
-        "cheapest" can't be planned."""
+        done by. Km always get the cheapest hours. For "Full", left out:
+        the cheapest hours for a car PwMngt reads itself, or whose battery is
+        given with the order. Refused when a chosen "cheapest" can't be
+        planned."""
         sessions = get_car_sessions(entry.entry_id)
         car = sessions.current_car(entry, charger)
         if not data[ATTR_FULL]:
@@ -298,6 +302,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         charge for it stops."""
         charger = call.data[ATTR_CHARGER]
         for entry in _check_charger(charger, reset=True):
+            if car_id := call.data.get(ATTR_CAR):
+                async_update_car(hass, entry, car_id, {CAR_TONIGHT_ORDER: None})
+                async_dispatcher_send(hass, signal_charger_setting(entry.entry_id))
+                continue
             async_dispatcher_send(
                 hass, signal_car_charge(entry.entry_id), charger, call.data[ATTR_WHEN], None, False, True
             )

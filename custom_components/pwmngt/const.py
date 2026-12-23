@@ -694,6 +694,12 @@ CAR_READY_BY = "ready_by"
 CAR_STATE_UNIT = "state_unit"
 CAR_ONE_PERIOD = "one_period"
 CAR_RANGE_KM_PER_KWH = "range_km_per_kwh"
+# Issue #217: what goes with the car between chargers -- "Charge tonight"
+# while the car is away (data/car_orders.py), and the nights (the date they
+# end) the daily charge is skipped and done for.
+CAR_TONIGHT_ORDER = "tonight_order"
+CAR_SKIP_NIGHT = "skip_night"
+CAR_DAILY_DONE_NIGHT = "daily_done_night"
 CAR_UNIT_PERCENT = "percent"
 CAR_UNIT_KM = "km"
 CAR_READY_BY_MIN = 4

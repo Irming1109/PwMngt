@@ -6202,6 +6202,9 @@ const PWM_EV_TEXTS = {
     solar: "Solar charging",
     pausedUntil: (time) => `Paused until ${time}`,
     chargesTonight: (periods) => `Charges tonight ${periods}`,
+    tonightKept: (car) => `Charge tonight is kept for ${car} until it is plugged in.`,
+    tonightWaits: (car, amount) => `${car}: ${amount} tonight, when it is plugged in`,
+    cancelLower: "cancel",
     chargesAgain: (periods) => `Waiting for cheaper hours – charges ${periods}`,
     stoppedUntil: (time) => `Stopped – new start from ${time} at the earliest`,
     pausedMidnight: "Paused until midnight",
@@ -6382,6 +6385,9 @@ const PWM_EV_TEXTS = {
     solar: "Solladning",
     pausedUntil: (time) => `Pause til ${time}`,
     chargesTonight: (periods) => `Lader i nat kl. ${periods}`,
+    tonightKept: (car) => `"Lad i nat" gemmes til ${car}, til den sættes til.`,
+    tonightWaits: (car, amount) => `${car}: ${amount} i nat, når den sættes til`,
+    cancelLower: "annuller",
     chargesAgain: (periods) => `Venter på billigere timer – lader kl. ${periods}`,
     stoppedUntil: (time) => `Stoppet – ny start tidligst kl. ${time}`,
     pausedMidnight: "Pause til midnat",
@@ -6804,7 +6810,6 @@ class PwMEvCard extends HTMLElement {
       batteryPower: find("pv", "sensor", "battery_power"),
       // The car at the charger; its settings and figures are attributes (#206).
       car: find(charger, "select", "car"),
-      skip: find(charger, "switch", "skip_daily_charge_tonight"),
       // On PwM EV: "Other" is a charger only measured by an energy meter (#89).
       type: find("ev", "select", `${charger}_type`),
     };
@@ -6885,6 +6890,8 @@ class PwMEvCard extends HTMLElement {
       this._draggingMaxLoad = false;
       this._error = undefined;
     }
+    // The car's own, so it follows the car at the charger (#217).
+    this._ids.skip = this._carEntityId("switch", "skip_daily_charge_tonight");
     // An open slider is not rebuilt under the user's finger -- the
     // numbers catch up when it closes.
     if (["now", "tonight", "onCar"].includes(this._panel) || this._draggingMaxLoad) return;
@@ -7004,6 +7011,7 @@ class PwMEvCard extends HTMLElement {
       }
     }
     content.appendChild(this._actions(t));
+    content.append(...this._waitingOrders(t));
     if (this._panel === "now" || this._panel === "tonight") content.appendChild(this._orderPanel(t));
     if (this._panel === "defer") content.appendChild(this._deferPanel(t));
     const daily = this._dailyButton(t);
@@ -7391,6 +7399,23 @@ class PwMEvCard extends HTMLElement {
       tile(t.solar, solar.text, "defer", solar.active, carFull || this._noCar())
     );
     return row;
+  }
+
+  /** Issue #217: "Charge tonight" belongs to the car. A line for the one
+   * kept for this charger's car while it is away, and one for each order
+   * that waits for a car no charger shows. */
+  _waitingOrders(t) {
+    const lines = [];
+    const away = this._commandAttr("charge_tonight_car");
+    if (away) lines.push(this._div("daily-note", t.tonightKept(away)));
+    for (const order of this._commandAttr("waiting_orders") || []) {
+      const text = t.tonightWaits(order.car, order.full ? t.fullLower : t.km(order.km));
+      const line = this._div("daily-note", `${text} · ${t.cancelLower}`);
+      const data = { charger: this._config.charger, when: "tonight", car: order.car_id };
+      pwmLinkText(this, line, t.cancelLower, () => this._call("reset_car_charge", data), "text-link", true);
+      lines.push(line);
+    }
+    return lines;
   }
 
   /** "Solar charging": the pause first, then a stop for the sale price,
