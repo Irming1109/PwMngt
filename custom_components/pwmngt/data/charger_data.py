@@ -52,6 +52,11 @@ power / (230 V x the charger's current), counted only while the car draws
 not look like a 1-phase car. A reading counts once it has held for a
 minute; the session's highest is the car's ceiling, kept until the car is
 unplugged.
+
+New -- what a session has cost (SessionCost, Claus 2026-12-23): the
+electricity bought for the car at the price in force while it charged; sun
+and the house battery count as 0. The EV card shows it once the car no
+longer charges.
 """
 
 from __future__ import annotations
@@ -88,7 +93,7 @@ from ..const import (
 )
 from ..devices import charger_device_info
 from ..helpers.state_helper import read_float_state
-from ..properties import charger_properties
+from ..properties import charger_properties, hub_properties, pv_properties
 from ..properties.car_properties import DEFAULT_KM_PER_KWH
 from .car_data import get_car_sessions
 
@@ -110,6 +115,12 @@ REPORT_SETTLE = timedelta(seconds=30)
 # Node-RED holds the last state for 18 runs of a Wallbox "Disconnected"
 # (a short drop-out of its cloud), i.e. 18 x 10 s.
 DISCONNECTED_HOLD = timedelta(seconds=180)
+
+# SessionCost: a session first seen with more than this has charged before
+# its cost was counted.
+COST_START_MAX_KWH = 0.1
+# The cost is only known when (nearly) all of the session's energy is booked.
+COST_MIN_BOOKED = 0.95
 
 STATE_NO_CAR = "No car connected"
 STATE_INACTIVE = "Inactive"
@@ -347,6 +358,48 @@ class SessionEnergy:
         return self.shown_kwh
 
 
+def grid_share(
+    car_w: float | None, grid_w: float | None, battery_w: float | None, pv_w: float | None
+) -> float | None:
+    """How much of the car's power is bought (0-1), or None when it can't be
+    told. The same split as the EV card's ring (_carSources() in
+    www/pwm-cards.js): the car gets what sun and battery leave after the
+    house, and a charging battery takes the sun before the grid. grid_w > 0
+    is buying, battery_w > 0 discharging."""
+    if not car_w or car_w < CHARGING_MIN_W or None in (grid_w, battery_w, pv_w):
+        return None
+    grid_to_battery = max(0.0, max(-battery_w, 0.0) - max(pv_w, 0.0))
+    return min(1.0, max(0.0, grid_w - grid_to_battery) / car_w)
+
+
+@dataclass
+class SessionCost:
+    """What the session has cost (kr): every rise in its energy x the part
+    of the car's power that is bought x the price now. A rise that can't be
+    priced yet waits until it can."""
+
+    kr: float = 0.0
+    booked_kwh: float = 0.0
+    # False: the car had charged before the cost was counted.
+    known: bool = True
+    _share: float | None = None
+
+    def update(self, kwh: float | None, share: float | None, price: float | None) -> None:
+        if share is not None:
+            self._share = share
+        if kwh is None or not self.known:
+            return
+        if kwh > self.booked_kwh and self._share is not None and price is not None:
+            self.kr += (kwh - self.booked_kwh) * self._share * price
+            self.booked_kwh = kwh
+
+    def total(self, kwh: float | None) -> float | None:
+        """The cost of the session's kwh, or None when it isn't known."""
+        if not self.known or not kwh or not COST_MIN_BOOKED <= self.booked_kwh / kwh <= 1 / COST_MIN_BOOKED:
+            return None
+        return round(self.kr, 2)
+
+
 def charged_kwh(
     charger_type: str | None,
     session_energy: SessionEnergy,
@@ -434,11 +487,13 @@ class PhaseSession:
 
 @dataclass(frozen=True)
 class LastSession:
-    """What the car that left had charged; end: when it last charged."""
+    """What the car that left had charged; end: when it last charged; cost
+    in kr, None when not known."""
 
     kwh: float
     km: int
     end: datetime
+    cost: float | None = None
 
 
 @dataclass
@@ -470,6 +525,8 @@ class ChargerData:
     # The last car's charge, kept after it has left: an Enkel night is over
     # and the car gone before anyone looks at the card (Claus 2026-12-20).
     last_session: LastSession | None = None
+    # None until the charger has been read (_update_cost()).
+    session_cost: SessionCost | None = None
     phase_session: PhaseSession = field(default_factory=PhaseSession)
     # Issue #196: the current on each of the charger's phases (P1-P3) --
     # Easee's own per phase, else the power on the phases it charges on.
@@ -557,6 +614,14 @@ class ChargerTracker:
             self._current_session = current
         if self.data.last_session is None:
             self.data.last_session = last
+
+    @callback
+    def restore_session_cost(self, kr: float | None, booked_kwh: float | None) -> None:
+        """The session's cost from before a restart. Without it (the first
+        start with this version) the session's cost is not known, unless it
+        hasn't charged."""
+        if kr is not None and booked_kwh is not None:
+            self.data.session_cost = SessionCost(kr, booked_kwh)
 
     @callback
     def restore_car_phases(self, car_phases: int | None) -> None:
@@ -678,6 +743,7 @@ class ChargerTracker:
         car = get_car_sessions(self.entry.entry_id).current_car(self.entry, self.charger_id)
         data.km = km_charged(data.session_kwh, car.km_per_kwh if car else DEFAULT_KM_PER_KWH)
         data.remaining = remaining_km(car.daily_limit if car else None, data.km)
+        self._update_cost(power_w)
         self._remember_session(power_w, now)
 
         easee_currents = self._easee_phase_currents(ids)
@@ -687,6 +753,28 @@ class ChargerTracker:
             return
         reading, source = self._phase_reading(easee_currents, power_w, current_a)
         data.phase_session.update(reading, source, now)
+
+    def _update_cost(self, power_w: float | None) -> None:
+        data = self.data
+        if data.state == STATE_NO_CAR:
+            data.session_cost = SessionCost()
+            return
+        if data.session_kwh is None:
+            return
+        if data.session_cost is None:
+            data.session_cost = SessionCost(known=data.session_kwh <= COST_START_MAX_KWH)
+        hass, entry = self.hass, self.entry
+
+        def watts(entity_id: str | None) -> float | None:
+            return _power_w(hass.states.get(entity_id)) if entity_id else None
+
+        share = grid_share(
+            power_w,
+            watts(pv_properties.grid_power_entity_id(hass, entry)),
+            watts(pv_properties.battery_power_entity_id(hass, entry)),
+            watts(pv_properties.pv_total_entity_id(hass, entry)),
+        )
+        data.session_cost.update(data.session_kwh, share, hub_properties.electricity_price(hass, entry))
 
     def _remember_session(self, power_w: float | None, now: datetime) -> None:
         """Keep what the car has charged for after it has left."""
@@ -698,7 +786,9 @@ class ChargerTracker:
         elif data.km and data.session_kwh:
             charging = power_w is not None and power_w >= CHARGING_MIN_W
             end = now if charging or self._current_session is None else self._current_session.end
-            self._current_session = LastSession(round(data.session_kwh, 3), data.km, end)
+            self._current_session = LastSession(
+                round(data.session_kwh, 3), data.km, end, data.session_cost.total(data.session_kwh)
+            )
         data.session_end = self._current_session.end if self._current_session is not None else None
 
     def _easee_phase_currents(self, ids: dict[str, str]) -> tuple[float, float, float] | None:
@@ -754,12 +844,17 @@ def _float(value) -> float | None:
         return None
 
 
-def _session(kwh, km, end) -> LastSession | None:
+def _booked(cost: SessionCost | None) -> list[float] | None:
+    """[kr, kWh] booked so far, or None when the cost isn't known."""
+    return [round(cost.kr, 4), round(cost.booked_kwh, 3)] if cost is not None and cost.known else None
+
+
+def _session(kwh, km, end, cost) -> LastSession | None:
     """A LastSession from a sensor's saved values, or None."""
     kwh, km, end = _float(kwh), _float(km), dt_util.parse_datetime(str(end))
     if kwh is None or km is None or end is None:
         return None
-    return LastSession(kwh, round(km), end)
+    return LastSession(kwh, round(km), end, _float(cost))
 
 
 def _power_w(state) -> float | None:
@@ -841,6 +936,11 @@ PwM_CHARGER_DATA_SENSORS: list[ChargerDataSensorDescription] = [
             "earlier_session_energy_kwh": round(data.earlier_session_kwh, 3),
             "energy_before_fall": list(data.before_fall) if data.before_fall else None,
             "session_end": data.session_end.isoformat() if data.session_end else None,
+            "session_cost": data.session_cost.total(data.session_kwh) if data.session_cost else None,
+            # For the restart: all that is booked, also when the cost isn't
+            # shown.
+            "session_cost_booked": _booked(data.session_cost),
+            "last_session_cost": data.last_session.cost if data.last_session else None,
             "last_session_energy_kwh": data.last_session.kwh if data.last_session else None,
             "last_session_km": data.last_session.km if data.last_session else None,
             "last_session_end": data.last_session.end.isoformat() if data.last_session else None,
@@ -907,13 +1007,22 @@ class PwMngtChargerDataSensor(RestoreEntity, SensorEntity):
                 )
                 attributes = last_state.attributes
                 self._tracker.restore_sessions(
-                    _session(attributes.get("session_energy_kwh"), last_state.state, attributes.get("session_end")),
+                    _session(
+                        attributes.get("session_energy_kwh"),
+                        last_state.state,
+                        attributes.get("session_end"),
+                        attributes.get("session_cost"),
+                    ),
                     _session(
                         attributes.get("last_session_energy_kwh"),
                         attributes.get("last_session_km"),
                         attributes.get("last_session_end"),
+                        attributes.get("last_session_cost"),
                     ),
                 )
+                booked = attributes.get("session_cost_booked")
+                if isinstance(booked, (list, tuple)) and len(booked) == 2:
+                    self._tracker.restore_session_cost(_float(booked[0]), _float(booked[1]))
         self.async_on_remove(self._tracker.async_add_listener(self._handle_update))
 
     @callback

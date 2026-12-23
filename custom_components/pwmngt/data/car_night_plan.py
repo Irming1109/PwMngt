@@ -31,6 +31,9 @@ Rules (Claus 2026-12-18 / 2026-12-19):
 Not included yet: the house's own load and the battery's charge in the
 same hours (step 3).
 
+Every period has its estimated "cost" (kr, at the purchase price), which
+the EV card shows after the times (Claus 2026-12-23).
+
 From midnight the plan is kept; only a new or cancelled order, or falling
 behind, changes it.
 """
@@ -350,6 +353,7 @@ def plan_night(
     plan.split = is_split(charges)
     plan.hours = _shown_hours(charges)
     plan.periods = _periods(charges, midnight)
+    _add_cost_after_end(plan.periods, prices, missing, power_kw, plan.end_hour)
     return plan
 
 
@@ -370,9 +374,29 @@ def _periods(charges: list[HourCharge], midnight: datetime) -> list[dict]:
         return (midnight + timedelta(hours=hour, minutes=round(minute))).isoformat()
 
     return [
-        {"start": at(span[0].hour, span[0].from_min), "end": at(span[-1].hour, span[-1].to_min)}
+        {
+            "start": at(span[0].hour, span[0].from_min),
+            "end": at(span[-1].hour, span[-1].to_min),
+            "cost": round(sum(charge.cost for charge in span), 2),
+        }
         for span in spans
     ]
+
+
+def _add_cost_after_end(
+    periods: list[dict], prices: dict[int, float], missing: float, power_kw: float, end_hour: int
+) -> None:
+    """What doesn't fit before end_hour is charged right after it, so it is
+    part of the last period's cost -- which isn't known without the prices."""
+    if not periods or missing <= _MIN_KWH:
+        return
+    hours = int(missing / power_kw) + 1
+    if any(hour not in prices for hour in range(end_hour, end_hour + hours)):
+        periods[-1]["cost"] = None
+        return
+    after_end = datetime.min.replace(hour=end_hour)
+    after = _from_now_on(prices, missing, power_kw, after_end, end_hour + hours)
+    periods[-1]["cost"] = round(periods[-1]["cost"] + sum(charge.cost for charge in after), 2)
 
 
 def order_signature(
@@ -554,6 +578,7 @@ def replan_rest(
         if begin < start
     ]
     rest = _periods(charges, midnight)
+    _add_cost_after_end(rest, prices, missing, power_kw, plan.end_hour)
     if past and rest and past[-1]["end"] == rest[0]["start"]:
         rest[0]["start"] = past.pop()["start"]
     return replace(

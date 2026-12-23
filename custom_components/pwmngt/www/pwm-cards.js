@@ -3743,6 +3743,11 @@ function pwmFormatDecimal(value) {
   return value.toFixed(1).replace(".", ",");
 }
 
+/** Keeps e.g. "approx. 3.55 kr" on one line. */
+function pwmNoBreak(text) {
+  return text.replace(/ /g, "\u00a0");
+}
+
 function pwmFormatKw(watts) {
   return pwmFormatDecimal(watts / 1000);
 }
@@ -6136,6 +6141,7 @@ const PWM_EV_TEXTS = {
     phases: (n) => (n === 1 ? "1 phase" : `${n} phases`),
     carPhases: (n) => `Car: ${n}-phase`,
     phaseAttempts: (n, max) => `Phase attempt ${n}/${max}`,
+    approx: (price) => `approx. ${price}`,
     kmCharged: (km, kwh) => `${km} km charged${kwh ? ` (${kwh} kWh)` : ""}`,
     lastCharge: (when, km, kwh) => `Last charged ${when}: ${km} km (${kwh} kWh)`,
     kmPerKwh: (value, fromCar) => `${value} km/kWh${fromCar ? " from the car" : ""}`,
@@ -6320,6 +6326,7 @@ const PWM_EV_TEXTS = {
     phases: (n) => (n === 1 ? "1 fase" : `${n} faser`),
     carPhases: (n) => `Bil: ${n}-faset`,
     phaseAttempts: (n, max) => `Faseforsøg ${n}/${max}`,
+    approx: (price) => `ca. ${price}`,
     kmCharged: (km, kwh) => `${km} km ladet${kwh ? ` (${kwh} kWh)` : ""}`,
     lastCharge: (when, km, kwh) => `Sidst ladet ${when}: ${km} km (${kwh} kWh)`,
     kmPerKwh: (value, fromCar) => `${value} km/kWh${fromCar ? " fra bilen" : ""}`,
@@ -6644,7 +6651,7 @@ const PWM_EV_CARD_STYLE = `
     50% { opacity: 1; filter: drop-shadow(0 0 4px currentColor) brightness(1.15); }
   }
   .chips { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; margin-top:4px; }
-  .chip { padding:4px 10px; border-radius:999px; font-size:.85em; white-space:nowrap;
+  .chip { padding:4px 10px; border-radius:999px; font-size:.85em; text-align:center;
           background: var(--secondary-background-color); }
   .chip.solar { background: color-mix(in srgb, var(--pwm-ev-solar, ${PWM_EV_SOLAR_COLOR}) 18%, transparent); }
   .chip.net { background: color-mix(in srgb, var(--pwm-ev-grid, ${PWM_EV_GRID_COLOR}) 18%, transparent); }
@@ -7093,7 +7100,7 @@ class PwMEvCard extends HTMLElement {
     const shown = this._carFull() ? PWM_EV_CAR_FULL_STATE : (state || {}).state;
     if (t.states[shown]) add(PWM_EV_STATE_CHIP_CLASSES[shown] || "", t.states[shown]);
     const km = this._number("km");
-    if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km), this._sessionKwh())}`);
+    if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km), this._sessionKwh())}${this._sessionCost(t)}`);
     const last = this._noCar() ? this._lastCharge(t) : "";
     if (last) add("", last);
     const carPhases = Number(this._commandAttr("car_phases"));
@@ -7187,7 +7194,21 @@ class PwMEvCard extends HTMLElement {
     if (!(lastKm > 0) || !(kwh > 0) || !end) return "";
     const language = pwmLanguage(this._hass);
     const when = new Date(end).toLocaleString(language, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-    return t.lastCharge(when, lastKm, kwh.toLocaleString(language, { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
+    const text = t.lastCharge(when, lastKm, kwh.toLocaleString(language, { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
+    return text + this._costText(t, km.attributes.last_session_cost);
+  }
+
+  /** What the car plugged in has charged for -- not while it charges
+   * (Claus 2026-12-23). */
+  _sessionCost(t) {
+    if (this._number("power") > PWM_EV_IDLE_W) return "";
+    return this._costText(t, this._state("km").attributes.session_cost);
+  }
+
+  /** " · 3,55 kr.", or "" when the cost isn't known (charger_data.py's
+   * SessionCost: what was bought, sun and house battery are 0). */
+  _costText(t, cost) {
+    return typeof cost === "number" ? ` · ${pwmNoBreak(this._kr(t, cost))}` : "";
   }
 
   /** Km charged against what is still missing -- an order or the daily charge. */
@@ -7329,17 +7350,21 @@ class PwMEvCard extends HTMLElement {
     const midnight = waits && t.fromMidnight[this._commandAttr("charge_tonight_from_midnight")];
     if (midnight) return midnight;
     const text = { ordered_tonight: t.chargesTonight, waiting_for_cheap_hours: t.chargesAgain }[this._commandAttr("reason")];
-    const periods = this._comingPeriods();
+    const periods = this._comingPeriods(t);
     return text && periods ? text(periods) : "";
   }
 
-  /** The night plan's periods still to come, as "02.00–03.30, ..." -- for
-   * "Charge tonight" or the daily charge, whichever follows the plan. */
-  _comingPeriods() {
+  /** The night plan's periods still to come, as "02.00–03.30, ... · approx.
+   * 3.55 kr." -- for "Charge tonight" or the daily charge, whichever
+   * follows the plan. The cost is left out when a period's isn't known. */
+  _comingPeriods(t) {
     const periods = this._commandAttr("charge_tonight_periods");
     if (!Array.isArray(periods)) return "";
     const coming = periods.filter((period) => new Date(period.start) > new Date());
-    return coming.map((period) => `${this._time(period.start)}–${this._time(period.end)}`).join(", ");
+    const times = coming.map((period) => `${this._time(period.start)}–${this._time(period.end)}`).join(", ");
+    if (!coming.length || !coming.every((period) => Number.isFinite(period.cost))) return times;
+    const cost = coming.reduce((sum, period) => sum + period.cost, 0);
+    return `${times} · ${pwmNoBreak(t.approx(this._kr(t, cost)))}`;
   }
 
   _orderText(t, order) {
@@ -7939,7 +7964,7 @@ class PwMEvCard extends HTMLElement {
     if (off) text.appendChild(this._div("sub", off));
     // When the daily charge runs by the night plan (#198) -- unless the
     // status line already says it.
-    const periods = isOff || this._tonightTimes(t) ? "" : this._comingPeriods();
+    const periods = isOff || this._tonightTimes(t) ? "" : this._comingPeriods(t);
     if (periods) text.appendChild(this._div("sub", t.chargesTonight(periods)));
     text.appendChild(sub);
     // Not disabled: the links in it must still work.
