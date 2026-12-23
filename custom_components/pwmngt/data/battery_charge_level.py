@@ -200,6 +200,17 @@ isn't "yes_today" and the hour isn't one of today's charge hours -- for
 _UNPLANNED_CHARGE_STOP_SECONDS is stopped ("internal"). This also covers a
 restart that restores an old charge command. The wait lets a plan that is
 being recalculated settle first.
+
+New in PwMngt (issue #218, Claus 2026-12-23): time to balance the cells. A
+grid charge to 100 % (automatic or manual) doesn't stop when SoC shows
+100 -- the BMS may still be balancing. It goes on at "Charge 25" (on a
+Growatt only a new power, no EEPROM write) until the battery has taken
+less than _BALANCE_QUIET_W for _BALANCE_QUIET_SECONDS, at most
+_BALANCE_MAX_SECONDS; the plan counts as running until then. The fuse and
+the cars (power budget) still go first -- the balancing pauses for them.
+Any other command (a sale, "Stop charging") ends it. And from
+_BALANCE_NO_SKIP_SOC a running charge to 100 % isn't stopped by a skipped
+hour (#22/#166). A target below 100 % stops at once, as in Node-RED.
 """
 
 from __future__ import annotations
@@ -373,6 +384,13 @@ _WATCHDOG_TAPER_POINTS = 2.0
 # Issue #146: an automatic charge command with no plan behind it for this
 # long is stopped -- see module docstring.
 _UNPLANNED_CHARGE_STOP_SECONDS = 5 * 60
+# Issue #218: balancing at 100 % -- see module docstring.
+_BALANCE_TARGET = 100.0
+_BALANCE_COMMAND = "charge_now_25"
+_BALANCE_QUIET_W = 300.0
+_BALANCE_QUIET_SECONDS = 10 * 60
+_BALANCE_MAX_SECONDS = 90 * 60
+_BALANCE_NO_SKIP_SOC = 97.0
 # Manual levels, highest first, for stepping down from the chosen one.
 _MANUAL_LEVELS = (100, 75, 50, 25)
 # "Bestem ladeeffekt"'s levels, highest first (Node-RED: no 100 %).
@@ -444,6 +462,8 @@ class BatteryChargeLevelInputs:
     # Issue #166: this hour already charges -- it runs on for the rest of
     # the hour (a skip is only decided when an hour starts).
     charging_this_hour: bool = False
+    # Issue #218: the target (100 %) is reached and the cells are balancing.
+    balancing: bool = False
 
 
 def _amps_per_phase(power_w: float) -> float:
@@ -617,6 +637,14 @@ def _night_plan(
     hour = inputs.current_hour
     if hour is None or not inputs.battery_size_kwh:
         return None
+    if (
+        inputs.hour_is_cheap
+        and inputs.charging_now
+        and inputs.battery_target >= _BALANCE_TARGET
+        and battery_soc >= _BALANCE_NO_SKIP_SOC
+    ):
+        # Issue #218: don't break off the end of a full charge.
+        return None
     if inputs.hour_is_cheap and inputs.hours_ahead and hour in inputs.hours_ahead:
         if inputs.charging_this_hour:
             return None
@@ -677,6 +705,10 @@ def calculate_battery_charge_level(
             min(max(check.headroom, 0.0), amps_needed_75),
             _amps_per_phase(battery_max_charge_full * check.level_pct / 100),
         )
+
+    if inputs.balancing:
+        # Issue #218: whatever the hour -- only the fuse holds it back.
+        return (_COMMAND_INTERNAL if check.level_pct is None else _BALANCE_COMMAND), None
 
     battery_soc = (
         inputs.battery_soc if inputs.battery_soc is not None else _BATTERY_SOC_FALLBACK
@@ -919,6 +951,13 @@ class PwMngtBatteryChargeLevelController:
         # Issue #172: SoC when the watchdog first resent (None: no resend
         # in this charge yet).
         self._watch_stall_soc: float | None = None
+        # Issue #218: the running balancing at 100 % -- since when, since
+        # when the battery has taken (next to) nothing, whether it is a
+        # manual charge's, and whether the fuse or the cars paused it.
+        self._balance_since = None
+        self._balance_quiet_since = None
+        self._balance_manual = False
+        self._balance_paused = False
         # Issue #146: since when a charge command has had no plan behind it.
         self._unplanned_since = None
         # Issue #75: (date, SoC) when today's first charge hour started.
@@ -1167,6 +1206,7 @@ class PwMngtBatteryChargeLevelController:
 
     @callback
     def _handle_interval(self, _now) -> None:
+        self._check_balancing()
         manual_charge = self._read_manual_charge()
         if manual_charge is not None:
             self._run_manual_charge(manual_charge)
@@ -1254,6 +1294,7 @@ class PwMngtBatteryChargeLevelController:
             return
         now = dt_util.now()
         this_hour = (now.strftime("%Y-%m-%d"), now.hour)
+        balancing = self._balancing()
         inputs = BatteryChargeLevelInputs(
             # Issue #75: one of today's charge hours counts as a planned
             # hour of a "yes_today" plan.
@@ -1265,7 +1306,10 @@ class PwMngtBatteryChargeLevelController:
             battery_max_charge_raw=self._read_battery_max_charge(),
             battery_soc=self._read_soc(),
             battery_target=battery_target,
-            hour_is_cheap=today_hour or (not today_hours and self._read_hour_is_cheap()),
+            hour_is_cheap=balancing
+            or today_hour
+            or (not today_hours and self._read_hour_is_cheap()),
+            balancing=balancing,
             battery_charge_power=self._read_grid_charge_power(),
             current_hour=now.hour,
             cheap_hours=frozenset() if today_hours else self._read_cheap_hours(),
@@ -1287,22 +1331,24 @@ class PwMngtBatteryChargeLevelController:
         if result is None:
             self._clear_budget_wish()
             return
+        reached = (
+            not balancing
+            and inputs.battery_soc is not None
+            and inputs.battery_soc >= battery_target
+        )
         # Issue #196: the cars' share of the fuse first.
         result = self._apply_budget(
             result,
-            wants=fuse_limited(
-                result,
-                night_plan,
-                inputs.hour_is_cheap,
-                inputs.battery_soc is not None and inputs.battery_soc >= battery_target,
-            )
+            wants=fuse_limited(result, night_plan, inputs.hour_is_cheap, reached)
             or result in _ACTIVE_CHARGE_COMMANDS,
-            levels=_AUTOMATIC_LEVELS,
+            levels=(charge_level_pct(_BALANCE_COMMAND),) if balancing else _AUTOMATIC_LEVELS,
             loads=(inputs.fuse_load_l1, inputs.fuse_load_l2, inputs.fuse_load_l3),
             max_charge_raw=inputs.battery_max_charge_raw,
             own_w=inputs.battery_charge_power,
             current_pct=inputs.current_pct,
         )
+        if balancing and result == _COMMAND_INTERNAL:
+            self._balance_paused = True
         if result in _ACTIVE_CHARGE_COMMANDS:
             self._charge_hour = this_hour
         if night_plan == _NIGHT_SKIP and self._skip_logged != this_hour:
@@ -1327,9 +1373,6 @@ class PwMngtBatteryChargeLevelController:
         # Issue #168: today's hours (#159) are marked in their own list --
         # tomorrow's plan can have the same hour.
         self._mark_night_hour(inputs.current_hour, result, night_plan, tonight=today_hour)
-        reached = (
-            inputs.battery_soc is not None and inputs.battery_soc >= battery_target
-        )
         check = automatic_fuse_check(inputs)
         unreadable = bool(check and check.unreadable)
         if (
@@ -1361,7 +1404,12 @@ class PwMngtBatteryChargeLevelController:
                 target=battery_target,
             ),
         )
-        held_back = fuse_limited(result, night_plan, inputs.hour_is_cheap, reached)
+        # Issue #218: "Charge 25" is all the balancing wants.
+        held_back = (
+            result == _COMMAND_INTERNAL
+            if balancing
+            else fuse_limited(result, night_plan, inputs.hour_is_cheap, reached)
+        )
         self._blocked_unreadable = unreadable and held_back
         if held_back and self._pending_step_up_recheck is None:
             self._schedule_step_up_recheck(_FUSE_BLOCKED_RETRY_SECONDS)
@@ -1428,10 +1476,13 @@ class PwMngtBatteryChargeLevelController:
         level as far as the main fuse allows."""
         soc = self._read_soc()
         target = self._read_manual_charge_target()
-        if soc is not None and soc >= target:
+        balancing = self._balancing()
+        if balancing:
+            requested = _BALANCE_COMMAND
+        elif soc is not None and soc >= target:
             self._end_manual_charge(f"SoC reached {target:g} %")
             return
-        if self._manual_charge_idle_too_long():
+        if not balancing and self._manual_charge_idle_too_long():
             self._end_manual_charge("no charge power for 5 minutes")
             return
         if self._watchdog_paused():
@@ -1459,6 +1510,8 @@ class PwMngtBatteryChargeLevelController:
                 own_w=inputs.battery_charge_power,
                 current_pct=inputs.current_pct,
             )
+        if balancing and result == _COMMAND_INTERNAL:
+            self._balance_paused = True
         if result is None or result == self._read_battery_command():
             return
         unreadable = any(
@@ -1524,6 +1577,105 @@ class PwMngtBatteryChargeLevelController:
         self._manual_idle_since = None
         self._clear_budget_wish()
         async_dispatcher_send(self.hass, signal_manual_charge(self._entry.entry_id), None)
+
+    # -- balancing at 100 % (issue #218) -------------------------------------
+
+    def _balancing(self) -> bool:
+        """True while the cells get time to balance -- and starts it when a
+        running charge has reached a target of 100 %."""
+        if self._balance_since is not None:
+            # Never over another command -- _check_balancing() ends it then.
+            return not self._balance_overruled()
+        manual = self._read_manual_charge() is not None
+        if self._watchdog_paused() or not currently_charging(self._read_battery_command()):
+            return False
+        if not manual and (
+            pv_properties.is_battery_mode_manual(self.hass, self._entry)
+            or not self._charge_planned_now()
+        ):
+            return False
+        target = self._charge_target()
+        soc = self._read_soc()
+        if target is None or target < _BALANCE_TARGET or soc is None or soc < target:
+            return False
+        self._balance_since = dt_util.utcnow()
+        self._balance_quiet_since = None
+        self._balance_manual = manual
+        self._balance_paused = False
+        LOGGER.info("PwMngt: battery at %g %% -- charging on while the cells balance", soc)
+        self._publish_watchdog()
+        return True
+
+    def _balance_overruled(self) -> bool:
+        """A sale or a stop by hand, not our own pause for the fuse."""
+        command = self._read_battery_command() or ""
+        if currently_charging(command):
+            return False
+        return not self._balance_paused or command.startswith("discharge_now_")
+
+    def _clear_balancing(self) -> None:
+        if self._balance_since is None:
+            return
+        self._balance_since = None
+        self._balance_quiet_since = None
+        self._balance_paused = False
+        self._publish_watchdog()
+
+    def _check_balancing(self) -> None:
+        """Every _MANUAL_CHECK_SECONDS: starts the balancing (also after a
+        restart at 100 %, where SoC sends no change) and ends it."""
+        starting = self._balance_since is None
+        if starting and not self._balancing():
+            return
+        manual = self._read_manual_charge() is not None
+        if manual != self._balance_manual or (
+            not manual
+            and (
+                pv_properties.is_battery_mode_manual(self.hass, self._entry)
+                or not self._charge_planned_now()
+            )
+        ):
+            # Someone else took over, or the plan is gone -- the ordinary
+            # rules stop a charge left behind.
+            self._clear_balancing()
+            return
+        if self._balance_overruled():
+            self._finish_balancing("another battery command", stop=False)
+            return
+        if starting and not manual:
+            self._run_charge_level()  # Down to "Charge 25".
+            return
+        charging = currently_charging(self._read_battery_command())
+        if charging:
+            self._balance_paused = False
+        now = dt_util.utcnow()
+        if (now - self._balance_since).total_seconds() >= _BALANCE_MAX_SECONDS:
+            self._finish_balancing(f"{_BALANCE_MAX_SECONDS // 60} minutes are up")
+            return
+        power = self._read_battery_power()
+        if not charging or power is None or -power >= _BALANCE_QUIET_W:
+            self._balance_quiet_since = None
+            return
+        if self._balance_quiet_since is None:
+            self._balance_quiet_since = now
+        if (now - self._balance_quiet_since).total_seconds() >= _BALANCE_QUIET_SECONDS:
+            self._finish_balancing("the battery takes no more")
+
+    def _finish_balancing(self, reason: str, stop: bool = True) -> None:
+        """The charge to 100 % is done -- the same end as a reached target."""
+        LOGGER.info("PwMngt: balancing at 100 %% ended -- %s", reason)
+        manual = self._balance_manual
+        self._clear_balancing()
+        if manual:
+            self._end_manual_charge(f"balancing done, {reason}")
+            return
+        self._clear_budget_wish()
+        if self._read_charge_status() == _STATUS_YES_TODAY:
+            async_dispatcher_send(
+                self.hass, signal_battery_charge_target_reached(self._entry.entry_id)
+            )
+        if stop:
+            self._apply_result(_COMMAND_INTERNAL, reached_target=_BALANCE_TARGET)
 
     # -- charge watchdog (issue #37) -----------------------------------------
 
@@ -1647,13 +1799,18 @@ class PwMngtBatteryChargeLevelController:
         soc = self._read_soc()
         if soc is None:
             return False
-        if self._read_manual_charge() is not None:
-            target = min(self._read_manual_charge_target(), _MANUAL_IDLE_STOP_MIN_SOC)
-        elif dt_util.now().hour in self._today_charge_hours():
-            target = self._today_charge_target()
-        else:
-            target = self._read_target()
+        target = self._charge_target()
+        if target is not None and self._read_manual_charge() is not None:
+            target = min(target, _MANUAL_IDLE_STOP_MIN_SOC)
         return target is not None and soc >= target - margin
+
+    def _charge_target(self) -> float | None:
+        """The SoC (%) the charge running now goes to; None = not known yet."""
+        if self._read_manual_charge() is not None:
+            return self._read_manual_charge_target()
+        if dt_util.now().hour in self._today_charge_hours():
+            return self._today_charge_target()
+        return self._read_target()
 
     def _resend_unwanted_reason(self, manual: bool) -> str | None:
         """Issue #146: why the paused charge command must not be sent again,
@@ -1679,6 +1836,8 @@ class PwMngtBatteryChargeLevelController:
                 "retries": self._watch_retries,
                 "max_retries": _WATCHDOG_MAX_RETRIES,
                 "failed": self._watch_failed,
+                # Issue #218: shown on the battery card.
+                "balancing": self._balance_since is not None,
             },
         )
 
@@ -1735,6 +1894,13 @@ class PwMngtBatteryChargeLevelController:
     def _maybe_target_reached(self) -> None:
         if pv_properties.is_battery_mode_manual(self.hass, self._entry):
             return
+        if self._read_manual_charge() is None:
+            was_balancing = self._balance_since is not None
+            if self._balancing():
+                # Issue #218: 100 % is reached, but not done yet.
+                if not was_balancing:
+                    self._run_charge_level()  # Down to "Charge 25".
+                return
         if dt_util.now().hour in self._today_charge_hours():
             # Issue #75: today's charge stops at its own target -- without
             # telling "Skal batteri lades", whose plan is tonight's.

@@ -1143,6 +1143,7 @@ const PWM_BATTERY_TEXTS = {
     todayHours: "Orange = charges this evening (today)",
     unusedHours: "Grey = not used, the target was already reached",
     chargeNotResponding: "The battery doesn't respond to the charge command - check the inverter",
+    balancing: "Battery at 100% - charging on slowly while the cells balance",
     chargeRetry: (n, max) => `The battery didn't charge - command sent again (attempt ${n} of ${max})`,
     lastChargeDone: (time, target) =>
       `Tonight's charge finished at ${time}${target !== null ? ` - target ${target}% reached` : ""}`,
@@ -1283,6 +1284,7 @@ const PWM_BATTERY_TEXTS = {
     todayHours: "Orange = lader i aften (i dag)",
     unusedHours: "Grå = ikke brugt, target var allerede nået",
     chargeNotResponding: "Batteriet reagerer ikke på ladekommandoen - tjek inverteren",
+    balancing: "Batteriet er på 100 % - lader roligt videre, mens cellerne balanceres",
     chargeRetry: (n, max) => `Batteriet ladede ikke - kommandoen sendt igen (forsøg ${n} af ${max})`,
     lastChargeDone: (time, target) =>
       `Nattens ladning færdig kl. ${time}${target !== null ? ` - target ${target} % nået` : ""}`,
@@ -1902,6 +1904,8 @@ class PwMBatteryCard extends HTMLElement {
     } else if (watchdog && watchdog.retries > 0) {
       statusGroup.appendChild(this._note(t.chargeRetry(watchdog.retries, watchdog.max_retries)));
     }
+    // Issue #218: the charge to 100 % isn't done when SoC shows 100.
+    if (watchdog && watchdog.balancing) statusGroup.appendChild(this._note(t.balancing));
 
     // Banners -- same order and conditions as the Node-RED card.
     let statusBanner = null;
