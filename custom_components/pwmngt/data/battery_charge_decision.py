@@ -328,6 +328,14 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   charge incl. its loss, and only in the room the plan leaves below the
   ceiling and battery_nightly_target. It is part of evening_reserve_soc, so the daytime hours and a
   sale before 21:00 don't use it. covered_kwh stays the expected use.
+- NEW (issue #198, Claus 2026-12-24 -- no Node-RED counterpart): an hour a
+  car is planned to charge in only counts with what the main fuse leaves
+  the battery (battery_car_room.py, attribute charge_hour_shares), so more
+  hours are planned, and one without room for "Charge 25" isn't. Every
+  price average is weighted by what each hour charges. A car planned,
+  changed or dropped after the plan was made re-plans it until midnight
+  (_handle_car_hours_changed()) -- a target the user chose keeps its
+  percent. Without a planned car every plan is as before.
 Node-RED inputs not carried over because PwMngt doesn't have an
 abstracted equivalent yet, or because they're honestly unused:
 (none -- every input this function's result actually depends on now has
@@ -366,6 +374,8 @@ from ..devices import pv_device_info
 from ..helpers.state_helper import read_float_state
 from ..properties import hub_properties, pv_properties
 from ..select import signal_set_battery_command
+from .battery_car_room import MIN_SHARE, average_price, pick_hours, share_of, shares_differ
+from .power_budget import get_budget, signal_car_hours
 
 LOGGER = logging.getLogger(__name__)
 
@@ -462,6 +472,9 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     # Issue #214: the points (%) the charge keeps on top of covered_kwh for
     # an evening above the average (part of evening_reserve_soc).
     "evening_extra_soc",
+    # Issue #198: the night hours a car charges in, and how much of a normal
+    # charge hour they leave the battery ("2" -> 0.33). None without a car.
+    "charge_hour_shares",
     # Issue #59: tomorrow's daytime hours 06-16 worth charging for, the
     # energy (kWh) the battery is expected to cover in them, and the SoC
     # (%) the battery keeps for the evening in them (data/battery_data.py).
@@ -668,6 +681,10 @@ _EVENING_WINDOW_END = (23, 30)
 # does, and a running grid charge is waited out, retrying this often.
 _PRICE_CHANGE_KEEP_TODAY_UNTIL = (14, 0)
 _PRICE_CHANGE_RETRY_SECONDS = 5 * 60
+# Issue #198: re-planning for a car -- not in the last minutes before the
+# plan becomes today's at midnight.
+_CAR_REPLAN_DELAY_SECONDS = 60
+_CAR_REPLAN_UNTIL = (23, 58)
 _DAILY_TRIGGER_HOUR = 23  # Node-RED: inject "Kl 23", cron "00 23 * * *".
 # Node-RED: inject "16:55", cron "55 16 * * *" -- see _handle_day_end().
 _DAY_END_HOUR_MINUTE = (16, 55)
@@ -856,6 +873,9 @@ class BatteryChargeInputs:
     # (expected_start_soc()), which the charge hours are counted from.
     # None = from empty, as Node-RED.
     start_soc: float | None = None
+    # Issue #198: tomorrow's hours a car charges in -> how much of a normal
+    # charge hour the main fuse leaves the battery (battery_car_room.py).
+    charge_shares: dict[int, float] | None = None
 
 
 def _average(values: list[float]) -> float:
@@ -1576,13 +1596,13 @@ def night_charge_ceiling(pv_forecast_8_16: float | None, day_consumption: float 
     return _DAY_CHARGE_CEILING
 
 
-def full_charge_price(always_charge_price: float, sorted_charge_prices: list[float], hours: int) -> float | None:
+def full_charge_price(always_charge_price: float, charge_hours: list[tuple[float, float]]) -> float | None:
     """Issue #141: the average price (kr/kWh) of the cheapest hours a
-    charge to _FULL_CHARGE_TARGET needs, when it is at most the user's
-    price (0 = off). Else None."""
-    if always_charge_price <= 0 or hours <= 0 or not sorted_charge_prices:
+    charge to _FULL_CHARGE_TARGET needs -- (price, share) -- when it is at
+    most the user's price (0 = off). Else None."""
+    if always_charge_price <= 0 or not charge_hours:
         return None
-    average = round(_average(sorted_charge_prices[:hours]), 2)
+    average = round(average_price(charge_hours), 2)
     return average if average <= always_charge_price else None
 
 
@@ -1792,7 +1812,12 @@ def auto_charge_target(status: str, attributes: dict[str, Any]) -> float:
         return 0.0
 
 
-def tonight_hours(prices_today: dict[int, float], from_hour: int, needed: int) -> list[int]:
+def tonight_hours(
+    prices_today: dict[int, float],
+    from_hour: int,
+    needed: int,
+    shares: dict[int, float] | None = None,
+) -> list[int]:
     """Issue #105: the cheapest of the running night's hours from
     from_hour, as many as the charge needs (at least one, at most what is
     left of the night)."""
@@ -1800,7 +1825,7 @@ def tonight_hours(prices_today: dict[int, float], from_hour: int, needed: int) -
         ((hour, price) for hour, price in prices_today.items() if from_hour <= hour < _NIGHT_END_HOUR),
         key=lambda item: item[1],
     )
-    return sorted(hour for hour, _price in night[: max(needed, 1)])
+    return sorted(hour for hour, _price in pick_hours(night, max(needed, 1), shares))
 
 
 def calculate_battery_charge_decision(
@@ -1848,6 +1873,15 @@ def calculate_battery_charge_decision(
 
     prices_sorted_day = sorted(price_tomorrow_day, key=lambda item: item[1])
     prices_sorted_evening = sorted(price_tomorrow_evening, key=lambda item: item[1], reverse=True)
+    shares = inputs.charge_shares
+
+    def cheapest_for(hours: int) -> list[tuple[int, float]]:
+        """The cheapest hours worth `hours` whole charge hours -- more of
+        them when a car takes a part of the fuse (issue #198)."""
+        return pick_hours(prices_sorted_day, hours, shares)
+
+    def with_share(hours: list[tuple[int, float]]) -> list[tuple[float, float]]:
+        return [(price, share_of(shares, hour)) for hour, price in hours]
 
     # Issue #174: the PV surplus in hours that sell dearer than tonight's
     # charge (the hours a charge to _SALE_CHARGE_CEILING takes) plus the
@@ -1860,7 +1894,7 @@ def calculate_battery_charge_decision(
         direct_margin = inputs.sale_price_difference
         direct_charge_hours = max(hours_needed(_SALE_CHARGE_CEILING), 1)
         direct_price = round(
-            _average([price for _hour, price in prices_sorted_day[:direct_charge_hours]]) + direct_margin, 2
+            average_price(with_share(cheapest_for(direct_charge_hours))) + direct_margin, 2
         )
     direct_pv = direct_sale_pv(
         expected_surplus,
@@ -1877,8 +1911,7 @@ def calculate_battery_charge_decision(
     full_price = (
         full_charge_price(
             inputs.always_charge_price,
-            [price for _hour, price in prices_sorted_day],
-            hours_needed(full_soc),
+            with_share(cheapest_for(hours_needed(full_soc))),
         )
         if full_soc is not None and not manual and inputs.billing_method != _BILLING_METHOD_FIXED_PRICE
         else None
@@ -1905,7 +1938,7 @@ def calculate_battery_charge_decision(
             attributes[f"hour_{hour}"] = False
         return "no_charge_needed", attributes
 
-    avg_charge_price = _average([price for _hour, price in prices_sorted_day[: max(full_hours, 1)]])
+    avg_charge_price = average_price(with_share(cheapest_for(max(full_hours, 1))))
     evening_hourly = evening_hour_consumption(inputs)
     break_even, worth_hours, covered_hours, covered_kwh = worth_charging(
         inputs.prices_tomorrow,
@@ -1999,10 +2032,16 @@ def calculate_battery_charge_decision(
         # today's remaining hours count too -- move_to_today() below moves
         # the planned hours to them when they are cheaper.
         charge_pool = sorted(
-            [price for _hour, price in prices_sorted_day]
-            + list((inputs.prices_today_remaining or {}).values())
+            [item for item in with_share(prices_sorted_day) if item[1] >= MIN_SHARE]
+            + [(price, 1.0) for price in (inputs.prices_today_remaining or {}).values()],
+            key=lambda item: item[0],
         )
-        extra = charge_pool[base_hours:]
+        base_count = 0
+        base_got = 0.0
+        while base_count < len(charge_pool) and base_got < base_hours - 1e-9:
+            base_got += charge_pool[base_count][1]
+            base_count += 1
+        extra = charge_pool[base_count:]
         kwh_per_charge_hour = battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / inputs.battery_factor
         # Issue #186: what a kWh sold to the grid costs in SoC -- the
         # house's battery_factor is a calibration for its consumption only.
@@ -2044,11 +2083,11 @@ def calculate_battery_charge_decision(
             grid_kwh runs in -- after #75/#159 moved the hours today's
             remaining ones gain by (move_to_today(), as below), since
             today's hours all come before the sale; -1 when all moved."""
-            hours = prices_sorted_day[: max(hours_needed(sale_target(grid_kwh)), 1)]
+            hours = cheapest_for(max(hours_needed(sale_target(grid_kwh)), 1))
             kept, _today, _moved = move_to_today(
                 hours,
                 inputs.prices_today_remaining or {},
-                charge_hour_cost(inputs, battery_max_charge, _average([price for _hour, price in hours])),
+                charge_hour_cost(inputs, battery_max_charge, average_price(with_share(hours))),
             )
             return max((hour for hour, _price in kept), default=-1)
 
@@ -2060,11 +2099,11 @@ def calculate_battery_charge_decision(
             while True:
                 result = plan_sale(
                     inputs.sale_prices_tomorrow,
-                    _average(extra[:count]),
+                    average_price(extra[:count]),
                     inputs.sale_price_difference,
                     max_power_kw,
                     house_kwh,
-                    min(room_kwh, count * kwh_per_charge_hour),
+                    min(room_kwh, sum(share for _price, share in extra[:count]) * kwh_per_charge_hour),
                     hours,
                     pv_sale,
                 )
@@ -2171,10 +2210,10 @@ def calculate_battery_charge_decision(
     )
     day_floor = min(hour_floors) if hour_floors else max(inputs.battery_min_soc, evening_reserve - pv_refill)
 
-    cheapest_hours =prices_sorted_day[: max(hours_needed(charge_target), 1)]
+    cheapest_hours = cheapest_for(max(hours_needed(charge_target), 1))
     most_expensive_hours = prices_sorted_evening[:_NUM_MOST_EXPENSIVE_HOURS]
 
-    avg_cheapest_hours = round(_average([price for _hour, price in cheapest_hours]), 2)
+    avg_cheapest_hours = round(average_price(with_share(cheapest_hours)), 2)
     avg_most_expensive_hours = round(
         _average([price for _hour, price in most_expensive_hours]), 2
     )
@@ -2219,6 +2258,7 @@ def calculate_battery_charge_decision(
         "sale_pv_kwh": round(sale_pv_kwh, 2),
         "sale_profit": round(sale_profit, 2),
         "start_soc": None if inputs.start_soc is None else round(inputs.start_soc),
+        "charge_hour_shares": {str(hour): share for hour, share in shares.items()} if shares else None,
     }
     for hour in range(24):
         attributes[f"hour_{hour}"] = hour in cheapest_hour_set
@@ -2272,7 +2312,7 @@ def calculate_battery_charge_decision(
         for hour in range(24):
             attributes[f"hour_{hour}"] = hour in kept_set
         attributes["avg_cheapest_hours"] = round(
-            _average([price for _hour, price in kept_hours + today_hours]), 2
+            average_price(with_share(kept_hours) + [(price, 1.0) for _hour, price in today_hours]), 2
         )
         attributes["price_difference"] = round(
             avg_most_expensive_hours - attributes["avg_cheapest_hours"], 2
@@ -2333,6 +2373,7 @@ def night_charge_chunks(
     battery_factor: float,
     battery_max_charge: float,
     sale_factor: float | None = None,
+    shares: dict[int, float] | None = None,
 ) -> list[tuple[float, float]]:
     """Issue #183: the grid charge a plan buys, as (price kr/kWh, kWh of a
     sale it stands for), dearest first -- what energy kept from today's sale
@@ -2349,14 +2390,16 @@ def night_charge_chunks(
         return []
     need = max(float(target) - float(start), 0.0) / 100 * battery_size / (sale_factor or battery_factor)
     today = prices_today_remaining or {}
-    prices = [prices_tomorrow[hour] for hour in range(24) if attributes.get(f"hour_{hour}")]
-    prices += [today[hour] for hour in attributes.get("today_charge_hours") or [] if hour in today]
+    prices = [
+        (prices_tomorrow[hour], share_of(shares, hour)) for hour in range(24) if attributes.get(f"hour_{hour}")
+    ]
+    prices += [(today[hour], 1.0) for hour in attributes.get("today_charge_hours") or [] if hour in today]
     per_hour = battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / battery_factor
     chunks: list[tuple[float, float]] = []
-    for price in sorted(prices):
+    for price, share in sorted(prices):
         if need <= 0.005:
             break
-        energy = min(per_hour, need)
+        energy = min(per_hour * share, need)
         chunks.append((price, energy))
         need -= energy
     return sorted(chunks, key=lambda chunk: -chunk[0])
@@ -2516,6 +2559,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self._forecast_tomorrow_entity_id = entity_map.get(ENTITY_KEY_PV_FORECAST_TOMORROW) or None
         self._pending_hourly_recheck: Any = None
         self._pending_price_change: Any = None
+        self._pending_car_replan: Any = None
         self._tomorrow_entity_id: str | None = None
         # Issue #158: the last run planned without tomorrow's sale prices.
         self._planned_without_sale_prices = False
@@ -2608,6 +2652,14 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 self._handle_manual_target,
             )
         )
+
+        # Issue #198: a car's night charge was planned, changed or dropped.
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, signal_car_hours(self._entry.entry_id), self._handle_car_hours_changed
+            )
+        )
+        self.async_on_remove(self._cancel_car_replan)
 
         # Issue #52: clear on "manual", decide again on "auto".
         battery_mode_entity_id = pv_properties.battery_mode_entity_id(self.hass, self._entry)
@@ -2979,7 +3031,8 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             prices = hub_properties.electricity_prices_today(
                 self.hass, self._entry, now.strftime("%Y-%m-%d"), surcharge=False
             )
-            for hour in tonight_hours(prices, now.hour, needed):
+            shares = get_budget(self._entry.entry_id).car_shares(night)
+            for hour in tonight_hours(prices, now.hour, needed, shares):
                 plan[f"hour_{hour}"] = True
             plan["charge_target"] = target
             status = _STATUS_YES_TODAY
@@ -3202,6 +3255,48 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self._pending_price_change = None
         self._handle_price_difference_change()
 
+    @callback
+    def _cancel_car_replan(self) -> None:
+        if self._pending_car_replan is not None:
+            self._pending_car_replan()
+            self._pending_car_replan = None
+
+    @callback
+    def _handle_car_hours_changed(self) -> None:
+        """Issue #198 (Claus 2026-12-24): a car ordered after the plan was
+        made re-plans it, until midnight. Waits a little, since an order is
+        often followed by a changed end hour or a new reading of the car."""
+        self._cancel_car_replan()
+        self._pending_car_replan = event.async_call_later(
+            self.hass, _CAR_REPLAN_DELAY_SECONDS, self._replan_for_cars
+        )
+
+    @callback
+    def _replan_for_cars(self, _now=None) -> None:
+        """As _handle_price_difference_change(): today's own plan stays until
+        14:00, and a running grid charge is waited out."""
+        self._pending_car_replan = None
+        now = dt_util.now()
+        if (now.hour, now.minute) >= _CAR_REPLAN_UNTIL:
+            return
+        if self._attr_native_value == _STATUS_YES_TODAY and (now.hour, now.minute) < _PRICE_CHANGE_KEEP_TODAY_UNTIL:
+            return
+        planned = {
+            int(hour): float(share)
+            for hour, share in (self._attr_extra_state_attributes.get("charge_hour_shares") or {}).items()
+        }
+        night = (now + timedelta(days=1)).date().isoformat()
+        if not shares_differ(planned, get_budget(self._entry.entry_id).car_shares(night)):
+            return
+        if self._grid_charge_running():
+            self._pending_car_replan = event.async_call_later(
+                self.hass, _PRICE_CHANGE_RETRY_SECONDS, self._replan_for_cars
+            )
+            return
+        # force: the user's own target (#105) keeps its percent, only its hours
+        # are picked again.
+        self._run(force=True)
+
     def _grid_charge_running(self) -> bool:
         entity_id = pv_properties.battery_command_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
@@ -3325,6 +3420,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             today=dt_util.now().strftime("%Y-%m-%d"),
             battery_factor=pv_properties.battery_factor(self.hass, self._entry),
             battery_sale_factor=pv_properties.battery_sale_factor(self.hass, self._entry),
+            charge_shares=get_budget(self._entry.entry_id).car_shares(night),
         )
         tenants_hourly: list[float] | None = None
         tenants_source: str | None = None
@@ -3411,6 +3507,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                     inputs.battery_factor,
                     effective_max_charge(inputs.battery_max_charge_raw),
                     inputs.battery_sale_factor,
+                    inputs.charge_shares,
                 ),
                 inputs.sale_price_difference,
                 inputs.battery_size,

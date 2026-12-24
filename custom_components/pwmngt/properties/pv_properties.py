@@ -182,6 +182,36 @@ def consumption_data_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str |
     return _pv_entity_id(hass, entry, "sensor", "consumption_data")
 
 
+def night_hour_consumption(hass: HomeAssistant, entry: ConfigEntry) -> dict[int, float]:
+    """The house's expected use (kWh) in each hour 00-09, without the car
+    chargers (issue #198: the hours a car may charge in). 00-05 an even
+    share of the night (17-06) beyond 17-24, as the battery's charge plan
+    counts it; an hour that isn't known is left out."""
+    entity_id = consumption_data_entity_id(hass, entry)
+    state = hass.states.get(entity_id) if entity_id else None
+    if state is None:
+        return {}
+
+    def value(key: str) -> float | None:
+        try:
+            return float(state.attributes.get(key))
+        except (TypeError, ValueError):
+            return None
+
+    expected: dict[int, float] = {}
+    night = value("nighttime_average_adjusted")
+    evening = value("evening_average_adjusted")
+    late = value("late_evening_average_adjusted")
+    if night is not None and evening is not None and late is not None:
+        expected.update({hour: max(night - evening - late, 0.0) / 6 for hour in range(6)})
+    hourly = state.attributes.get("day_hourly_average_adjusted")
+    if isinstance(hourly, list):
+        for hour, kwh in zip(range(6, 10), hourly):
+            if isinstance(kwh, (int, float)):
+                expected[hour] = float(kwh)
+    return expected
+
+
 def battery_size_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
     """Entity id of select.<pv>_battery_size (see PwM_PV_CONFIG_SELECTS in
     select.py)."""

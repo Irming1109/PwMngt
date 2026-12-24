@@ -493,6 +493,15 @@ class PowerBudget:
         # (False) level than the running one (LEVEL_CONFIRM).
         self._change_lowers: bool | None = None
         self._change_since: datetime | None = None
+        # Issue #198: night (the date it ends) -> hour -> how much of a
+        # normal charge hour the cars leave the battery.
+        self._car_shares: dict[str, dict[int, float]] = {}
+
+    def car_shares(self, night: str) -> dict[int, float]:
+        return self._car_shares.get(night, {})
+
+    def set_car_shares(self, shares: dict[str, dict[int, float]]) -> None:
+        self._car_shares = shares
 
     def set_battery(self, wish: BatteryWish | None, now: datetime) -> None:
         self._battery = wish
@@ -596,6 +605,11 @@ def get_budget(entry_id: str) -> PowerBudget:
     if entry_id not in _BUDGETS:
         _BUDGETS[entry_id] = PowerBudget()
     return _BUDGETS[entry_id]
+
+
+def signal_car_hours(entry_id: str) -> str:
+    """Issue #198: sent when the hours the cars leave the battery changed."""
+    return f"pwmngt_car_hours_{entry_id}"
 
 
 def signal_power_budget(entry_id: str) -> str:

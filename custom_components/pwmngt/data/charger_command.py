@@ -154,6 +154,7 @@ from .car_data import (
     session_to_dict,
     signal_cars,
 )
+from .battery_car_room import shares_differ
 from .power_budget import (
     BUDGET_FACTOR,
     CHARGE_SETTLE,
@@ -166,6 +167,7 @@ from .power_budget import (
     get_budget,
     phase_name,
     report_is_stale,
+    signal_car_hours,
     signal_power_budget,
 )
 from .charger_data import (
@@ -2042,6 +2044,9 @@ class ChargerCommandController:
         self.learners: dict[str, HousePhaseLearner] = {c["id"]: HousePhaseLearner() for c in self._chargers}
         self._budget = get_budget(entry.entry_id)
         self._battery_pct_told: object = None
+        # Issue #198: the hours last told to the battery's plan.
+        self._night_hours_told: dict[str, dict[int, float]] = {}
+        self._night_hours_failed = False
         # Issue #206: the car at each charger.
         self.cars: CarSessions = get_car_sessions(entry.entry_id)
         self._cars_told: object = None
@@ -2165,6 +2170,7 @@ class ChargerCommandController:
             self.planner.update(
                 charger_id, charger, self.controls[charger_id], self.cars, shared.fuse_a, shared.now
             )
+        self._share_night_hours(chargers, shared)
         shared.fuse_readable = all(load is not None for load in loads)
         if self._budget.battery(dt_util.utcnow()) is not None:
             shared.battery_grid_w = max(-(shared.battery_power_w or 0.0), 0.0)
@@ -2189,6 +2195,32 @@ class ChargerCommandController:
             listener()
         for run_listener in list(self._run_listeners):
             run_listener()
+
+    def _share_night_hours(self, chargers: dict[str, ChargerInputs], shared: SharedInputs) -> None:
+        """Issue #198: tell the battery's plan which night hours the cars
+        take a part of. An error here must never stop the chargers: without
+        it the battery plans as if there were no cars."""
+        # Imported here, as it builds on this module (like NightPlanner).
+        from .car_night_plan import battery_shares
+
+        try:
+            shares = battery_shares(
+                self.hass, self.entry, self.planner.plans, chargers, self.cars, self._house_phase, shared
+            )
+            self._night_hours_failed = False
+        except Exception:  # noqa: BLE001
+            shares = {}
+            if not self._night_hours_failed:
+                LOGGER.exception("The cars' night hours for the battery plan failed")
+                self._night_hours_failed = True
+        self._budget.set_car_shares(shares)
+        told = self._night_hours_told
+        if any(shares_differ(shares.get(night, {}), told.get(night, {})) for night in {*shares, *told}):
+            self._night_hours_told = shares
+            async_dispatcher_send(self.hass, signal_car_hours(self.entry.entry_id))
+
+    def _house_phase(self, charger_id: str) -> int | None:
+        return self.learners[charger_id].for_charge(self.trackers[charger_id].data.phase_currents)
 
     async def _async_set_max_loads(self, chargers: dict[str, ChargerInputs], max_loads: dict[str, int]) -> None:
         """"Charger max load" is for the car plugged in: unplugging sets it

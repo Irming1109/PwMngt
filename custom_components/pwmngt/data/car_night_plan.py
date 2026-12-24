@@ -28,8 +28,9 @@ Rules (Claus 2026-12-18 / 2026-12-19):
   for cheaper hours later when that saves more than SPLIT_MIN_SAVING_KR,
   and never when the plan has no more periods: then it goes on until done.
 
-Not included yet: the house's own load and the battery's charge in the
-same hours (step 3).
+The house battery's plan counts on what the cars leave of the fuse
+(battery_shares(), step 3a). Not included yet: the house's own load, and
+which of the car and the battery gets an hour with no room for both (3b).
 
 Every period has its estimated "cost" (kr, at the purchase price), which
 the EV card shows after the times (Claus 2026-12-23).
@@ -41,6 +42,7 @@ behind, changes it.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 
@@ -52,8 +54,10 @@ from homeassistant.util import dt as dt_util
 
 from ..const import CHARGER_TYPE_OTHER
 from ..devices import charger_device_info
-from ..properties import hub_properties
+from ..helpers.state_helper import read_float_state
+from ..properties import hub_properties, pv_properties
 from ..properties.car_properties import DEFAULT_KM_PER_KWH, Car
+from .battery_car_room import CarNight, battery_hour_shares, car_spans
 from .battery_charge_decision import auto_detect_tomorrow_prices_entity_id
 from .car_data import CHARGE_EFFICIENCY, CarSessions, CarState
 from .charger_command import (
@@ -68,6 +72,7 @@ from .charger_command import (
     ChargerCommandController,
     ChargerControl,
     ChargerInputs,
+    SharedInputs,
     calc_phases,
     can_switch_phases,
     daily_missing,
@@ -76,6 +81,7 @@ from .charger_command import (
     planned_night,
 )
 from .charger_data import STATE_NO_CAR, STATE_NO_DEMAND, STATE_UNKNOWN as CHARGER_STATE_UNKNOWN
+from .power_budget import CarWish
 
 LOGGER = logging.getLogger(__name__)
 
@@ -620,6 +626,64 @@ def night_prices(hass: HomeAssistant, entry: ConfigEntry, night: date, now: date
     return hub_properties.electricity_prices_tomorrow(
         hass, entry, auto_detect_tomorrow_prices_entity_id(hass)
     )
+
+
+def battery_shares(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    plans: dict[str, NightPlan],
+    chargers: dict[str, ChargerInputs],
+    cars: CarSessions,
+    house_phase: Callable[[str], int | None],
+    shared: SharedInputs,
+) -> dict[str, dict[int, float]]:
+    """Night (the date it ends) -> hour -> how much of a normal charge hour
+    the planned cars leave the house battery (data/battery_car_room.py)."""
+    if not shared.charger_control or not shared.fuse_a:
+        return {}
+    nights: dict[str, list[CarNight]] = {}
+    # The budget gives the prioritized charger its current first.
+    for charger_id in sorted(plans, key=lambda cid: cid != shared.priority):
+        plan = plans[charger_id]
+        if not plan.night or not plan.periods or not plan.current_a or charger_id not in chargers:
+            continue
+        midnight = datetime.combine(
+            date.fromisoformat(plan.night), datetime.min.time(), tzinfo=shared.now.tzinfo
+        )
+        phases = plan.phases or 1
+        car = cars.current_car(entry, charger_id)
+        spans = car_spans(
+            plan.periods,
+            midnight,
+            plan.current_a * phases * VOLTAGE / 1000,
+            plan.kwh,
+            car.battery_kwh / CHARGE_EFFICIENCY if car is not None and car.battery_kwh else None,
+            plan.missing_kwh,
+            NIGHT_END_HOUR,
+        )
+        wish = CarWish(
+            charger_id=charger_id,
+            want_a=plan.current_a,
+            current_a=0.0,
+            phases=phases,
+            house_phase=house_phase(charger_id) if phases == 1 else None,
+        )
+        nights.setdefault(plan.night, []).append(CarNight(wish, spans))
+    if not nights:
+        return {}
+    max_charge_id = pv_properties.battery_max_charge_effect_entity_id(hass, entry)
+    max_charge_w = read_float_state(hass.states.get(max_charge_id)) if max_charge_id else None
+    house_kwh = pv_properties.night_hour_consumption(hass, entry)
+    return {
+        night: battery_hour_shares(
+            datetime.combine(date.fromisoformat(night), datetime.min.time(), tzinfo=shared.now.tzinfo),
+            night_cars,
+            shared.fuse_a,
+            max_charge_w or 0.0,
+            house_kwh,
+        )
+        for night, night_cars in nights.items()
+    }
 
 
 class NightPlanner:

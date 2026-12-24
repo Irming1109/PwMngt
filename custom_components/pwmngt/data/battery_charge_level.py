@@ -248,6 +248,7 @@ from ..select import (
     signal_manual_charge_ended,
     signal_set_battery_command,
 )
+from .battery_car_room import pick_hours, share_of
 from .power_budget import (
     CHARGE_SETTLE,
     BatteryWish,
@@ -470,6 +471,9 @@ class BatteryChargeLevelInputs:
     charging_this_hour: bool = False
     # Issue #218: the target (100 %) is reached and the cells are balancing.
     balancing: bool = False
+    # Issue #198: the hours a car charges in -> how much of a normal charge
+    # hour is left for the battery (battery_car_room.py), keyed as hours_ahead.
+    hour_shares: dict[int, float] | None = None
 
 
 def _amps_per_phase(power_w: float) -> float:
@@ -551,16 +555,21 @@ def _charge_hours_needed(
     return math.ceil(missing_kwh * 1000 * _CHARGETIME_SAFETY_MARGIN / power_w)
 
 
-def _planned_hours_left(inputs: BatteryChargeLevelInputs, later: list[int]) -> int:
+def _planned_hours_left(inputs: BatteryChargeLevelInputs, later: list[int]) -> float:
     """The planned hours after this one that count towards the target:
     night hours, and day hours that end by the target end time (issue
-    #35 -- the evening needs the target)."""
+    #35 -- the evening needs the target). An hour shared with a car counts
+    as the part of it the battery gets (issue #198)."""
     end_minutes = (
         inputs.target_end_minutes
         if inputs.target_end_minutes is not None
         else _DEFAULT_TARGET_END_MINUTES
     )
-    return sum(1 for h in later if h < _NIGHT_END_HOUR or (h + 1) * 60 <= end_minutes)
+    return sum(
+        share_of(inputs.hour_shares, h)
+        for h in later
+        if h < _NIGHT_END_HOUR or (h + 1) * 60 <= end_minutes
+    )
 
 
 def _foreseen_extension(
@@ -593,11 +602,16 @@ def _foreseen_extension(
     if len(free) > shortfall:
         free = free[:-1]  # the reserve hour
     prices = inputs.prices_today or {}
-    cheapest_first = sorted(free, key=lambda h: (prices.get(h, math.inf), h))
-    return hour in cheapest_first[: int(min(shortfall, len(free)))]
+    cheapest_first = sorted(((h, prices.get(h, math.inf)) for h in free), key=lambda item: (item[1], item[0]))
+    return hour in [h for h, _price in pick_hours(cheapest_first, shortfall, inputs.hour_shares)]
 
 
-def cheaper_hours_suffice(current: int, hours_ahead: dict[int, float], needed: float) -> bool:
+def cheaper_hours_suffice(
+    current: int,
+    hours_ahead: dict[int, float],
+    needed: float,
+    shares: dict[int, float] | None = None,
+) -> bool:
     """Issue #166 (Claus 2026-12-02): the planned hours ahead that are
     cheaper than this one -- or as cheap and earlier -- can charge the
     hours needed, with _SKIP_RESERVE_HOURS to spare. So the cheapest
@@ -608,7 +622,11 @@ def cheaper_hours_suffice(current: int, hours_ahead: dict[int, float], needed: f
     if needed == math.inf:
         return False
     own = (hours_ahead.get(current, math.inf), current)
-    cheaper = sum(1 for hour, price in hours_ahead.items() if hour != current and (price, hour) < own)
+    cheaper = sum(
+        share_of(shares, hour)
+        for hour, price in hours_ahead.items()
+        if hour != current and (price, hour) < own
+    )
     return cheaper >= needed + _SKIP_RESERVE_HOURS
 
 
@@ -658,7 +676,8 @@ def _night_plan(
         needed = _charge_hours_needed(
             battery_soc, inputs.battery_target, inputs.battery_size_kwh, skip_power_w
         )
-        return _NIGHT_SKIP if cheaper_hours_suffice(hour, inputs.hours_ahead, needed) else None
+        enough = cheaper_hours_suffice(hour, inputs.hours_ahead, needed, inputs.hour_shares)
+        return _NIGHT_SKIP if enough else None
     if hour >= _NIGHT_END_HOUR:
         return None
     if not any(h < _NIGHT_END_HOUR for h in inputs.cheap_hours):
@@ -1328,6 +1347,7 @@ class PwMngtBatteryChargeLevelController:
             ),
             extending_this_hour=self._extending_hour == this_hour,
             hours_ahead=self._hours_ahead(now, today_hours),
+            hour_shares=self._hour_shares(now),
             charging_this_hour=(
                 currently_charging(self._read_battery_command()) and self._charge_hour == this_hour
             ),
@@ -1419,6 +1439,16 @@ class PwMngtBatteryChargeLevelController:
         self._blocked_unreadable = unreadable and held_back
         if held_back and self._pending_step_up_recheck is None:
             self._schedule_step_up_recheck(_FUSE_BLOCKED_RETRY_SECONDS)
+
+    def _hour_shares(self, now) -> dict[int, float]:
+        """Issue #198: BatteryChargeLevelInputs.hour_shares -- today's hours,
+        and tomorrow's as 24 + hour."""
+        budget = get_budget(self._entry.entry_id)
+        tomorrow = budget.car_shares((now + timedelta(days=1)).date().isoformat())
+        return {
+            **budget.car_shares(now.date().isoformat()),
+            **{24 + hour: share for hour, share in tomorrow.items()},
+        }
 
     def _hours_ahead(self, now, today_hours: frozenset[int]) -> dict[int, float] | None:
         """Issue #166: BatteryChargeLevelInputs.hours_ahead -- the planned
