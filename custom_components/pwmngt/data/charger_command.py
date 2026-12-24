@@ -89,6 +89,9 @@ Differences from Node-RED (#40, #193):
 - The phases used are measured (data/charger_data.py), not ordered; a
   phase-up that the car doesn't follow is retried, and after 2 attempts
   the car's measured phases are its ceiling for the session.
+- An ordered charge starts on 3 phases when the car is known to charge on
+  more than 1, and goes up to 3 also while both chargers run ordered
+  charges (#198, Claus 2026-12-24).
 - Issue #198 (Claus 2026-12-21): "Charge tonight" for a number of km
   charges in the cheapest hours before 06 (data/car_night_plan.py) instead
   of from midnight; between two periods the order and its km are kept. A
@@ -660,6 +663,28 @@ def can_switch_phases(charger: ChargerInputs) -> bool:
     return charger.charger_type == _EASEE
 
 
+def order_start_phases(charger: ChargerInputs, control: ChargerControl) -> int:
+    """The phases an ordered charge starts on: a car known to charge on
+    more than 1 phase starts there at once. Started on 1 phase and switched
+    within a minute, a car may end the charge (Rene's 2026-12-24)."""
+    if not can_switch_phases(charger):
+        return calc_phases(charger, control)
+    return 3 if (phase_ceiling(charger, control) or 1) > 1 else 1
+
+
+def order_wants_phase_up(charger: ChargerInputs, control: ChargerControl, now: datetime) -> bool:
+    """Whether an ordered charge on 1 phase is to go up to 3 now."""
+    locked = control.phase_lock_until is not None and now < control.phase_lock_until
+    return (
+        control.mode in ORDER_MODES
+        and can_switch_phases(charger)
+        and calc_phases(charger, control) == 1
+        and control.phases != 3
+        and phase_ceiling(charger, control) != 1
+        and not locked
+    )
+
+
 def minimum_power_w(charger: ChargerInputs, control: ChargerControl) -> float:
     """6 A on one phase with a phase switch, else on the car's phases."""
     phases = 1 if can_switch_phases(charger) else calc_phases(charger, control)
@@ -838,6 +863,12 @@ def pair_currents(
     o_new = budget_limit(
         o, o_ctl, fuse_limit(o_new, o_set, shared, reduce=False, house_phases=_budget_phases(o, o_ctl, shared)), shared
     )
+    # Two ordered charges would else stay on 1 phase each -- maybe the same
+    # house phase -- until one of them is done (Claus's night 2026-12-24).
+    if order_wants_phase_up(p, p_ctl, shared.now):
+        p_new = CHARGER_MAX_CURRENT_A + 1
+    if order_wants_phase_up(o, o_ctl, shared.now):
+        o_new = CHARGER_MAX_CURRENT_A + 1
     return int(p_new), int(o_new), share_ok
 
 
@@ -1277,13 +1308,7 @@ def order_request(charger: ChargerInputs, control: ChargerControl, shared: Share
     17 (3 phases) first when the car charges on 1 phase and the charger
     may switch (Node-RED's manual branch). A car that only uses 1 phase
     gets the fuse's and the budget's limit like any other charge."""
-    phases = calc_phases(charger, control)
-    if (
-        can_switch_phases(charger)
-        and phases == 1
-        and control.phases != 3
-        and phase_ceiling(charger, control) != 1
-    ):
+    if order_wants_phase_up(charger, control, shared.now):
         return CHARGER_MAX_CURRENT_A + 1
     limited = fuse_limit(
         charger.manual_max_a, charger.current_a or 0, shared, house_phases=_budget_phases(charger, control, shared)
@@ -1381,7 +1406,11 @@ def run(
             control.phases = (control.phases if following else None) or calc_phases(charger, control)
         else:
             control.current_a = MIN_CURRENT_A
-            control.phases = 1 if can_switch_phases(charger) else calc_phases(charger, control)
+            control.phases = order_start_phases(charger, control)
+            if control.phases == 3 and can_switch_phases(charger):
+                # Checked like a phase-up: does the car use them?
+                control.phase_attempts += 1
+                control.phase_attempt_at = now
         control.command = COMMAND_CHARGE
         control.mode = mode
         control.offline_mode = None
