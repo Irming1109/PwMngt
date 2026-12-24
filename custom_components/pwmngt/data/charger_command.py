@@ -156,9 +156,12 @@ from .car_data import (
 )
 from .power_budget import (
     BUDGET_FACTOR,
+    CHARGE_SETTLE,
     CarWish,
     HousePhaseLearner,
     amps_per_phase,
+    car_draw_share,
+    charge_level_pct,
     estimated_draw_a,
     get_budget,
     phase_name,
@@ -2165,6 +2168,7 @@ class ChargerCommandController:
         shared.fuse_readable = all(load is not None for load in loads)
         if self._budget.battery(dt_util.utcnow()) is not None:
             shared.battery_grid_w = max(-(shared.battery_power_w or 0.0), 0.0)
+            self._refresh_budget_battery(shared)
         shared.budget = self._allocate_budget(chargers, shared, loads)
         done_before = {charger_id: control.daily_done_night for charger_id, control in self.controls.items()}
         result = run(chargers, self.controls, shared)
@@ -2301,6 +2305,20 @@ class ChargerCommandController:
                 LOGGER.info("PwMngt %s: %s", charger_id, message)
                 self._log(Event_(charger_id, message))
 
+    def _refresh_budget_battery(self, shared: SharedInputs) -> None:
+        """Issue #220: the battery's running level and what it draws now."""
+        entity_id = pv_properties.battery_command_entity_id(self.hass, self.entry)
+        command = self.hass.states.get(entity_id) if entity_id else None
+        now = dt_util.utcnow()
+        self._budget.refresh_battery(
+            shared.battery_grid_w,
+            charge_level_pct(command.state) if command is not None else 0,
+            command is not None
+            and shared.battery_power_w is not None
+            and now - command.last_changed >= CHARGE_SETTLE,
+            now,
+        )
+
     def _allocate_budget(
         self,
         chargers: dict[str, ChargerInputs],
@@ -2338,6 +2356,7 @@ class ChargerCommandController:
             house_phase = self.learners[cid].for_charge(data.phase_currents) if phases == 1 else None
             drawing = charger.state in _ACTIVE_STATES and (charger.power_w or 0) > 0
             current_a = (charger.power_w or 0) / (VOLTAGE * phases) if drawing else 0.0
+            draw_share = car_draw_share(current_a, charger.current_a, data.power_at, data.current_at)
             if (
                 running
                 and charger.charger_type == _WALLBOX
@@ -2357,6 +2376,7 @@ class ChargerCommandController:
                     current_a=current_a,
                     phases=phases,
                     house_phase=house_phase,
+                    draw_share=draw_share,
                 )
             )
         budget.cars = cars

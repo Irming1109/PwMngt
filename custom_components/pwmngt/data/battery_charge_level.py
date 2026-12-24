@@ -104,9 +104,12 @@ fuse rule for the automatic and the manual charge (fuse_check()):
 - Every command change it makes carries what the check read and decided
   as battery_command's last_fuse_check attribute (select.py).
 - Issue #116 (Claus 2026-11-23): a level above the running one needs
-  0.5 A more free than it draws (_STEP_UP_MARGIN_AMPS) -- with headroom
+  0.5 A more free than it draws (STEP_UP_MARGIN_A) -- with headroom
   right at a level's limit, the charge otherwise flipped between it and
   the level below after every 10-minute wait.
+- Issue #220 (Claus 2026-12-24): the running level needs what it measurably
+  draws, not its share of Battery max charge effect (power_budget.py's
+  level_amps()) -- Rene's "Charge 75" draws 4.6 A, not 5.4 A.
 
 Deliberate difference from Node-RED (issue #22, Claus 2026-11-03): "Skal
 batteri lades" plans its hours as if the battery were empty, so there
@@ -245,7 +248,14 @@ from ..select import (
     signal_manual_charge_ended,
     signal_set_battery_command,
 )
-from .power_budget import BatteryWish, get_budget, signal_power_budget
+from .power_budget import (
+    CHARGE_SETTLE,
+    BatteryWish,
+    charge_level_pct,
+    get_budget,
+    level_amps,
+    signal_power_budget,
+)
 from .battery_charge_decision import (
     HOUR_MARK_CHARGED,
     HOUR_MARK_EXTENDED,
@@ -266,13 +276,6 @@ _TARIFF_FUSE_MARGIN = 0.85  # Node-RED: tarif_sikring * 0.85.
 # phase stays under this share of the fuse -- a little over PwMngt's own
 # limit, never up to the fuse itself.
 _LOWEST_LEVEL_FUSE_MARGIN = 0.95
-# DIFF (issue #116, Claus 2026-11-23): a level above the one running now
-# needs this many free amps more than it draws itself. Without it Rene's
-# night charge (headroom 3.2-3.5 A, "Charge 75" needs 3.26 A) went 75 -> 50
-# -> 75 every 10 minutes for an hour: the running charge's own current is
-# a little more than Battery power shows, so the headroom always read
-# ~0.25 A lower on "Charge 75" than on "Charge 50".
-_STEP_UP_MARGIN_AMPS = 0.5
 _BATTERY_MAX_CHARGE_FALLBACK = 3000.0  # W
 _BATTERY_SOC_FALLBACK = 5.0  # %, Node-RED: parseFloat(...) || 5.
 # The "SOC når Target value" trigger-state's own first constraint: the
@@ -357,7 +360,7 @@ _MANUAL_START_GRACE_SECONDS = 2 * 60
 # after a charge level is set the charge current is in the fuse loads but
 # not yet in Battery power. For this long the fuse check counts the
 # commanded charge power instead, when that is the larger.
-_CHARGE_START_GRACE_SECONDS = 60
+_CHARGE_START_GRACE_SECONDS = CHARGE_SETTLE.total_seconds()
 # Below this charge power (W) the battery counts as not charging.
 _MANUAL_CHARGING_MIN_W = 100.0
 # Issue #37: the "no charge power" stop of a manual charge only counts this
@@ -448,8 +451,10 @@ class BatteryChargeLevelInputs:
     # = _DEFAULT_TARGET_END_MINUTES.
     target_end_minutes: int | None = None
     # Issue #116: the charge level (%) running now, 0 when not charging --
-    # a higher one needs _STEP_UP_MARGIN_AMPS on top.
+    # a higher one needs STEP_UP_MARGIN_A on top.
     current_pct: int = 0
+    # Issue #220: battery_charge_power shows the running level by now.
+    charge_settled: bool = False
     # Issue #157: today's hourly prices (hour -> kr/kWh) for picking the
     # cheapest free night hour; empty = pick the earliest.
     prices_today: dict[int, float] | None = None
@@ -497,6 +502,7 @@ def fuse_check(
     battery_charge_power: float,
     levels: tuple[int, ...],
     current_pct: int = 0,
+    settled: bool = False,
 ) -> FuseCheck:
     """The highest of levels (%, highest first) that keeps every phase
     under tariff fuse * 0.85; failing that, the lowest of them if it keeps
@@ -504,8 +510,9 @@ def fuse_check(
     rounded the free amps down to whole amps (math.floor) -- not here: at
     Torsten's 2026-11-17 04:00, 2.3 A free became 2 A, too little for
     "Charge 25" (2.2 A). A level above current_pct (the one running now,
-    0 = not charging) needs _STEP_UP_MARGIN_AMPS more (DIFF, issue #116),
-    so staying on a level is easier than going up to it."""
+    0 = not charging) needs STEP_UP_MARGIN_A more (DIFF, issue #116),
+    so staying on a level is easier than going up to it. Once settled, the
+    running level needs what it measurably draws (issue #220)."""
     own_amps = _amps_per_phase(max(battery_charge_power, 0.0))
     unreadable = any(load is None for load in loads)
 
@@ -520,8 +527,7 @@ def fuse_check(
     lowest = headroom(_LOWEST_LEVEL_FUSE_MARGIN)
 
     def amps(pct: int) -> float:
-        needed = _amps_per_phase(battery_max_charge_full * pct / 100)
-        return needed + _STEP_UP_MARGIN_AMPS if pct > current_pct else needed
+        return level_amps(pct, battery_max_charge_full, current_pct, battery_charge_power, settled)
 
     level = next((pct for pct in levels if amps(pct) <= normal), None)
     if level is None and levels and amps(levels[-1]) <= lowest:
@@ -760,6 +766,7 @@ def automatic_fuse_check(inputs: BatteryChargeLevelInputs) -> FuseCheck | None:
         inputs.battery_charge_power,
         _AUTOMATIC_LEVELS,
         inputs.current_pct,
+        inputs.charge_settled,
     )
 
 
@@ -826,8 +833,9 @@ class ManualChargeLevelInputs:
     battery_max_charge_raw: float | None
     # W the battery charges with right now (see BatteryChargeLevelInputs).
     battery_charge_power: float = 0.0
-    # See BatteryChargeLevelInputs (issue #116).
+    # See BatteryChargeLevelInputs (issues #116 and #220).
     current_pct: int = 0
+    charge_settled: bool = False
 
 
 def manual_fuse_check(inputs: ManualChargeLevelInputs) -> FuseCheck | None:
@@ -843,6 +851,7 @@ def manual_fuse_check(inputs: ManualChargeLevelInputs) -> FuseCheck | None:
         inputs.battery_charge_power,
         tuple(pct for pct in _MANUAL_LEVELS if pct <= requested_pct),
         inputs.current_pct,
+        inputs.charge_settled,
     )
 
 
@@ -859,14 +868,6 @@ def calculate_manual_charge_level(inputs: ManualChargeLevelInputs) -> str | None
     if check.level_pct is None:
         return _COMMAND_INTERNAL
     return f"charge_now_{check.level_pct}"
-
-
-def charge_level_pct(battery_command: str | None) -> int:
-    """The charge level (%) of a charge_now_* command, 0 for anything else
-    (issue #116: the level a step up is measured from)."""
-    if battery_command not in _ACTIVE_CHARGE_COMMANDS:
-        return 0
-    return int(battery_command.rsplit("_", 1)[1])  # "charge_now_75" -> 75
 
 
 def battery_target_reached(
@@ -1165,6 +1166,7 @@ class PwMngtBatteryChargeLevelController:
         max_charge_raw: float | None,
         own_w: float,
         current_pct: int,
+        settled: bool,
     ) -> str:
         """Issue #196: while "Charger control" is on, the battery's grid
         charge shares the main fuse with the ordered car charges -- the
@@ -1181,6 +1183,7 @@ class PwMngtBatteryChargeLevelController:
                 max_charge_w=_battery_max_charge_full(max_charge_raw),
                 own_w=max(own_w, 0.0),
                 current_pct=current_pct,
+                settled=settled,
             ),
             now,
         )
@@ -1318,6 +1321,7 @@ class PwMngtBatteryChargeLevelController:
             charging_now=currently_charging(self._read_battery_command()),
             target_end_minutes=self._read_target_end_minutes(),
             current_pct=charge_level_pct(self._read_battery_command()),
+            charge_settled=self._charge_settled(),
             # The surcharge is the same every hour -- only the order counts.
             prices_today=hub_properties.electricity_prices_today(
                 self.hass, self._entry, this_hour[0], surcharge=False
@@ -1347,6 +1351,7 @@ class PwMngtBatteryChargeLevelController:
             max_charge_raw=inputs.battery_max_charge_raw,
             own_w=inputs.battery_charge_power,
             current_pct=inputs.current_pct,
+            settled=inputs.charge_settled,
         )
         if balancing and result == _COMMAND_INTERNAL:
             self._balance_paused = True
@@ -1497,6 +1502,7 @@ class PwMngtBatteryChargeLevelController:
             battery_max_charge_raw=self._read_battery_max_charge(),
             battery_charge_power=self._read_grid_charge_power(),
             current_pct=charge_level_pct(self._read_battery_command()),
+            charge_settled=self._charge_settled(),
         )
         result = calculate_manual_charge_level(inputs)
         if result is not None:
@@ -1510,6 +1516,7 @@ class PwMngtBatteryChargeLevelController:
                 max_charge_raw=inputs.battery_max_charge_raw,
                 own_w=inputs.battery_charge_power,
                 current_pct=inputs.current_pct,
+                settled=inputs.charge_settled,
             )
         if balancing and result == _COMMAND_INTERNAL:
             self._balance_paused = True
@@ -2126,6 +2133,18 @@ class PwMngtBatteryChargeLevelController:
         """Issue #145: last_fuse_check's "stale" -- the phases read as
         unreadable because they stood still."""
         return [f"L{index + 1}" for index, stale in enumerate(self._fuse_stale) if stale]
+
+    def _charge_settled(self) -> bool:
+        """Issue #220: Battery power is readable and has had time to show
+        the running charge level."""
+        entity_id = pv_properties.battery_command_entity_id(self.hass, self._entry)
+        command = self.hass.states.get(entity_id) if entity_id else None
+        if command is None or not currently_charging(command.state) or not self._battery_power_entity_id:
+            return False
+        return (
+            read_float_state(self.hass.states.get(self._battery_power_entity_id)) is not None
+            and dt_util.utcnow() - command.last_changed >= CHARGE_SETTLE
+        )
 
     def _read_grid_charge_power(self) -> float:
         """W the battery is charging with while a charge_now_* command is

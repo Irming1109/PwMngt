@@ -27,6 +27,12 @@ Rules (Claus 2026-12-17):
   before that, every phase it could be on is tried -- the car gets the
   best of them (a charge is never held back for a phase it may not use),
   the battery the worst.
+- Issue #220 (Claus 2026-12-24): what is running counts with what it
+  measurably draws, not with what it is set to -- the battery's running
+  level (level_amps()) and the cars' share of their set current
+  (car_draw_share()). At Rene's a car set to 16 A drew 15 A and "Charge 75"
+  4.6 A instead of 5.4 A, so up to 1.9 A of the fuse was never used. Right
+  after a change the set value counts, as before.
 
 Node-RED sensor -> PwMngt: none (new). "Power budget" on PwM shows the
 last allocation.
@@ -38,7 +44,7 @@ import itertools
 import math
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
@@ -52,7 +58,9 @@ BUDGET_FACTOR = 0.85
 # The battery's lowest level may run up to fuse x 0.95, as in its own
 # fuse check (data/battery_charge_level.py, issue #101).
 LOWEST_LEVEL_FACTOR = 0.95
-# A battery level above the running one needs this much more (issue #116).
+# DIFF (issue #116, Claus 2026-11-23): a battery level above the running one
+# needs this much more. Without it Rene's night charge (headroom 3.2-3.5 A,
+# "Charge 75" needs 3.26 A) went 75 -> 50 -> 75 every 10 minutes for an hour.
 STEP_UP_MARGIN_A = 0.5
 VOLTAGE = 230.0
 MIN_CAR_A = 6
@@ -74,6 +82,17 @@ BATTERY_WISH_FOR = timedelta(minutes=65)
 # after the charger's current was changed -- the car needs a moment to
 # follow, so an earlier one may still show the old draw.
 REPORT_SETTLE = timedelta(seconds=30)
+
+# Issue #27/#220: for this long after the battery's level was set its
+# measured power may not show it yet, and the commanded power counts.
+CHARGE_SETTLE = timedelta(seconds=60)
+# Issue #220: a measured draw counts as at least this share of the set one,
+# so a short dip (a tapering battery, a car that pauses) isn't given away.
+MIN_LEVEL_SHARE = 0.75
+MIN_CAR_SHARE = 0.85
+# select.py's charge commands ("charge_now_75"); importing them from there
+# would be circular.
+_CHARGE_NOW_PREFIX = "charge_now_"
 
 STATE_IDLE = "idle"
 STATE_BATTERY = "battery"
@@ -102,6 +121,39 @@ _LEARN_AFTER = 3
 def amps_per_phase(power_w: float) -> float:
     """Amps per phase for a power spread over three phases at 230 V."""
     return power_w / 3 / VOLTAGE
+
+
+def charge_level_pct(battery_command: str | None) -> int:
+    """The charge level (%) of a charge_now_* command, 0 for anything else
+    (issue #116: the level a step up is measured from)."""
+    if not battery_command or not battery_command.startswith(_CHARGE_NOW_PREFIX):
+        return 0
+    return int(battery_command.removeprefix(_CHARGE_NOW_PREFIX))  # "charge_now_75" -> 75
+
+
+def level_amps(
+    pct: int, max_charge_w: float, current_pct: int, own_w: float, settled: bool
+) -> float:
+    """Amps per phase a battery charge level needs. Issue #220: the running
+    level counts with what it measurably draws once it has settled -- it can
+    be well below (or a little above) its share of the max charge power. A
+    level above the running one needs STEP_UP_MARGIN_A more (issue #116)."""
+    needed = amps_per_phase(max_charge_w * pct / 100)
+    if pct > current_pct:
+        return needed + STEP_UP_MARGIN_A
+    if pct == current_pct and settled:
+        return max(amps_per_phase(own_w), needed * MIN_LEVEL_SHARE)
+    return needed
+
+
+def car_draw_share(
+    drawn_a: float, set_a: float | None, power_at: datetime | None, set_at: datetime | None
+) -> float:
+    """Issue #220: the share of its set current a car really draws -- 1
+    until the charger has reported its power after the last change."""
+    if not set_a or drawn_a <= 0 or set_at is None or report_is_stale(power_at, set_at):
+        return 1.0
+    return min(max(drawn_a / set_a, MIN_CAR_SHARE), 1.0)
 
 
 def report_is_stale(power_at: datetime | None, set_at: datetime | None) -> bool:
@@ -144,6 +196,7 @@ class CarWish:
     current_a: float  # what it draws now (0 before it starts)
     phases: int  # 1-3
     house_phase: int | None = None  # learned, for a 1-phase charge
+    draw_share: float = 1.0  # see car_draw_share()
 
 
 @dataclass
@@ -155,10 +208,10 @@ class BatteryWish:
     max_charge_w: float
     own_w: float = 0.0  # what its grid charge draws now
     current_pct: int = 0  # the level running now, 0 = not charging
+    settled: bool = False  # own_w shows the running level (CHARGE_SETTLE)
 
     def amps(self, pct: int) -> float:
-        needed = amps_per_phase(self.max_charge_w * pct / 100)
-        return needed + STEP_UP_MARGIN_A if pct > self.current_pct else needed
+        return level_amps(pct, self.max_charge_w, self.current_pct, self.own_w, self.settled)
 
 
 @dataclass
@@ -245,7 +298,7 @@ def _allocate_one(
                 given = max(given, 0)
             amps[car.charger_id] = given
             for i in phases:
-                room[i] -= given
+                room[i] -= given * car.draw_share
         return amps, [r + reserve for r in room], fits
 
     if battery is None:
@@ -449,6 +502,20 @@ class PowerBudget:
             self._level = level
             self._level_since = now
             self._note_change(None, now)
+
+    def refresh_battery(self, measured_w: float, pct: int, settled: bool, now: datetime) -> None:
+        """Issue #220: what the battery draws right now. It only tells its
+        wish when it runs its own check, which can be an hour apart, while
+        the cars allocate every 10 s."""
+        wish = self.battery(now)
+        if wish is None:
+            return
+        own_w = max(measured_w, 0.0) if pct else 0.0
+        if pct and not settled:
+            own_w = max(own_w, wish.max_charge_w * pct / 100)
+        until = self._battery_until
+        self.set_battery(replace(wish, own_w=own_w, current_pct=pct, settled=settled), now)
+        self._battery_until = until
 
     def _note_change(self, lowers: bool | None, now: datetime) -> None:
         """Remember since when the allocations agree on a direction (None =
