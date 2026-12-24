@@ -70,9 +70,15 @@ def signal_set_battery_command(entry_id: str) -> str:
 def signal_manual_charge(entry_id: str) -> str:
     """Dispatcher signal data/battery_charge_level.py sends while a manual
     "Charge now" runs (issue #17): payload is the level to set (the fuse
-    check's step down/up, "internal" while paused), or None to end the
-    manual charge (back to "internal")."""
+    check's step down/up, "internal" while paused)."""
     return f"{DOMAIN}_{entry_id}_manual_charge"
+
+
+def signal_manual_charge_ended(entry_id: str) -> str:
+    """Dispatcher signal data/battery_charge_level.py sends when a manual
+    charge is done: payload is the command it ends with (battery_hold.
+    stop_command(), issue #219)."""
+    return f"{DOMAIN}_{entry_id}_manual_charge_ended"
 
 
 def signal_start_manual_charge(entry_id: str) -> str:
@@ -719,6 +725,13 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
             self.async_on_remove(
                 async_dispatcher_connect(
                     self.hass,
+                    signal_manual_charge_ended(self._entry_id),
+                    self._handle_manual_charge_ended,
+                )
+            )
+            self.async_on_remove(
+                async_dispatcher_connect(
+                    self.hass,
                     signal_start_manual_charge(self._entry_id),
                     self._handle_start_manual_charge,
                 )
@@ -749,22 +762,21 @@ class PwMngtSelect(SelectEntity, RestoreEntity):
         self._set_command(option, fuse_check)
 
     @callback
-    def _handle_manual_charge(self, option: str | None, fuse_check: dict | None = None) -> None:
+    def _handle_manual_charge(self, option: str, fuse_check: dict | None = None) -> None:
         if self._manual_charge is None:
             return
-        if option is None:
-            self._manual_charge = None
-            self._manual_charge_target = None
-            # Issue #171: back to the block while tenants are prioritized.
-            option = (
-                _COMMAND_BLOCK_CHARGING
-                if pv_properties.sell_override_on(self.hass, self._entry)
-                else _COMMAND_INTERNAL
-            )
-        elif option not in self.entity_description.options:
+        if option not in self.entity_description.options:
             LOGGER.warning("%s: ignoring unknown option '%s'", self.entity_id, option)
             return
         self._set_command(option, fuse_check)
+
+    @callback
+    def _handle_manual_charge_ended(self, option: str) -> None:
+        if self._manual_charge is None:
+            return
+        self._manual_charge = None
+        self._manual_charge_target = None
+        self._set_command(option, None)
 
     def _set_command(self, option: str, fuse_check: dict | None) -> None:
         if option != self._attr_current_option:

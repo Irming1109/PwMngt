@@ -242,6 +242,7 @@ from ..select import (
     CHARGE_NOW_OPTIONS,
     MANUAL_CHARGE_FULL,
     signal_manual_charge,
+    signal_manual_charge_ended,
     signal_set_battery_command,
 )
 from .power_budget import BatteryWish, get_budget, signal_power_budget
@@ -1576,7 +1577,33 @@ class PwMngtBatteryChargeLevelController:
         LOGGER.info("PwMngt: manual battery charge ended -- %s", reason)
         self._manual_idle_since = None
         self._clear_budget_wish()
-        async_dispatcher_send(self.hass, signal_manual_charge(self._entry.entry_id), None)
+        # Issue #219: straight to the Growatt hold when it would take over
+        # anyway, as an automatic charge does (_apply_result()).
+        soc = self._read_soc()
+        limit = self._read_min_soc()
+        if soc is not None and limit is not None and limit >= soc - 1:
+            # battery_data runs on the same SoC change and may not have
+            # published it yet. Only one point: unlike the night charge, the
+            # target of a manual charge isn't itself protected.
+            limit = max(limit, soc)
+        async_dispatcher_send(
+            self.hass,
+            signal_manual_charge_ended(self._entry.entry_id),
+            self._stop_command(soc, limit),
+        )
+
+    def _read_min_soc(self) -> float | None:
+        """battery_data's minimum SoC (%)."""
+        data_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
+        return read_float_state(self.hass.states.get(data_id)) if data_id else None
+
+    def _stop_command(self, soc: float | None, limit: float | None) -> str:
+        """The command a charge ends with (battery_hold.stop_command())."""
+        # Imported here: battery_hold imports solar_data, like in
+        # battery_data.
+        from .battery_hold import stop_command
+
+        return stop_command(self.hass, self._entry, soc, limit)
 
     # -- balancing at 100 % (issue #218) -------------------------------------
 
@@ -1939,13 +1966,8 @@ class PwMngtBatteryChargeLevelController:
         if result == _COMMAND_INTERNAL:
             # Issue #64 (Claus 2026-11-10): straight to the Growatt hold when
             # it would take over anyway -- one EEPROM write instead of two.
-            # Imported here: battery_hold imports solar_data, like in
-            # battery_data.
-            from .battery_hold import stop_command
-
-            data_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
             soc = self._read_soc()
-            limit = read_float_state(self.hass.states.get(data_id)) if data_id else None
+            limit = self._read_min_soc()
             if reached_target is not None and soc is not None:
                 # The charge stopped at its target: battery_data's
                 # protection after a grid charge holds min(SoC, target), but
@@ -1954,7 +1976,7 @@ class PwMngtBatteryChargeLevelController:
                 # so the charge went to "internal", and the hold followed
                 # 3.5 min (and 1 %) later.
                 limit = max(limit or 0.0, min(soc, reached_target))
-            result = stop_command(self.hass, self._entry, soc, limit)
+            result = self._stop_command(soc, limit)
         self._send_battery_command(result, fuse_check)
 
     def _send_battery_command(self, option: str, fuse_check: dict | None = None) -> None:

@@ -190,7 +190,15 @@ sale from the battery that ends at or below the limit sets
 then takes it over at once like a hold set by hand. One EEPROM write
 (discharge) instead of two (release, then discharge after the wait at
 the limit), and the battery doesn't cover the house below the limit
-during that wait.
+during that wait. A manual charge ends the same way (issue #219).
+
+Near full (issue #219, Claus 2026-12-24): Node-RED always released at
+98 % (FULD_SOC), but after a charge to 100 % the limit itself is 98-100.
+The hold then released and started again every 10 minutes, two EEPROM
+writes each time, and the battery covered the house in between. It now
+only releases above the limit (_release_soc()) -- or, so that a full
+battery doesn't make the hold curtail the PV surplus, at 98 % and above
+once PV has covered the house for _FULL_SURPLUS_SECONDS.
 
 Triggers (as Node-RED): every minute, and whenever PV total, battery_data
 or battery_command changes -- plus battery_mode, for the manual pause.
@@ -299,6 +307,9 @@ _DEFAULT_STEP_W = 150.0
 _DEADBAND_UP_STEPS = 2  # DEADBAND_OP: 2 Growatt-%.
 _DEADBAND_DOWN_STEPS = 1  # DEADBAND_NED: 1 % -- quicker, to avoid discharging.
 _HYSTERESIS = 5  # HYSTERESE: points above the limit before releasing.
+# Issue #219: at _FULL_SOC and above, PV covering the house for this long
+# releases the hold, also at the limit.
+_FULL_SURPLUS_SECONDS = 5 * 60
 _MIN_SWITCH_SECONDS = 10 * 60  # MIN_SKIFT_MS: spares the inverter's EEPROM.
 _DISCHARGE_W = 100  # AFLAD_W: discharging above this counts as "drawing".
 _DISCHARGE_SECONDS = 3 * 60  # AFLAD_TID_MS: at the limit, this long in a row.
@@ -562,6 +573,9 @@ class BatteryHoldState:
     # Issue #33: since when PV has covered the house and the car with
     # _CAR_RELEASE_SURPLUS_W to spare during a car's hold; 0 = not now.
     car_surplus_start: float = 0.0
+    # Issue #219: since when PV has covered the house during a hold with a
+    # (nearly) full battery; 0 = not now.
+    full_surplus_start: float = 0.0
     # Issue #187: the hold covers the tenants now, and since when they
     # have used above _TENANTS_START_W / below _TENANTS_STOP_W (0 = not now).
     tenants_covering: bool = False
@@ -627,6 +641,13 @@ class BatteryHoldResult:
     status: str
     active: bool
     target_power_w: float | None  # Before deadband/cooldown.
+
+
+def _release_soc(limit: float) -> float:
+    """The SoC (%) the hold releases at: _HYSTERESIS points above the
+    limit, at _FULL_SOC at the latest -- but always above the limit (issue
+    #219), so a limit of 98-100 doesn't release what it must hold."""
+    return min(limit + _HYSTERESIS, max(_FULL_SOC, limit + 1))
 
 
 def _block_margin(st: BatteryHoldState, inputs: BatteryHoldInputs, feedback: bool) -> float:
@@ -1092,6 +1113,14 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     elif not st.car_surplus_start:
         st.car_surplus_start = now
 
+    # Issue #219: a (nearly) full battery can't take the PV surplus, and the
+    # hold's power would curtail it -- the inverter's own control exports it.
+    if not (active and soc >= _FULL_SOC and pv_power > 0 and pv_power >= house_power):
+        st.full_surplus_start = 0.0
+    elif not st.full_surplus_start:
+        st.full_surplus_start = now
+    full_surplus = bool(st.full_surplus_start) and now - st.full_surplus_start >= _FULL_SURPLUS_SECONDS
+
     # Issue #187: the tenants behind the main meter, above the house's
     # floor. A car outranks them (the battery never covers a car).
     tenants_cover, tenants_paused = _tenants_wanted(st, inputs, soc, limit, active)
@@ -1166,7 +1195,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
                 should_hold = True
             else:
                 status = STATUS_WAITING_MIN_SWITCH_TIME
-    elif active and soc >= min(limit + _HYSTERESIS, _FULL_SOC):
+    elif active and (soc >= _release_soc(limit) or full_surplus):
         if switch_ok:
             should_hold = False
         else:
@@ -1194,6 +1223,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         )
     if not should_hold and active:
         st.car_surplus_start = 0.0
+        st.full_surplus_start = 0.0
         st.holding = False
         st.power_w = 0.0
         st.last_write = now
@@ -1279,6 +1309,7 @@ class PwMngtBatteryHoldStoredData(ExtraStoredData):
                 standby_w=float(restored.get("standby_w") or _STANDBY_START_W),
                 last_standby_learn=float(restored.get("last_standby_learn") or 0.0),
                 car_surplus_start=float(restored.get("car_surplus_start") or 0.0),
+                full_surplus_start=float(restored.get("full_surplus_start") or 0.0),
                 tenants_covering=bool(restored.get("tenants_covering", False)),
                 tenants_high_start=float(restored.get("tenants_high_start") or 0.0),
                 tenants_low_start=float(restored.get("tenants_low_start") or 0.0),
