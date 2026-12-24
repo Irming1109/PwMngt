@@ -214,6 +214,12 @@ the cars (power budget) still go first -- the balancing pauses for them.
 Any other command (a sale, "Stop charging") ends it. And from
 _BALANCE_NO_SKIP_SOC a running charge to 100 % isn't stopped by a skipped
 hour (#22/#166). A target below 100 % stops at once, as in Node-RED.
+Topping up (Claus 2026-12-24): the end of the planned hours doesn't stop it
+from there either. Kasper's last planned hour ended at 06:00 with the
+battery at 99 % and still charging at 2.3 kW, so it never got to 100 % and
+the balancing never started. The charge now runs on past the hour until
+100 % -- topping up and balancing take at most _BALANCE_MAX_SECONDS
+together, so a battery that never shows 100 isn't charged for ever.
 """
 
 from __future__ import annotations
@@ -471,6 +477,8 @@ class BatteryChargeLevelInputs:
     charging_this_hour: bool = False
     # Issue #218: the target (100 %) is reached and the cells are balancing.
     balancing: bool = False
+    # Issue #218: past the planned hours, on the last points to 100 %.
+    topping_up: bool = False
     # Issue #198: the hours a car charges in -> how much of a normal charge
     # hour is left for the battery (battery_car_room.py), keyed as hours_ahead.
     hour_shares: dict[int, float] | None = None
@@ -756,6 +764,8 @@ def calculate_battery_charge_level(
             amps_allowed * 3 * 230,
         ),
     )
+    if inputs.topping_up:
+        night_plan = _NIGHT_EXTEND
     if night_plan == _NIGHT_SKIP:
         return _COMMAND_INTERNAL, night_plan
     if night_plan == _NIGHT_EXTEND:
@@ -979,6 +989,10 @@ class PwMngtBatteryChargeLevelController:
         self._balance_quiet_since = None
         self._balance_manual = False
         self._balance_paused = False
+        # Issue #218: charging on past the planned hours, to 100 % -- since
+        # when, and whether the fuse or the cars paused it.
+        self._topup_since = None
+        self._topup_paused = False
         # Issue #146: since when a charge command has had no plan behind it.
         self._unplanned_since = None
         # Issue #75: (date, SoC) when today's first charge hour started.
@@ -1073,6 +1087,7 @@ class PwMngtBatteryChargeLevelController:
 
     @callback
     def _handle_hourly_first_delay(self, _now) -> None:
+        self._start_topping_up()
         if (
             self._read_charge_status() != _STATUS_YES_TODAY
             and dt_util.now().hour not in self._today_charge_hours()
@@ -1229,6 +1244,7 @@ class PwMngtBatteryChargeLevelController:
 
     @callback
     def _handle_interval(self, _now) -> None:
+        self._check_topping_up()
         self._check_balancing()
         manual_charge = self._read_manual_charge()
         if manual_charge is not None:
@@ -1302,6 +1318,8 @@ class PwMngtBatteryChargeLevelController:
             # docstring. battery_command is left exactly as it is.
             self._clear_budget_wish()
             return
+        self._start_topping_up()
+        topping_up = self._topping_up()
         today_hours = self._today_charge_hours()
         today_hour = dt_util.now().hour in today_hours
         if not today_hour and self._read_charge_status() != _STATUS_YES_TODAY:
@@ -1330,9 +1348,11 @@ class PwMngtBatteryChargeLevelController:
             battery_soc=self._read_soc(),
             battery_target=battery_target,
             hour_is_cheap=balancing
+            or topping_up
             or today_hour
             or (not today_hours and self._read_hour_is_cheap()),
             balancing=balancing,
+            topping_up=topping_up and not balancing,
             battery_charge_power=self._read_grid_charge_power(),
             current_hour=now.hour,
             cheap_hours=frozenset() if today_hours else self._read_cheap_hours(),
@@ -1375,6 +1395,8 @@ class PwMngtBatteryChargeLevelController:
         )
         if balancing and result == _COMMAND_INTERNAL:
             self._balance_paused = True
+        if self._topup_since is not None:
+            self._topup_paused = result == _COMMAND_INTERNAL
         if result in _ACTIVE_CHARGE_COMMANDS:
             self._charge_hour = this_hour
         if night_plan == _NIGHT_SKIP and self._skip_logged != this_hour:
@@ -1644,6 +1666,83 @@ class PwMngtBatteryChargeLevelController:
 
     # -- balancing at 100 % (issue #218) -------------------------------------
 
+    def _start_topping_up(self) -> None:
+        """A planned charge to 100 % is still running at 97 % or more when its
+        planned hours are over: let it run on (see module docstring)."""
+        if (
+            self._topup_since is not None
+            or self._balance_since is not None
+            or self._watchdog_paused()
+            or self._read_manual_charge() is not None
+            or pv_properties.is_battery_mode_manual(self.hass, self._entry)
+            or not currently_charging(self._read_battery_command())
+        ):
+            return
+        hour = dt_util.now().hour
+        if self._read_charge_status() == _STATUS_YES_TODAY:
+            if self._read_hour_is_cheap():
+                return
+            target = self._read_target()
+        else:
+            tonight = self._today_charge_hours()
+            if hour <= TONIGHT_START_HOUR or hour in tonight or hour - 1 not in tonight:
+                return
+            target = self._today_charge_target()
+        soc = self._read_soc()
+        if (
+            target is None
+            or target < _BALANCE_TARGET
+            or soc is None
+            or soc < _BALANCE_NO_SKIP_SOC
+        ):
+            return
+        self._topup_since = dt_util.utcnow()
+        self._topup_paused = False
+        LOGGER.info("PwMngt: battery at %g %% after the planned hours -- charging on to 100 %%", soc)
+
+    def _topping_up(self) -> bool:
+        """Still topping up -- not once a sale or "Stop charging" took over."""
+        if self._topup_since is None:
+            return False
+        command = self._read_battery_command() or ""
+        if currently_charging(command):
+            return True
+        if self._watchdog_paused():
+            return True
+        if self._topup_paused and not command.startswith("discharge_now_"):
+            return True
+        self._clear_topping_up()
+        return False
+
+    def _clear_topping_up(self) -> None:
+        self._topup_since = None
+        self._topup_paused = False
+
+    def _check_topping_up(self) -> None:
+        """Every _MANUAL_CHECK_SECONDS: ends it when something else took over,
+        the plan or the SoC no longer fits, or the time is up."""
+        if not self._topping_up():
+            return
+        soc = self._read_soc()
+        target = self._charge_target()
+        if (
+            self._read_manual_charge() is not None
+            or pv_properties.is_battery_mode_manual(self.hass, self._entry)
+            or not self._charge_planned_now()
+        ):
+            # The ordinary rules stop a charge left behind.
+            self._clear_topping_up()
+            return
+        given_up = (dt_util.utcnow() - self._topup_since).total_seconds() >= _BALANCE_MAX_SECONDS
+        if given_up:
+            LOGGER.info("PwMngt: battery still at %s %% -- topping up stopped, the time is up", soc)
+        elif (soc is None or soc >= _BALANCE_NO_SKIP_SOC) and (target is None or target >= _BALANCE_TARGET):
+            return
+        self._clear_topping_up()
+        self._clear_budget_wish()
+        if not self._read_hour_is_cheap():
+            self._apply_result(_COMMAND_INTERNAL)
+
     def _balancing(self) -> bool:
         """True while the cells get time to balance -- and starts it when a
         running charge has reached a target of 100 %."""
@@ -1662,7 +1761,8 @@ class PwMngtBatteryChargeLevelController:
         soc = self._read_soc()
         if target is None or target < _BALANCE_TARGET or soc is None or soc < target:
             return False
-        self._balance_since = dt_util.utcnow()
+        self._balance_since = self._topup_since or dt_util.utcnow()
+        self._clear_topping_up()
         self._balance_quiet_since = None
         self._balance_manual = manual
         self._balance_paused = False
@@ -2025,7 +2125,9 @@ class PwMngtBatteryChargeLevelController:
 
     def _today_charge_hours(self) -> frozenset[int]:
         """Issue #75: today's charge hours from battery_charge_status (only
-        while it is "yes_tomorrow" and they are dated today), else empty."""
+        while it is "yes_tomorrow" and they are dated today), else empty.
+        Issue #218: with the current hour while tonight's charge (#159) to
+        100 % is finished after them."""
         entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
         if state is None or state.state != "yes_tomorrow":
@@ -2033,7 +2135,15 @@ class PwMngtBatteryChargeLevelController:
         if state.attributes.get("today_charge_date") != dt_util.now().strftime("%Y-%m-%d"):
             return frozenset()
         hours = state.attributes.get("today_charge_hours")
-        return frozenset(hours) if isinstance(hours, list) else frozenset()
+        if not isinstance(hours, list) or not hours:
+            return frozenset()
+        now_hour = dt_util.now().hour
+        finishing = self._topup_since is not None or (
+            self._balance_since is not None and not self._balance_manual
+        )
+        if finishing and now_hour > TONIGHT_START_HOUR:
+            return frozenset(hours) | {now_hour}
+        return frozenset(hours)
 
     def _today_charge_target(self) -> float | None:
         """Issue #75: the SoC today's charge goes to -- the SoC when its
