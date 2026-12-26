@@ -123,6 +123,9 @@ class DayChargePlan:
     # they charge to; None = no level known.
     charge_hours: list[int] = field(default_factory=list)
     charge_target: float | None = None
+    # The charge hours after midnight that go on towards the same target --
+    # tonight's hours (issue #159) only take their share of it.
+    hours_after: int = 0
     # Issue #64: that day's sale hours and the SoC each stops at -- only
     # used for tomorrow (today's are in battery_data's ledger).
     sale_hours: list[int] = field(default_factory=list)
@@ -163,6 +166,7 @@ def day_charge_plans(
                 # Issue #159: tonight's hours go to the night's target.
                 if target is not None and any(h >= TONIGHT_START_HOUR for h in moved):
                     today_plan.charge_target = target
+                    today_plan.hours_after = len(tomorrow_plan.charge_hours)
                 else:
                     pct = _float(attributes.get("today_charge_pct")) or 0.0
                     today_plan.charge_target = min(100.0, soc + pct)
@@ -213,12 +217,15 @@ def plan_battery_day(
         plan = today_plan if is_today else tomorrow_plan
         charging = hour in plan.charge_hours
         if charging and plan.charge_target is not None and soc < plan.charge_target:
-            left = sum(1 for h in plan.charge_hours if h >= hour)
+            left = sum(1 for h in plan.charge_hours if h >= hour) + plan.hours_after
             soc = soc + (plan.charge_target - soc) / max(left, 1)
         hour_inputs = replace(
             inputs,
             now=start.replace(minute=_PLANNED_MINUTE),
-            battery_soc=soc,
+            # Whole points, as the battery reports it: the ledger drops a whole
+            # cell for a part of one, so a fractional SoC lost a cell an hour
+            # and the night protection sank under the SoC.
+            battery_soc=round(soc),
             electricity_price=price,
             battery_command=_COMMAND_CHARGE if charging else _COMMAND_INTERNAL,
             charge_status=inputs.charge_status if is_today else (_STATUS_YES_TODAY if plan.charge_hours else ""),
