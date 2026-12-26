@@ -283,7 +283,8 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   "no_surplus"/"no_charge_needed"). Nothing while the surplus is unknown.
   The sale (#64) is planned as usual, within that target. A manual target
   (#105) still wins. Attributes full_charge (bool), full_charge_soc and
-  full_charge_price (that average).
+  full_charge_price (that average). Issue #224 (Claus 2026-12-26): 98 and
+  99 % are rounded up to 100 -- balancing (#218) needs a target of 100.
 - DIFF (issue #166, Claus 2026-12-02): the charge hours are counted from
   the SoC expected at midnight -- the SoC now minus the house's average
   consumption for the rest of today, no PV counted (expected_start_soc(),
@@ -1617,10 +1618,15 @@ def full_charge_soc(expected_surplus: float | None, battery_size: float, battery
     """Issue #141: the SoC (%) a full night charge goes to -- room left for
     tomorrow's expected PV surplus (kWh, the cautious one) below
     _FULL_CHARGE_TARGET, counted as partial_charge_target() does. None
-    while the surplus is unknown, so the rule never charges on a guess."""
+    while the surplus is unknown, so the rule never charges on a guess.
+    Issue #224: at most _ROUND_UP_TO_CEILING_POINTS short of full is full --
+    only then does the battery balance (#218)."""
     if expected_surplus is None or battery_size <= 0:
         return None
-    return partial_charge_target(_FULL_CHARGE_TARGET, battery_size, expected_surplus, battery_min_soc)
+    soc = partial_charge_target(_FULL_CHARGE_TARGET, battery_size, expected_surplus, battery_min_soc)
+    if soc >= _FULL_CHARGE_TARGET - _ROUND_UP_TO_CEILING_POINTS:
+        return float(_FULL_CHARGE_TARGET)
+    return soc
 
 
 def effective_max_charge(battery_max_charge_raw: float | None) -> float:
