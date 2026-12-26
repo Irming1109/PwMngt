@@ -6256,6 +6256,7 @@ const PWM_EV_TEXTS = {
     carReads: (figures) => `The car says: ${figures}`,
     carReadsNone: "No data from the car yet – without it, it charges from midnight.",
     carStated: (time) => `Entered by you: ${time}`,
+    carStatedCarried: "From before the car was unplugged – correct it under Charge tonight if the car has been driven",
     carStatedEstimated: (time) => `Worked out from what you entered at ${time} and what was charged since`,
     waitsForPrices: "Ordered for tonight – the hours are chosen when tomorrow's prices are out (around 13:00)",
     fromMidnight: {
@@ -6441,6 +6442,7 @@ const PWM_EV_TEXTS = {
     carReads: (figures) => `Bilen siger: ${figures}`,
     carReadsNone: "Ingen data fra bilen endnu – uden dem lades der fra midnat.",
     carStated: (time) => `Skrevet af dig: ${time}`,
+    carStatedCarried: "Fra før bilen blev taget fra – ret det under Lad i nat, hvis bilen har kørt",
     carStatedEstimated: (time) => `Beregnet ud fra det, du skrev ${time}, og det, der er ladet siden`,
     waitsForPrices: "Bestilt til i nat – tiderne vælges, når morgendagens priser er klar (ca. kl. 13)",
     fromMidnight: {
@@ -7860,7 +7862,7 @@ class PwMEvCard extends HTMLElement {
     const updated = this._carAttr("data_updated");
     if (updated && figures.length) {
       const [read, estimated] = this._carAttr("data_stated")
-        ? [t.carStated, t.carStatedEstimated]
+        ? this._carAttr("data_carried") ? [() => t.carStatedCarried, () => t.carStatedCarried] : [t.carStated, t.carStatedEstimated]
         : [t.carData, t.carDataEstimated];
       const known = this._carAttr("data_estimated") ? estimated : read;
       const text = this._carAttr("data_known") || this._noCar() ? known : t.carDataOld;

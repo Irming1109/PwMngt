@@ -12,6 +12,11 @@ car deleted it. Now:
   was plugged in is for the car that is there, whatever its name: it stays
   when the car is corrected.
 - "Charge now" and a guest car's orders end when the car is unplugged.
+- "Full" in the cheapest hours needs to know what is on the car. For a car
+  PwMngt can't read, the last figure goes with the order (Claus 2026-12-26:
+  unplugged for a moment, it charged from midnight instead). If the car has
+  driven since, more is missing than planned -- it then goes on after the
+  last planned hour until it is full, as any order.
 - An order whose end hour passes is dropped, so it never runs another night.
 - Whether the daily charge is done for the night is the car's too
   (CAR_DAILY_DONE_NIGHT).
@@ -26,7 +31,7 @@ from homeassistant.core import HomeAssistant
 
 from ..const import CAR_DAILY_DONE_NIGHT, CAR_TONIGHT_ORDER, CHARGER_MAX_CURRENT_A
 from ..properties.car_properties import Car, async_update_car, car_by_id, cars
-from .car_data import CarSessions
+from .car_data import CarSessions, state_car
 from .charger_command import (
     COMMAND_CHARGE,
     COMMAND_STOP,
@@ -34,6 +39,7 @@ from .charger_command import (
     NIGHT_END_HOUR,
     REASON_ORDER_RESET,
     STAGE_STOPPED,
+    WAY_CHEAPEST,
     WAY_MIDNIGHT,
     WHEN_TONIGHT,
     ChargerControl,
@@ -58,6 +64,7 @@ def order_to_dict(control: ChargerControl, max_a: int) -> dict:
         "way": control.tonight_way,
         "end_hour": control.tonight_end_hour,
         "max_a": max_a,
+        "soc": control.tonight_soc,
     }
 
 
@@ -77,6 +84,7 @@ def take_order(control: ChargerControl, order: dict) -> None:
     control.tonight_night = date.fromisoformat(order["night"])
     control.tonight_way = order.get("way") or WAY_MIDNIGHT
     control.tonight_end_hour = order.get("end_hour") or NIGHT_END_HOUR
+    control.tonight_soc = order.get("soc")
 
 
 def leave_order(control: ChargerControl, now: datetime) -> None:
@@ -94,6 +102,48 @@ def leave_order(control: ChargerControl, now: datetime) -> None:
         control.stage_since = now
         control.target_km = None
         control.target_full = False
+
+
+def _stated_car(entry: ConfigEntry, sessions: CarSessions, cid: str, control: ChargerControl) -> Car | None:
+    """The car at the charger, when its order needs a figure the user states."""
+    if not control.tonight_full or control.tonight_way != WAY_CHEAPEST:
+        return None
+    car = sessions.current_car(entry, cid)
+    return car if car is not None and not car.intelligent and car.car_id == control.order_car else None
+
+
+def needs_stated(entry: ConfigEntry, sessions: CarSessions, cid: str, control: ChargerControl) -> bool:
+    """Whether the order's figure is to be used: the car is back, and nothing
+    newer was stated."""
+    return (
+        control.tonight_soc is not None
+        and cid in sessions.connected()
+        and sessions.session(cid).stated_at is None
+        and _stated_car(entry, sessions, cid, control) is not None
+    )
+
+
+def carry_stated(
+    entry: ConfigEntry, sessions: CarSessions, cid: str, control: ChargerControl, now: datetime
+) -> None:
+    """Before CarSessions.update() for a charger with a car plugged in."""
+    session = sessions.session(cid)
+    if (
+        control.tonight_soc is None
+        or session.stated_at is not None
+        or _stated_car(entry, sessions, cid, control) is None
+    ):
+        return
+    state_car(session, control.tonight_soc, None, now)
+    session.stated_carried = True
+
+
+def keep_stated(entry: ConfigEntry, sessions: CarSessions, cid: str, control: ChargerControl) -> None:
+    """After CarSessions.update(): the figure now, with what was charged."""
+    state = sessions.states.get(cid)
+    if state is not None and state.known and state.soc is not None:
+        if _stated_car(entry, sessions, cid, control) is not None:
+            control.tonight_soc = round(state.soc, 1)
 
 
 def _done_night(car: Car | None) -> date | None:
@@ -150,6 +200,9 @@ def follow_cars(
                 )
             leave_order(control, now)
             max_loads[cid] = CHARGER_MAX_CURRENT_A
+        else:
+            # Another car: the figure was the first one's.
+            control.tonight_soc = None
 
     at = {owner: cid for cid, owner in owners.items() if owner is not None and cid not in connected}
     at |= {owner: cid for cid, owner in owners.items() if owner is not None and cid in connected}

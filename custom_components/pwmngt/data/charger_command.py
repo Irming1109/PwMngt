@@ -532,6 +532,9 @@ class ChargerControl:
     order_car: str | None = ""
     tonight_here: bool = False
     tonight_left_km: int | None = None
+    # What was last on a car PwMngt can't read (%), for "Full" in the cheapest
+    # hours: unplugging the car ends what the user stated, not the order.
+    tonight_soc: float | None = None
     target_km: int | None = None
     target_full: bool = False
     # The night the daily charge is done for (also when "Charge tonight"
@@ -1134,6 +1137,7 @@ def place_order(
         control.tonight_end_hour = end_hour
         control.tonight_here = True
         control.tonight_left_km = None
+        control.tonight_soc = None
 
 
 def clear_order(control: ChargerControl, when: str) -> None:
@@ -1148,6 +1152,7 @@ def clear_order(control: ChargerControl, when: str) -> None:
         control.tonight_end_hour = NIGHT_END_HOUR
         control.tonight_here = False
         control.tonight_left_km = None
+        control.tonight_soc = None
         control.plan_paused = False
         clear_wake(control)
 
@@ -2154,7 +2159,7 @@ class ChargerCommandController:
 
     async def _async_run(self, _now: datetime | None = None) -> None:
         # Imported here, as it builds on this module (like NightPlanner).
-        from .car_orders import follow_cars, remember_daily_done
+        from .car_orders import follow_cars, needs_stated, remember_daily_done
 
         shared = self._shared_inputs()
         self._update_deferrals(shared.now)
@@ -2162,6 +2167,9 @@ class ChargerCommandController:
         chargers = {c["id"]: self._charger_inputs(c["id"]) for c in self._chargers}
         self._take_changed_phases()
         max_loads = follow_cars(self.hass, self.entry, self.cars, chargers, self.controls, shared.now)
+        if any(needs_stated(self.entry, self.cars, cid, control) for cid, control in self.controls.items()):
+            # An order that just moved here brings what is on its car.
+            await self._async_update_cars(shared.now)
         await self._async_set_max_loads(chargers, max_loads)
         await self._async_end_deferrals(shared.now)
         loads = self._raw_fuse_loads()
@@ -2261,13 +2269,20 @@ class ChargerCommandController:
     async def _async_update_cars(self, now: datetime) -> None:
         """Issue #206: the car at each charger -- unplugging goes back to
         the standard car, and a car with old data is asked for new."""
+        from .car_orders import carry_stated, keep_stated
+
         for charger in self._chargers:
             charger_id = charger["id"]
             data = self.trackers[charger_id].data
             connected = None if data.state in (None, CHARGER_STATE_UNKNOWN) else data.state != STATE_NO_CAR
             charging = data.state in _ACTIVE_STATES
+            control = self.controls[charger_id]
+            if connected:
+                carry_stated(self.entry, self.cars, charger_id, control, now)
             ask = self.cars.update(self.hass, self.entry, charger_id, connected, data.session_kwh, now, charging)
-            if ask is None or self.controls[charger_id].operator:
+            if connected:
+                keep_stated(self.entry, self.cars, charger_id, control)
+            if ask is None or control.operator:
                 continue
             session = self.cars.session(charger_id)
             if await async_request_data(self.hass, ask, session, now):

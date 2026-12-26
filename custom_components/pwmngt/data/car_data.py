@@ -30,7 +30,9 @@ Rules (Claus 2026-12-18):
   brands have a daily limit.
 - For a car PwMngt can't read, the user may state its percent or km (issue
   #198). It counts like the car's own data until the car is unplugged; stated
-  before the car is plugged in, it counts from when it is.
+  before the car is plugged in, it counts from when it is. Unplugging a car
+  with a "Charge tonight" to "Full" keeps the last figure for that order
+  (data/car_orders.py, stated_carried).
 - A full charge shows what the car's displayed km are worth
   (learned_range_km_per_kwh()).
 """
@@ -113,6 +115,8 @@ class CarSession:
     stated_soc: float | None = None
     stated_km: float | None = None
     stated_at: datetime | None = None
+    # It is from before the car was unplugged, kept with its order (#217).
+    stated_carried: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,6 +206,7 @@ def change_car(session: CarSession, pick: str | None) -> None:
     session.stated_soc = None
     session.stated_km = None
     session.stated_at = None
+    session.stated_carried = False
 
 
 def state_car(session: CarSession, soc: float | None, km: float | None, now: datetime) -> None:
@@ -209,6 +214,7 @@ def state_car(session: CarSession, soc: float | None, km: float | None, now: dat
     session.stated_soc = soc
     session.stated_km = None if soc is not None else km
     session.stated_at = now
+    session.stated_carried = False
 
 
 def follow_stated(session: CarSession, connected: bool | None, now: datetime) -> None:

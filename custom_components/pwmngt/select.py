@@ -945,6 +945,10 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
                 "data_estimated": state.estimated,
                 # Stated on the card, not the car's own (#198).
                 "data_stated": not car.intelligent,
+                # ... and from before it was unplugged (#217).
+                "data_carried": get_car_sessions(self._entry.entry_id)
+                .session(self._charger_id)
+                .stated_carried,
             }
         return attributes
 
