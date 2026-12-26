@@ -1239,7 +1239,11 @@ const PWM_BATTERY_TEXTS = {
       fallback: "a reserve of 10 points until they are measured",
     },
     tenantsLeftOut: "The tenants are left out of tonight's plan - their use looks too large; check Main meter power",
-    fullCharge: (soc, price) => `The charge hours cost ${price} kr/kWh on average - so charged to ${soc}%, with room for tomorrow's sun up to 100%`,
+    // Issue #141 -- not "fullCharge", which is the decision text above.
+    fullChargeCheap: (soc, price) =>
+      soc >= 100
+        ? `The charge hours cost only ${price} kr/kWh on average - so the battery is charged all the way up`
+        : `The charge hours cost only ${price} kr/kWh on average - so charged to ${soc}%, with room for tomorrow's sun up to 100%`,
     editorNone: "No grid charge",
     editorAuto: (label) => `Automatic: ${label}`,
     // Issue #160: a manual target is planned without the automation's sale.
@@ -1378,7 +1382,10 @@ const PWM_BATTERY_TEXTS = {
       fallback: "en reserve på 10 point, til de er målt",
     },
     tenantsLeftOut: "Lejerne er ikke med i nattens plan - deres forbrug ser for stort ud; tjek Main meter power",
-    fullCharge: (soc, price) => `Ladetimerne koster i snit ${price} kr/kWh - derfor ladet til ${soc} %, med plads til morgendagens sol op til 100 %`,
+    fullChargeCheap: (soc, price) =>
+      soc >= 100
+        ? `Ladetimerne koster i snit kun ${price} kr/kWh - derfor lades batteriet helt op`
+        : `Ladetimerne koster i snit kun ${price} kr/kWh - derfor lades til ${soc} %, med plads til morgendagens sol op til 100 %`,
     editorNone: "Ingen netladning",
     editorAuto: (label) => `Automatik: ${label}`,
     // Issue #160: en egen ladeprocent planlægges uden automatikkens salg.
@@ -1966,7 +1973,7 @@ class PwMBatteryCard extends HTMLElement {
         if (planned && status.attributes.full_charge) {
           const price = Number(status.attributes.full_charge_price);
           const soc = Math.round(Number(status.attributes.full_charge_soc));
-          statusGroup.appendChild(this._note(t.fullCharge(soc, price.toFixed(2).replace(".", t.decimal))));
+          statusGroup.appendChild(this._note(t.fullChargeCheap(soc, price.toFixed(2).replace(".", t.decimal))));
         } else if (planned && Number(status.attributes.charge_ceiling) === 100 && Number(status.attributes.charge_target) > 95) {
           statusGroup.appendChild(this._note(t.darkDay));
         }
@@ -2604,9 +2611,10 @@ class PwMBatteryCard extends HTMLElement {
             )
           );
         }
-        // Issue #214: not for a target the user picked (#105).
+        // Issue #214: not for a target the user picked (#105), nor when the
+        // low price decides it (#141) -- the extra isn't why it charges more.
         const extra = number(status.attributes.evening_extra_soc);
-        if (extra && number(status.attributes.manual_target) === null) lines.push(t.eveningExtra(extra));
+        if (extra && number(status.attributes.manual_target) === null && !status.attributes.full_charge) lines.push(t.eveningExtra(extra));
         // Only when the grid charge plus the PV surplus actually reaches the
         // target -- the evening-only charge usually stops well below it.
         const sizeState = this._state("size");
