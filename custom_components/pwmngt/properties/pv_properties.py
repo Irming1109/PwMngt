@@ -77,6 +77,11 @@ def grid_power_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
     return _pv_entity_id(hass, entry, "sensor", "grid_power")
 
 
+def house_power_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Entity id of sensor.<pv>_house_power (data/inverter_own_consumption.py)."""
+    return _pv_entity_id(hass, entry, "sensor", "house_power")
+
+
 def solar_data_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
     """Entity id of data/solar_data.py's solar_data sensor (its
     "pv_forecast_8_16_tomorrow" etc. attributes -- Old:
@@ -376,6 +381,13 @@ def battery_sale_factor(hass: HomeAssistant, entry: ConfigEntry) -> float:
         _consumption_data_attribute(hass, entry, "battery_sale_factor"),
         battery_factor(hass, entry),
     )
+
+
+def charge_losses(hass: HomeAssistant, entry: ConfigEntry) -> dict | None:
+    """Issue #222: consumption_data's measured "charge_losses" -- what a grid
+    charge loses at each level (see data/charge_speed.py)."""
+    value = _consumption_data_attribute(hass, entry, "charge_losses")
+    return dict(value) if value else None
 
 
 def usable_factor(value, default: float) -> float:

@@ -244,6 +244,33 @@ async def fetch_hourly_means(
     such as a power in W), keyed by the UTC epoch second the hour ENDS --
     the same keys as fetch_hourly_sums(). {} if Recorder isn't loaded or
     the query fails."""
+    means = await _fetch_means(hass, statistic_ids, start_time, end_time, "hour")
+    return {
+        statistic_id: {start + 3600: value for start, value in rows.items()}
+        for statistic_id, rows in means.items()
+    }
+
+
+async def fetch_5minute_means(
+    hass: HomeAssistant,
+    statistic_ids: list[str],
+    start_time: datetime,
+    end_time: datetime,
+) -> dict[str, dict[int, float]]:
+    """Issue #222: the same per 5 minutes, keyed by the UTC epoch second the
+    period STARTS. Recorder only keeps these as long as its history
+    (purge_keep_days, default 10)."""
+    return await _fetch_means(hass, statistic_ids, start_time, end_time, "5minute")
+
+
+async def _fetch_means(
+    hass: HomeAssistant,
+    statistic_ids: list[str],
+    start_time: datetime,
+    end_time: datetime,
+    period: str,
+) -> dict[str, dict[int, float]]:
+    """Each statistic_id's mean per period, keyed by the period's start."""
     if not statistic_ids or "recorder" not in hass.config.components:
         return {}
     try:
@@ -260,7 +287,7 @@ async def fetch_hourly_means(
             start_time,
             end_time,
             statistic_ids=set(statistic_ids),
-            period="hour",
+            period=period,
             units=None,
             types={"mean"},
         )
@@ -282,7 +309,7 @@ async def fetch_hourly_means(
                 continue
             if isinstance(start, datetime):
                 start = start.timestamp()
-            means[int(start) + 3600] = float(value)
+            means[int(start)] = float(value)
         if means:
             means_by_id[statistic_id] = means
     return means_by_id

@@ -220,6 +220,14 @@ battery at 99 % and still charging at 2.3 kW, so it never got to 100 % and
 the balancing never started. The charge now runs on past the hour until
 100 % -- topping up and balancing take at most _BALANCE_MAX_SECONDS
 together, so a battery that never shows 100 isn't charged for ever.
+
+New in PwMngt (issue #222, Claus 2026-12-26): a slower night charge. When the
+installation's own measured loss makes "Charge 50" in more hours cheaper than
+"Charge 75" in fewer, a "yes_today" charge runs that way in the hours 0-5 --
+see data/charge_speed.py for the rules. Decided when an hour starts, and kept
+for that hour: "Charge 50", "Charge 75", or left out (also a planned hour);
+or not at all, and then everything above decides. Never in a night a car
+charges, nor near the end of a charge to 100 % (#218).
 """
 
 from __future__ import annotations
@@ -254,6 +262,7 @@ from ..select import (
     signal_manual_charge_ended,
     signal_set_battery_command,
 )
+from . import charge_speed
 from .battery_car_room import pick_hours, share_of
 from .power_budget import (
     CHARGE_SETTLE,
@@ -352,6 +361,9 @@ _FORESEE_CHARGE_SHARE = 0.75
 # Issue #166: a planned hour is only left out for cheaper ones when they
 # have this many hours to spare -- the fuse or a car may hold one back.
 _SKIP_RESERVE_HOURS = 1
+# Issue #222: at most this many hours a night run at "Charge 50" only to
+# measure its loss.
+_LEARN_HOURS_PER_NIGHT = 2
 
 # DIFF (issue #17, Claus 2026-11-03): a manual charge -- see module
 # docstring. Checked this often while one runs (step up, stop checks); the
@@ -482,6 +494,16 @@ class BatteryChargeLevelInputs:
     # Issue #198: the hours a car charges in -> how much of a normal charge
     # hour is left for the battery (battery_car_room.py), keyed as hours_ahead.
     hour_shares: dict[int, float] | None = None
+    # Issue #222: the level (%) charge_speed.py chose for this hour, 0 =
+    # leave it out for cheaper hours. None = the rules above decide.
+    speed_pct: int | None = None
+
+    @property
+    def levels(self) -> tuple[int, ...]:
+        """The levels this hour may charge at, highest first."""
+        if not self.speed_pct:
+            return _AUTOMATIC_LEVELS
+        return tuple(pct for pct in _AUTOMATIC_LEVELS if pct <= self.speed_pct)
 
 
 def _amps_per_phase(power_w: float) -> float:
@@ -751,6 +773,14 @@ def calculate_battery_charge_level(
         return None, None
 
     hour_is_cheap = inputs.hour_is_cheap
+    if inputs.speed_pct is not None:
+        # Issue #222: an unplanned hour is marked as an extended one.
+        if inputs.speed_pct == 0:
+            return _COMMAND_INTERNAL, _NIGHT_SKIP if hour_is_cheap else None
+        return (
+            _COMMAND_INTERNAL if check.level_pct is None else f"charge_now_{check.level_pct}",
+            None if hour_is_cheap else _NIGHT_EXTEND,
+        )
     night_plan = _night_plan(
         inputs,
         battery_soc,
@@ -784,8 +814,8 @@ def _battery_max_charge_full(raw: float | None) -> float:
 
 
 def automatic_fuse_check(inputs: BatteryChargeLevelInputs) -> FuseCheck | None:
-    """The fuse check of one "Bestem ladeeffekt" run (levels 75/50/25);
-    None without a tariff fuse size."""
+    """The fuse check of one "Bestem ladeeffekt" run (inputs.levels); None
+    without a tariff fuse size."""
     if inputs.tariff_fuse_size_raw is None:
         return None
     return fuse_check(
@@ -793,7 +823,7 @@ def automatic_fuse_check(inputs: BatteryChargeLevelInputs) -> FuseCheck | None:
         (inputs.fuse_load_l1, inputs.fuse_load_l2, inputs.fuse_load_l3),
         _battery_max_charge_full(inputs.battery_max_charge_raw),
         inputs.battery_charge_power,
-        _AUTOMATIC_LEVELS,
+        inputs.levels,
         inputs.current_pct,
         inputs.charge_settled,
     )
@@ -832,13 +862,20 @@ def _fuse_check_attribute(
     }
 
 
-def fuse_limited(result: str, night_plan: str | None, hour_is_cheap: bool, reached: bool) -> bool:
+def fuse_limited(
+    result: str,
+    night_plan: str | None,
+    hour_is_cheap: bool,
+    reached: bool,
+    top_pct: int = _AUTOMATIC_LEVELS[0],
+) -> bool:
     """A charge hour (cheap, or extended by the night plan) the fuse holds
     back while the target isn't reached: at "internal", no room even for
-    "Charge 25" (issue #95), or on a level below "Charge 75" (issue #102)."""
+    "Charge 25" (issue #95), or on a level below top_pct, the one it wants
+    (issue #102)."""
     held_back = result == _COMMAND_INTERNAL or (
         _CHARGE_LEVEL_RANK.get(result, 0)
-        < _CHARGE_LEVEL_RANK[f"charge_now_{_AUTOMATIC_LEVELS[0]}"]
+        < _CHARGE_LEVEL_RANK[f"charge_now_{top_pct}"]
     )
     return (
         held_back
@@ -1006,6 +1043,11 @@ class PwMngtBatteryChargeLevelController:
         self._charge_hour: tuple[str, int] | None = None
         self._skip_logged: tuple[str, int] | None = None
         self._tomorrow_prices_entity_id: str | None = None
+        # Issue #222: the level chosen for (date, hour, target); the date the
+        # slower charge is in use; (date, hours) "Charge 50" was measured in.
+        self._speed: tuple[tuple[str, int, float], int | None] | None = None
+        self._slow_night: str | None = None
+        self._learned: tuple[str, int] = ("", 0)
 
         if not self._soc_entity_id:
             LOGGER.warning(
@@ -1372,6 +1414,7 @@ class PwMngtBatteryChargeLevelController:
                 currently_charging(self._read_battery_command()) and self._charge_hour == this_hour
             ),
         )
+        inputs.speed_pct = self._charge_speed(inputs, now)
         result, night_plan = calculate_battery_charge_level(inputs)
         if result is None:
             self._clear_budget_wish()
@@ -1384,9 +1427,9 @@ class PwMngtBatteryChargeLevelController:
         # Issue #196: the cars' share of the fuse first.
         result = self._apply_budget(
             result,
-            wants=fuse_limited(result, night_plan, inputs.hour_is_cheap, reached)
+            wants=fuse_limited(result, night_plan, inputs.hour_is_cheap, reached, inputs.levels[0])
             or result in _ACTIVE_CHARGE_COMMANDS,
-            levels=(charge_level_pct(_BALANCE_COMMAND),) if balancing else _AUTOMATIC_LEVELS,
+            levels=(charge_level_pct(_BALANCE_COMMAND),) if balancing else inputs.levels,
             loads=(inputs.fuse_load_l1, inputs.fuse_load_l2, inputs.fuse_load_l3),
             max_charge_raw=inputs.battery_max_charge_raw,
             own_w=inputs.battery_charge_power,
@@ -1434,7 +1477,9 @@ class PwMngtBatteryChargeLevelController:
             self._blocked_unreadable = True
             self._schedule_grace_end_run()
             return
-        if inputs.hour_is_cheap and not self._step_allowed(result, unreadable):
+        # Issue #222: down to the level the hour is to run at -- not the fuse.
+        chosen = bool(inputs.speed_pct) and charge_level_pct(result) == inputs.speed_pct
+        if inputs.hour_is_cheap and not self._step_allowed(result, unreadable or chosen):
             return
         self._apply_result(
             result,
@@ -1456,11 +1501,74 @@ class PwMngtBatteryChargeLevelController:
         held_back = (
             result == _COMMAND_INTERNAL
             if balancing
-            else fuse_limited(result, night_plan, inputs.hour_is_cheap, reached)
+            else fuse_limited(result, night_plan, inputs.hour_is_cheap, reached, inputs.levels[0])
         )
         self._blocked_unreadable = unreadable and held_back
         if held_back and self._pending_step_up_recheck is None:
             self._schedule_step_up_recheck(_FUSE_BLOCKED_RETRY_SECONDS)
+
+    def _charge_speed(self, inputs: BatteryChargeLevelInputs, now) -> int | None:
+        """Issue #222: BatteryChargeLevelInputs.speed_pct, decided once per
+        hour (again when the target changes)."""
+        hour = now.hour
+        today = now.date().isoformat()
+        if (
+            hour >= _NIGHT_END_HOUR
+            or inputs.charge_wish != _STATUS_YES_TODAY
+            or inputs.balancing
+            or inputs.topping_up
+            or inputs.battery_soc is None
+            or not inputs.battery_size_kwh
+            or (
+                inputs.battery_target >= _BALANCE_TARGET
+                and inputs.battery_soc >= _BALANCE_NO_SKIP_SOC
+            )
+            or self._car_charges_tonight(inputs, hour)
+        ):
+            return None
+        key = (today, hour, inputs.battery_target)
+        if self._speed is not None and self._speed[0] == key:
+            return self._speed[1]
+        prices = hub_properties.electricity_prices_today(self.hass, self._entry, today)
+        ahead = [h for h in range(hour, _NIGHT_END_HOUR) if h not in inputs.cheap_hours]
+        planned = inputs.hours_ahead
+        if not planned or any(h not in prices for h in ahead):
+            return None
+        free = {h: prices[h] for h in ahead}
+        need_kwh = (
+            (inputs.battery_target - inputs.battery_soc) / 100 * inputs.battery_size_kwh
+        )
+        losses = pv_properties.charge_losses(self.hass, self._entry)
+        max_charge_w = inputs.battery_max_charge_raw
+        fast = charge_speed.level_cost(losses, charge_speed.FAST, max_charge_w)
+        slow = charge_speed.level_cost(losses, charge_speed.SLOW, max_charge_w)
+        level = charge_speed.choose_level(
+            hour, planned, free, need_kwh, slow, fast, running=self._slow_night == today
+        )
+        if level is not None:
+            self._slow_night = today
+        elif (
+            charge_speed.needs_learning(losses, now.date())
+            and self._learned_hours(today) < _LEARN_HOURS_PER_NIGHT
+            and charge_speed.may_learn(hour, planned, free, need_kwh, fast)
+            and calculate_battery_charge_level(inputs)[0] == f"charge_now_{charge_speed.FAST}"
+        ):
+            level = charge_speed.SLOW
+            self._learned = (today, self._learned_hours(today) + 1)
+        LOGGER.debug("PwMngt: charge speed for hour %02d: %s (need %.1f kWh)", hour, level, need_kwh)
+        self._speed = (key, level)
+        return level
+
+    def _learned_hours(self, today: str) -> int:
+        return self._learned[1] if self._learned[0] == today else 0
+
+    def _car_charges_tonight(self, inputs: BatteryChargeLevelInputs, hour: int) -> bool:
+        """An ordered car charge runs, or is planned for the rest of the
+        night -- the battery then needs its speed."""
+        budget = get_budget(self._entry.entry_id)
+        return (budget.active and bool(budget.cars)) or any(
+            hour <= h < _NIGHT_END_HOUR for h in inputs.hour_shares or {}
+        )
 
     def _hour_shares(self, now) -> dict[int, float]:
         """Issue #198: BatteryChargeLevelInputs.hour_shares -- today's hours,
@@ -2016,16 +2124,17 @@ class PwMngtBatteryChargeLevelController:
             return None
         return power * pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER)
 
-    def _step_allowed(self, result: str, unreadable: bool = False) -> bool:
+    def _step_allowed(self, result: str, no_wait: bool = False) -> bool:
         """Issue #15's step-up wait (see module docstring): records a step
         down during a cheap hour, and holds back a step up until
         _STEP_UP_HOLD_SECONDS after the last one. Issue #162: a step down
-        because a phase couldn't be read is no load to wait out."""
+        because a phase couldn't be read is no load to wait out, nor is one
+        to the hour's chosen level (issue #222): no_wait."""
         current_rank = _CHARGE_LEVEL_RANK.get(self._read_battery_command() or "", 0)
         result_rank = _CHARGE_LEVEL_RANK.get(result, 0)
         now = dt_util.utcnow()
         if result_rank < current_rank:
-            if not unreadable:
+            if not no_wait:
                 self._last_step_down = now
                 self._schedule_step_up_recheck(_STEP_UP_HOLD_SECONDS)
             return True

@@ -106,7 +106,7 @@ PwM_HOUSE_POWER_SENSORS: list[SensorEntityDescription] = [
         native_unit_of_measurement="W",
     ),
 ]
-_HOUSE_SOURCE_CALCULATED = "calculated"
+HOUSE_SOURCE_CALCULATED = "calculated"
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +313,7 @@ class PwMngtHousePowerSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        return {"source": self._house_id or _HOUSE_SOURCE_CALCULATED}
+        return {"source": self._house_id or HOUSE_SOURCE_CALCULATED}
 
     def _read(self, entity_id: str | None) -> float | None:
         return read_float_state(self.hass.states.get(entity_id)) if entity_id else None

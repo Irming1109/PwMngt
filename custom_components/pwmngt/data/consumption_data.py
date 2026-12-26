@@ -106,6 +106,9 @@ Deliberate differences from Node-RED (Claus, 2026-11-03):
   kWh of SoC per kWh sold, the plan counted 0.936). Needs at least
   _SALE_FACTOR_MIN_HOURS hours and a quarter of the battery sold; until
   then the sale uses battery_factor (pv_properties.battery_sale_factor()).
+- charge_losses (issue #222): the inverter's loss while it charges from the
+  grid at "Charge 50" and "Charge 75", measured from the 5-minute
+  statistics -- see data/charge_speed.py, which uses it.
 """
 
 import asyncio
@@ -137,9 +140,15 @@ from ..const import (
 from ..devices import CHARGERS, pv_device_info
 from ..helpers.history_helper import fetch_state_changes_since
 from ..helpers.state_helper import read_float_state
-from ..helpers.statistics_helper import fetch_hourly_means, fetch_hourly_sums
+from ..helpers.statistics_helper import (
+    fetch_5minute_means,
+    fetch_hourly_means,
+    fetch_hourly_sums,
+)
 from ..properties import charger_properties, pv_properties
 from . import DATA_SENSOR_STATE
+from .charge_speed import measure_losses, measure_start, periods_from_statistics
+from .inverter_own_consumption import HOUSE_SOURCE_CALCULATED
 
 LOGGER = logging.getLogger(__name__)
 
@@ -211,6 +220,9 @@ PwM_CONSUMPTION_DATA_ATTRIBUTES: list[str] = [
     "battery_factor_hours",
     "battery_sale_factor",
     "battery_sale_factor_hours",
+    # Issue #222: what a grid charge loses at each level (charge_speed.py),
+    # None until something is measured.
+    "charge_losses",
     # Issue #190: the level factors the _adjusted averages above are
     # multiplied by -- the day's (06-16) and the evening/night's.
     "level_factor_day",
@@ -977,6 +989,8 @@ class PwMngtConsumptionDataStoredData(restore_state.ExtraStoredData):
     # Issue #186: the same for the sale's factor.
     battery_sale_factor: float | None = None
     battery_sale_factor_hours: int | None = None
+    # Issue #222: the last measured charge losses.
+    charge_losses: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -988,6 +1002,7 @@ class PwMngtConsumptionDataStoredData(restore_state.ExtraStoredData):
             "battery_factor_hours": self.battery_factor_hours,
             "battery_sale_factor": self.battery_sale_factor,
             "battery_sale_factor_hours": self.battery_sale_factor_hours,
+            "charge_losses": self.charge_losses,
         }
 
     @classmethod
@@ -1001,6 +1016,7 @@ class PwMngtConsumptionDataStoredData(restore_state.ExtraStoredData):
             battery_factor_hours=restored.get("battery_factor_hours"),
             battery_sale_factor=restored.get("battery_sale_factor"),
             battery_sale_factor_hours=restored.get("battery_sale_factor_hours"),
+            charge_losses=restored.get("charge_losses"),
         )
 
 
@@ -1047,6 +1063,7 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
             battery_sale_factor_hours=self._attr_extra_state_attributes.get(
                 "battery_sale_factor_hours"
             ),
+            charge_losses=self._attr_extra_state_attributes.get("charge_losses"),
         )
 
     async def async_added_to_hass(self) -> None:
@@ -1068,6 +1085,7 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
             self._attr_extra_state_attributes["battery_sale_factor_hours"] = (
                 data.battery_sale_factor_hours
             )
+            self._attr_extra_state_attributes["charge_losses"] = data.charge_losses
 
         self.async_on_remove(
             event.async_track_time_change(
@@ -1248,6 +1266,7 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
             await self._async_measure_battery_factor(
                 property_entity_id, own_entity_id, grid_charge_entity_id
             )
+            await self._async_measure_charge_losses()
             self.async_write_ha_state()
             await self._async_check_battery_in_consumption(property_entity_id)
 
@@ -1350,6 +1369,49 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
             calculate_battery_sale_factor(samples, battery_size, house_factor),
             size_changed,
         )
+
+    async def _async_measure_charge_losses(self) -> None:
+        """Issue #222: measure what a grid charge loses at each level (see
+        data/charge_speed.py). Not for an inverter without its own house
+        power sensor -- the house is then calculated with the loss in it."""
+        hass, entry = self.hass, self._entry
+        ids = {
+            "pv": pv_properties.pv_total_entity_id(hass, entry),
+            "grid": pv_properties.grid_power_entity_id(hass, entry),
+            "battery": pv_properties.battery_power_entity_id(hass, entry),
+            "house": pv_properties.house_power_entity_id(hass, entry),
+        }
+        command_id = pv_properties.battery_command_entity_id(hass, entry)
+        max_charge_id = pv_properties.battery_max_charge_effect_entity_id(hass, entry)
+        if not all(ids.values()) or not command_id or not max_charge_id:
+            return
+        house = hass.states.get(ids["house"])
+        max_charge_w = read_float_state(hass.states.get(max_charge_id))
+        if (
+            house is None
+            or house.attributes.get("source") in (None, HOUSE_SOURCE_CALCULATED)
+            or not max_charge_w
+        ):
+            return
+        end = dt_util.utcnow()
+        max_charge_changed = last_value_change(
+            await fetch_state_changes_since(hass, max_charge_id, measure_start(end, None), end)
+        )
+        start = measure_start(end, max_charge_changed)
+        commands = await fetch_state_changes_since(hass, command_id, start, end)
+        means = await fetch_5minute_means(hass, list(ids.values()), start, end)
+        if not commands or not means:
+            return
+        periods = periods_from_statistics(
+            means, [(state.last_changed.timestamp(), state.state) for state in commands], ids
+        )
+        attributes = self._attr_extra_state_attributes
+        losses = measure_losses(
+            periods, max_charge_w, dt_util.now().date(), attributes.get("charge_losses")
+        )
+        if losses != attributes.get("charge_losses"):
+            LOGGER.debug("PwMngt: charge losses %s (was %s)", losses, attributes.get("charge_losses"))
+        attributes["charge_losses"] = losses
 
     def _store_factor(
         self, key: str, result: tuple[float, int] | None, size_changed: datetime | None
