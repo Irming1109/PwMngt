@@ -107,7 +107,7 @@ Deliberate differences from Node-RED (Claus, 2026-11-03):
   _SALE_FACTOR_MIN_HOURS hours and a quarter of the battery sold; until
   then the sale uses battery_factor (pv_properties.battery_sale_factor()).
 - charge_losses (issue #222): the inverter's loss while it charges from the
-  grid at "Charge 50" and "Charge 75", measured from the 5-minute
+  grid at "Charge 50", "Charge 75" and "Charge 100", measured from the 5-minute
   statistics -- see data/charge_speed.py, which uses it.
 """
 

@@ -1,5 +1,5 @@
-"""Whether the battery's automatic night charge should run slower than
-"Charge 75" (issue #222). Used by data/battery_charge_level.py; the losses
+"""Whether the battery's automatic night charge should run slower (issue
+#222) or faster (issue #221) than "Charge 75". Used by data/battery_charge_level.py; the losses
 are measured by data/consumption_data.py once a day.
 
 No Node-RED counterpart: "Bestem ladeeffekt" always charges at "Charge 75"
@@ -26,6 +26,19 @@ Rules:
 - Without a (recent) measurement of "Charge 50", a planned hour may run at it
   to measure it, when that costs at most LEARN_MAX_COST_KR.
 
+"Charge 100" (issue #221, Claus 2026-12-26) -- a big charge the cheap hours
+are too few for: on 2026-12-27 Claus's battery needed 70 kWh, and the hours
+after 06 cost twice the night's:
+- An hour runs at "Charge 100" when what it charges on top of "Charge 75"
+  replaces dearer planned hours, and that saves at least BOOST_MIN_SAVING_KR
+  over the night -- once used, for the rest of the night while it saves
+  anything. Most nights have hours enough and stay at "Charge 75".
+- Never in an hour a car charges in; the car's other hours don't matter.
+- Its loss is measured like the other levels'. Until then it is taken to
+  grow with the square of the power, which is more than Claus's 20 minutes
+  of "Charge 100" showed (1.31 against 1.14 kW), so it is never too cheap.
+- The main fuse still decides what the hour really runs at.
+
 Not counted: the house's own use in a charge hour (the grid covers it then)
 -- the hours it matters between cost within a few percent of each other.
 """
@@ -39,7 +52,8 @@ from statistics import median
 
 SLOW = 50
 FAST = 75
-_COMMANDS = {"charge_now_50": SLOW, "charge_now_75": FAST}
+BOOST = 100
+_COMMANDS = {"charge_now_50": SLOW, "charge_now_75": FAST, "charge_now_100": BOOST}
 _CHARGE_PREFIX = "charge_now_"
 
 # How far back the losses are measured: Recorder keeps its 5-minute
@@ -62,6 +76,8 @@ _FACTOR_RANGE = (1.0, 1.25)
 _RELEARN_AFTER = timedelta(days=90)
 
 MIN_SAVING_KR = 0.25
+# Issue #221 (Claus 2026-12-26): "Charge 100" only on the nights it matters.
+BOOST_MIN_SAVING_KR = 1.0
 RESERVE_HOURS = 1
 LEARN_MAX_COST_KR = 0.10
 # The same margin the charge hours are planned with -- for the reserve only.
@@ -164,6 +180,21 @@ def level_cost(losses: dict | None, level: int, max_charge_w: float | None) -> L
     return cost if _FACTOR_RANGE[0] <= cost.factor <= _FACTOR_RANGE[1] else None
 
 
+def boost_cost(losses: dict | None, max_charge_w: float | None) -> LevelCost | None:
+    """Issue #221: "Charge 100"'s cost -- measured, or estimated from
+    "Charge 75" with a loss that grows with the square of the power."""
+    measured = level_cost(losses, BOOST, max_charge_w)
+    if measured is not None:
+        return measured
+    fast = level_cost(losses, FAST, max_charge_w)
+    if fast is None:
+        return None
+    ratio = BOOST / FAST
+    battery_kwh = fast.battery_kwh * ratio
+    loss_kwh = (fast.grid_kwh - fast.battery_kwh) * ratio**2
+    return LevelCost(battery_kwh, battery_kwh + loss_kwh)
+
+
 def needs_learning(losses: dict | None, today: date) -> bool:
     """"Charge 50" was never measured, or long ago."""
     measured = (losses or {}).get(f"charge_{SLOW}")
@@ -245,6 +276,48 @@ def choose_level(
     level = levels.get(hour, 0)
     given = {0: 0.0, SLOW: slow.battery_kwh, FAST: fast.battery_kwh}[level]
     return level if _reserve_ok(hour, given, hours, need_kwh, fast.battery_kwh) else None
+
+
+def choose_boost(
+    hour: int,
+    planned: dict[int, float],
+    need_kwh: float,
+    fast: LevelCost | None,
+    boost: LevelCost | None,
+    car_shares: dict[int, float],
+    night_end_hour: int,
+    running: bool,
+) -> bool:
+    """Issue #221: whether this hour is to run at "Charge 100". planned: as
+    in choose_level(). car_shares: the hours a car charges in -> how much of
+    a "Charge 75" hour is left for the battery. running: "Charge 100" was
+    already chosen earlier tonight."""
+    if fast is None or boost is None or need_kwh <= 0 or hour not in planned or hour in car_shares:
+        return False
+    # As in choose_level(): a price of 0 or less isn't this rule's.
+    if min(planned.values()) <= 0:
+        return False
+    extra_kwh = boost.battery_kwh - fast.battery_kwh
+    if extra_kwh <= 0:
+        return False
+    extra_factor = (boost.grid_kwh - fast.grid_kwh) / extra_kwh
+    normal = [
+        (price * fast.factor, h, FAST, fast.battery_kwh * car_shares.get(h, 1.0))
+        for h, price in planned.items()
+    ]
+    extra = [
+        (price * extra_factor, h, BOOST, extra_kwh)
+        for h, price in planned.items()
+        if h < night_end_hour and h not in car_shares
+    ]
+    # What the planned hours can't charge costs at least the dearest of them.
+    dearest = max(planned.values()) * fast.factor
+    _, normal_cost, normal_missing = _fill(normal, need_kwh)
+    levels, cost, missing = _fill(normal + extra, need_kwh)
+    saving = normal_cost - cost + (normal_missing - missing) * dearest
+    if saving < (0.005 if running else BOOST_MIN_SAVING_KR):
+        return False
+    return levels.get(hour) == BOOST
 
 
 def may_learn(
