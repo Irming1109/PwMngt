@@ -388,6 +388,11 @@ _TENANTS_START_W = 500.0
 _TENANTS_START_SECONDS = 120
 _TENANTS_STOP_W = 150.0
 _TENANTS_STOP_SECONDS = 15 * 60
+# Issue #227 (Claus 2026-12-26): once the tenants' hours are over the hold
+# keeps running this long before it lets go -- battery_data's minimum SoC
+# for the new hour comes a few seconds later (21:00:00 released at 20 %,
+# 21:00:05 the limit was 27 %, the SoC: a new hold 10 minutes later).
+_TENANTS_END_WAIT_SECONDS = 60
 _TENANTS_FLOOR_HYSTERESIS = 2.0
 # Issue #213: the cover goes by the average of the main meter, the tenants
 # and the house over this long -- one run's interval. A load switching on
@@ -581,6 +586,9 @@ class BatteryHoldState:
     tenants_covering: bool = False
     tenants_high_start: float = 0.0
     tenants_low_start: float = 0.0
+    # Issue #227: since when the tenants' hours are over while the hold
+    # waits for the new hour's minimum SoC; 0 = not waiting.
+    tenants_end_start: float = 0.0
     # Issue #189: the last run's power came from the limit's feedback loop
     # -- otherwise the loop starts over from its start target. Not restored
     # (a restart starts it over too).
@@ -913,7 +921,8 @@ def _tenants_wanted(
     Updates the tenants' timers in st. With the hold already active
     (hold_min_soc), covering them is only a new remote power, no EEPROM
     write -- so it starts at once when the tenants use above
-    _TENANTS_START_W, instead of the hold letting go first and waiting
+    _TENANTS_STOP_W (issue #227: 400 W at 17:00 and 800 W five minutes later
+    still cost a release and a new start at _TENANTS_START_W), instead of the hold letting go first and waiting
     _MIN_SWITCH_SECONDS to start again (Claus 2026-12-11: the day hold let
     go at 17:00 and the tenants waited until 17:10, at two writes). The
     averages matter here too (issue #213): the two meters behind Tenants
@@ -948,7 +957,7 @@ def _tenants_wanted(
         quiet = st.tenants_low_start and now - st.tenants_low_start >= _TENANTS_STOP_SECONDS
         return not quiet, False
     busy = (
-        tenants_power >= _TENANTS_START_W
+        tenants_power >= _TENANTS_STOP_W
         if active
         else st.tenants_high_start and now - st.tenants_high_start >= _TENANTS_START_SECONDS
     )
@@ -986,6 +995,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         # mode too. The hold's own bookkeeping starts over afterwards.
         st.holding = False
         st.tenants_covering = False
+        st.tenants_end_start = 0.0
         st.discharge_start = 0.0
         st.waiting = False
         st.held_off_below = False
@@ -1057,6 +1067,7 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     if paused_status is not None:
         st.power_w = 0.0
         st.tenants_covering = False
+        st.tenants_end_start = 0.0
         st.last_switch = 0.0  # May hold at once when the other command ends.
         st.discharge_start = 0.0
         st.waiting = False
@@ -1124,7 +1135,9 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
     # Issue #187: the tenants behind the main meter, above the house's
     # floor. A car outranks them (the battery never covers a car).
     tenants_cover, tenants_paused = _tenants_wanted(st, inputs, soc, limit, active)
-    tenants_ending = st.tenants_covering and not tenants_cover
+    tenants_ending = (st.tenants_covering or bool(st.tenants_end_start)) and not tenants_cover
+    # Issue #227: set again below only while the hold waits.
+    tenants_end_start, st.tenants_end_start = st.tenants_end_start or now, 0.0
 
     if car_cover:
         if car_surplus and now - st.car_surplus_start >= _CAR_RELEASE_SECONDS:
@@ -1148,7 +1161,10 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         # Paused at the house's floor or the tenants are quiet: back to the
         # inverter's own control, which covers the house only. At or below
         # the limit the hold simply goes on holding (no EEPROM write).
-        if switch_ok:
+        if not inputs.tenants_cover and now - tenants_end_start < _TENANTS_END_WAIT_SECONDS:
+            # Issue #227: the hold covers the house alone meanwhile.
+            st.tenants_end_start = tenants_end_start
+        elif switch_ok:
             should_hold = False
         else:
             status = STATUS_WAITING_MIN_SWITCH_TIME
@@ -1313,6 +1329,7 @@ class PwMngtBatteryHoldStoredData(ExtraStoredData):
                 tenants_covering=bool(restored.get("tenants_covering", False)),
                 tenants_high_start=float(restored.get("tenants_high_start") or 0.0),
                 tenants_low_start=float(restored.get("tenants_low_start") or 0.0),
+                tenants_end_start=float(restored.get("tenants_end_start") or 0.0),
                 from_above=bool(restored.get("from_above", False)),
             )
         )
