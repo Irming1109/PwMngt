@@ -929,9 +929,8 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
             "km_per_kwh_from_car": bool(car and car.efficiency_entity),
             "daily_charge_limit": car.daily_limit if car else None,
             "intelligent": car.intelligent if car else False,
-            # Issue #198, for ordering "Full": the unit and end hour last used.
+            # Issue #198, for ordering "Full": the unit last used.
             "state_unit": car.state_unit if car else None,
-            "ready_by": car.ready_by if car else None,
             # The cars plugged in to the other chargers, and whether they
             # charge -- the card warns before taking one (Claus 2026-12-20).
             "elsewhere": get_car_sessions(self._entry.entry_id).elsewhere(self._entry, self._charger_id),

@@ -1071,7 +1071,7 @@
         },
         "ready_by": {
           "name": "Done by",
-          "description": "For Charge tonight: the hour (4-10) the charge should be done by. Not used with Full from midnight. Remembered on the car."
+          "description": "For Charge tonight: the hour (4-10 or 17) the charge should be done by. 6 when left out. Not used with Full from midnight."
         },
         "car_percent": {
           "name": "On the car now (%)",

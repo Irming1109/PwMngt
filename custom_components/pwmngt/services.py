@@ -8,7 +8,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
-from .const import CAR_READY_BY, CAR_READY_BY_MAX, CAR_READY_BY_MIN, CAR_TONIGHT_ORDER, DOMAIN
+from .const import CAR_READY_BY_HOURS, CAR_TONIGHT_ORDER, DOMAIN
 from .data.car_data import async_state_car, get_car_sessions
 from .data.charger_command import (
     WAY_CHEAPEST,
@@ -98,8 +98,8 @@ _CHARGE_CAR_SCHEMA = vol.Schema(
     {
         **_CAR_STATE_FIELDS,
         vol.Optional(ATTR_WAY): vol.In([WAY_CHEAPEST, WAY_MIDNIGHT]),
-        vol.Optional(ATTR_READY_BY): vol.All(
-            vol.Coerce(int), vol.Range(min=CAR_READY_BY_MIN, max=CAR_READY_BY_MAX)
+        vol.Optional(ATTR_READY_BY, default=DEFAULT_READY_BY): vol.All(
+            vol.Coerce(int), vol.In(CAR_READY_BY_HOURS)
         ),
         vol.Required(ATTR_CHARGER): vol.In(_CHARGER_IDS),
         vol.Optional(ATTR_KM): vol.All(
@@ -235,15 +235,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         async_state_car(hass, entry, charger, percent, km)
         return True
 
-    def _ready_by(entry, car, data: dict) -> int:
-        """Issue #198: the hour "Charge tonight" is to be done by -- the one
-        given, else the one last used for the car, where it is remembered."""
-        if car is None:
-            return data.get(ATTR_READY_BY, DEFAULT_READY_BY)
-        ready_by = data.get(ATTR_READY_BY, car.ready_by)
-        async_update_car(hass, entry, car.car_id, {CAR_READY_BY: ready_by})
-        return ready_by
-
     def _night_way(entry, charger: str, data: dict) -> tuple[str, int]:
         """Issue #198: how "Charge tonight" is charged, and the hour it is
         done by. Km always get the cheapest hours. For "Full", left out:
@@ -253,7 +244,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         sessions = get_car_sessions(entry.entry_id)
         car = sessions.current_car(entry, charger)
         if not data[ATTR_FULL]:
-            return WAY_CHEAPEST, _ready_by(entry, car, data)
+            return WAY_CHEAPEST, data[ATTR_READY_BY]
         given = ATTR_CAR_PERCENT in data or ATTR_CAR_KM in data
         way = data.get(ATTR_WAY)
         if way is None:
@@ -264,7 +255,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_guest_midnight_only")
         if not car.intelligent and not given and sessions.session(charger).stated_at is None:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_state_missing")
-        return way, _ready_by(entry, car, data)
+        return way, data[ATTR_READY_BY]
 
     async def _charge_car(call: ServiceCall) -> None:
         """Issue #194: order a car charge -- km or full, now or tonight."""

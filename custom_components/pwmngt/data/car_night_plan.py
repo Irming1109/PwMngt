@@ -12,8 +12,8 @@ Rules (Claus 2026-12-18 / 2026-12-19):
   counted, data/charger_data.py). "Full" needs the car's percent and
   battery size, plus the charging loss; without them it starts at midnight.
   The percent is the car's own, or stated by the user (data/car_data.py).
-- "Charge tonight" is to be done by the hour chosen (04-10); a car that
-  isn't goes on until it is. The daily charge always ends at 06.
+- "Charge tonight" is to be done by the hour chosen (04-10 or 17, 06 for
+  each new order); a car that isn't goes on until it is. The daily charge always ends at 06.
 - "Full" is ordered "From midnight" (without an end hour) or in the
   "Cheapest hours". A guest car has no battery size and only gets "Full"
   from midnight.

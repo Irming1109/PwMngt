@@ -1034,7 +1034,7 @@
         },
         "ready_by": {
           "name": "Færdig senest",
-          "description": "Til Lad i nat: den time (4-10), ladningen skal være færdig. Bruges ikke ved Fuld fra midnat. Huskes på bilen."
+          "description": "Til Lad i nat: den time (4-10 eller 17), ladningen skal være færdig. 6, når den udelades. Bruges ikke ved Fuld fra midnat."
         },
         "car_percent": {
           "name": "På bilen nu (%)",

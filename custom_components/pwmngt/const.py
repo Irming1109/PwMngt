@@ -686,11 +686,10 @@ CAR_AUTO_DETECT_KEYS: dict[str, dict[str, str]] = {
     },
 }
 # The dialog's choices for it: PwMngt finds them, or set by hand.
-# Issue #198, for a full charge at night: the hour it is to be done by, the
-# unit ("percent"/"km") the user states the car's battery in, whether the
-# car needs its charge in one period (it didn't wake after a pause), and the
-# km its own range shows per kWh, measured by a full charge.
-CAR_READY_BY = "ready_by"
+# Issue #198, for a full charge at night: the unit ("percent"/"km") the user
+# states the car's battery in, whether the car needs its charge in one period
+# (it didn't wake after a pause), and the km its own range shows per kWh,
+# measured by a full charge.
 CAR_STATE_UNIT = "state_unit"
 CAR_ONE_PERIOD = "one_period"
 CAR_RANGE_KM_PER_KWH = "range_km_per_kwh"
@@ -702,8 +701,9 @@ CAR_SKIP_NIGHT = "skip_night"
 CAR_DAILY_DONE_NIGHT = "daily_done_night"
 CAR_UNIT_PERCENT = "percent"
 CAR_UNIT_KM = "km"
-CAR_READY_BY_MIN = 4
-CAR_READY_BY_MAX = 10
+# The hours "Charge tonight" can be done by. 17 is for a car that stays at
+# home the next day -- before the dear tariff hours (Claus 2026-12-26).
+CAR_READY_BY_HOURS = (4, 5, 6, 7, 8, 9, 10, 17)
 CAR_PHASES_AUTO = "auto"
 CAR_PHASES_OPTIONS = [CAR_PHASES_AUTO, "1", "2", "3"]
 # "Daily charge limit": km, or one of these two.

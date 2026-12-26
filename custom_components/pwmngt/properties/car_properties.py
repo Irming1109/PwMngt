@@ -36,7 +36,6 @@ from ..const import (
     CAR_SKIP_NIGHT,
     CAR_TONIGHT_ORDER,
     CAR_DAILY_DONE_NIGHT,
-    CAR_READY_BY,
     CAR_REFRESH_ENTITY,
     CAR_SOC_ENTITY,
     CAR_STANDARD_CHARGERS,
@@ -49,6 +48,8 @@ from ..const import (
 # a kWh: the old charger setting's default.
 DEFAULT_KM_PER_KWH = 5.0
 DEFAULT_CHARGE_LIMIT = 100.0
+# "Charge tonight" is done by this hour unless another is chosen -- for that
+# order only, so a late hour isn't reused before a workday (Claus 2026-12-26).
 DEFAULT_READY_BY = 6
 
 # Issue #211: a car's efficiency is used between these (the dialog's own
@@ -93,7 +94,6 @@ class Car:
     data_updated_entity: str | None = None
     refresh_entity: str | None = None
     efficiency_entity: str | None = None
-    ready_by: int = DEFAULT_READY_BY
     state_unit: str = CAR_UNIT_PERCENT
     one_period: bool = False
     range_km_per_kwh: float | None = None
@@ -125,7 +125,6 @@ def car_from_subentry(subentry: ConfigSubentry) -> Car:
         data_updated_entity=data.get(CAR_DATA_UPDATED_ENTITY) or None,
         refresh_entity=data.get(CAR_REFRESH_ENTITY) or None,
         efficiency_entity=data.get(CAR_EFFICIENCY_ENTITY) or None,
-        ready_by=int(data.get(CAR_READY_BY) or DEFAULT_READY_BY),
         state_unit=data.get(CAR_STATE_UNIT) or CAR_UNIT_PERCENT,
         one_period=bool(data.get(CAR_ONE_PERIOD)),
         range_km_per_kwh=data.get(CAR_RANGE_KM_PER_KWH),

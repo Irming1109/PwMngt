@@ -6519,10 +6519,10 @@ const PWM_EV_SLIDER_STEP = 10;
 const PWM_EV_DEFAULT_KM = 50;
 const PWM_EV_QUICK_KM = [50, 100, 200];
 // "Charge tonight" (#198): charger_command.py's WAY_* and const.py's
-// CAR_READY_BY_MIN/MAX and CAR_UNIT_*, with services.py's largest values.
+// CAR_READY_BY_HOURS and CAR_UNIT_*, with services.py's largest values.
 const PWM_EV_WAY_CHEAPEST = "cheapest";
 const PWM_EV_WAY_MIDNIGHT = "midnight";
-const PWM_EV_READY_BY = [4, 5, 6, 7, 8, 9, 10];
+const PWM_EV_READY_BY = [4, 5, 6, 7, 8, 9, 10, 17];
 const PWM_EV_READY_BY_DEFAULT = 6;
 const PWM_EV_STATE_UNITS = {
   percent: { label: "%", max: 100, field: "car_percent" },
@@ -6710,7 +6710,7 @@ const PWM_EV_CARD_STYLE = `
   .grid button.active { border-color: var(--primary-color); }
   .grid.quick { grid-template-columns: repeat(4, 1fr); }
   .grid.ways { grid-template-columns: repeat(2, 1fr); }
-  .grid.hours { grid-template-columns: repeat(7, 1fr); }
+  .grid.hours { grid-template-columns: repeat(8, 1fr); }
   .grid.hours button { padding:10px 0; }
   .on-car { display:flex; gap:8px; margin-bottom:8px; }
   .on-car input { flex:1; min-width:0; box-sizing:border-box; padding:10px; font:inherit; font-size:1.1em; border-radius:8px;
@@ -7496,12 +7496,12 @@ class PwMEvCard extends HTMLElement {
 
   /** What "Charge tonight" starts from (#198): the order's own choices,
    * else -- for "Full" -- the cheapest hours for a car PwMngt reads itself and "From midnight" for
-   * any other, with the hour and unit last used for the car. */
+   * any other, done by 06, with the unit last used for the car. */
   _nightDefaults(order) {
     const ordered = order && order.full ? this._commandAttr("charge_tonight_way") : undefined;
     const way = ordered || (this._carAttr("intelligent") ? PWM_EV_WAY_CHEAPEST : PWM_EV_WAY_MIDNIGHT);
     const orderedHour = order ? this._commandAttr("charge_tonight_ready_by") : undefined;
-    const readyBy = Number(orderedHour || this._carAttr("ready_by")) || PWM_EV_READY_BY_DEFAULT;
+    const readyBy = Number(orderedHour) || PWM_EV_READY_BY_DEFAULT;
     return { way, readyBy, ...this._onCarDefaults() };
   }
 
@@ -7556,7 +7556,7 @@ class PwMEvCard extends HTMLElement {
     return row;
   }
 
-  /** "Done by": the hours 04-10, for km and for "Full" in the cheapest hours. */
+  /** "Done by": the hours to choose from, for km and for "Full" in the cheapest hours. */
   _readyBy(t) {
     const box = document.createElement("div");
     const hours = document.createElement("div");
