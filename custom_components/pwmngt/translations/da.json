@@ -749,6 +749,9 @@
           "charge_tonight_ready_by": {
             "name": "Lad i nat - færdig senest"
           },
+          "charge_tonight_waits_for_prices": {
+            "name": "Lad i nat venter på priser"
+          },
           "charge_tonight_from_midnight": {
             "name": "Hvorfor fra midnat",
             "state": {

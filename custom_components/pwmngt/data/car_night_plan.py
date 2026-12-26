@@ -771,6 +771,12 @@ class NightPlanner:
         return plan.periods if plan is not None and charger_id in self._followed else None
 
 
+    def waits_for_prices(self, charger_id: str) -> bool:
+        """For the card: the cheapest hours can't be chosen before the
+        night's prices are out."""
+        plan = self.plans.get(charger_id)
+        return plan is not None and plan.state == PLAN_WAITING
+
     def midnight_reason(self, charger_id: str) -> str | None:
         """For the card: why the night's charge doesn't get the cheapest
         hours -- None when it does, or the user chose midnight."""

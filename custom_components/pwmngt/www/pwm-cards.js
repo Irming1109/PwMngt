@@ -6257,6 +6257,7 @@ const PWM_EV_TEXTS = {
     carReadsNone: "No data from the car yet – without it, it charges from midnight.",
     carStated: (time) => `Entered by you: ${time}`,
     carStatedEstimated: (time) => `Worked out from what you entered at ${time} and what was charged since`,
+    waitsForPrices: "Ordered for tonight – the hours are chosen when tomorrow's prices are out (around 13:00)",
     fromMidnight: {
       no_car_data: "No data from the car – charges from midnight",
       car_not_readable: "What is on the car isn't known – charges from midnight",
@@ -6441,6 +6442,7 @@ const PWM_EV_TEXTS = {
     carReadsNone: "Ingen data fra bilen endnu – uden dem lades der fra midnat.",
     carStated: (time) => `Skrevet af dig: ${time}`,
     carStatedEstimated: (time) => `Beregnet ud fra det, du skrev ${time}, og det, der er ladet siden`,
+    waitsForPrices: "Bestilt til i nat – tiderne vælges, når morgendagens priser er klar (ca. kl. 13)",
     fromMidnight: {
       no_car_data: "Ingen data fra bilen – lader fra midnat",
       car_not_readable: "Bilens stand er ikke kendt – lader fra midnat",
@@ -7349,6 +7351,7 @@ class PwMEvCard extends HTMLElement {
     const waits = this._commandAttr("reason") === "ordered_tonight";
     const midnight = waits && t.fromMidnight[this._commandAttr("charge_tonight_from_midnight")];
     if (midnight) return midnight;
+    if (waits && this._commandAttr("charge_tonight_waits_for_prices") === true) return t.waitsForPrices;
     const text = { ordered_tonight: t.chargesTonight, waiting_for_cheap_hours: t.chargesAgain }[this._commandAttr("reason")];
     const periods = this._comingPeriods(t);
     return text && periods ? text(periods) : "";

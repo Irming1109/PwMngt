@@ -854,6 +854,9 @@
           "charge_tonight_ready_by": {
             "name": "Charge tonight done by"
           },
+          "charge_tonight_waits_for_prices": {
+            "name": "Charge tonight waits for prices"
+          },
           "charge_tonight_from_midnight": {
             "name": "Why from midnight",
             "state": {

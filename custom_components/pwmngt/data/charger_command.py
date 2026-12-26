@@ -2647,6 +2647,7 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             ),
             # Why the night's charge starts at midnight, when it wasn't chosen.
             "charge_tonight_from_midnight": self._controller.planner.midnight_reason(self._charger["id"]),
+            "charge_tonight_waits_for_prices": self._controller.planner.waits_for_prices(self._charger["id"]),
             "charge_tonight_periods": self._controller.planner.followed_periods(self._charger["id"]),
             "car_phases": control.car_phases,
             "car_full": control.car_full,
