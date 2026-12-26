@@ -1664,6 +1664,20 @@ class PwMngtBatteryChargeLevelController:
             current_pct=charge_level_pct(self._read_battery_command()),
             charge_settled=self._charge_settled(),
         )
+        unreadable = any(
+            load is None for load in (inputs.fuse_load_l1, inputs.fuse_load_l2, inputs.fuse_load_l3)
+        )
+        self._blocked_unreadable = unreadable
+        if (
+            unreadable
+            and self._in_startup_grace()
+            and currently_charging(self._read_battery_command())
+        ):
+            # Issue #162: as for a planned charge -- see _STARTUP_GRACE.
+            # Claus 2026-12-26: a "Charge now" was stopped for 82 s by a
+            # restart.
+            self._schedule_grace_end_run()
+            return
         result = calculate_manual_charge_level(inputs)
         if result is not None:
             # Issue #196: the cars' share of the fuse first.
@@ -1682,9 +1696,6 @@ class PwMngtBatteryChargeLevelController:
             self._balance_paused = True
         if result is None or result == self._read_battery_command():
             return
-        unreadable = any(
-            load is None for load in (inputs.fuse_load_l1, inputs.fuse_load_l2, inputs.fuse_load_l3)
-        )
         if not self._step_allowed(result, unreadable):
             return
         async_dispatcher_send(
