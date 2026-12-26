@@ -131,6 +131,13 @@ Day end at 16:55 (issue #2, Node-RED: inject "16:55" on the same tab):
 a "yes_today" still standing then goes back to "not_calculated" and a
 running grid charge is stopped -- see _handle_day_end().
 
+DIFF (issue #223, Claus 2026-12-26): a "yes_today" with charge hours left
+before 17:00 is never replaced by tomorrow's plan, whatever triggers it
+(day_hours_left()). Node-RED's hourly nudge does replace it from 14:00:
+on 2026-12-26 the charge planned for 14-16 was gone at 14:00:35. The night
+is planned when the target is reached, or at the first hourly nudge after
+the last charge hour -- once the charge itself has stopped.
+
 Deliberate differences from Node-RED (each marked "DIFF" below):
 - The "Udskyd ladning" (postpone) button (button.py's
   postpone_battery_charge, Old: button.pv_battery_udskyd) ported as a
@@ -1741,6 +1748,14 @@ def charge_hours_needed(target_pct: float, battery_size: float, battery_max_char
     return math.ceil((charge_kwh * 1000) / battery_max_charge * _CHARGETIME_SAFETY_MARGIN)
 
 
+def day_hours_left(status: str, attributes: dict[str, Any], now: Any) -> bool:
+    """Issue #223: today's own plan still has a charge hour to run (the
+    current one counts) before _DAY_END_HOUR."""
+    return status == _STATUS_YES_TODAY and any(
+        attributes.get(f"hour_{hour}") is True for hour in range(now.hour, _DAY_END_HOUR)
+    )
+
+
 def manual_night(
     status: str, attributes: dict[str, Any], now: Any, tomorrow_prices_out: bool
 ) -> str | None:
@@ -1749,13 +1764,14 @@ def manual_night(
     change: the night that is running (before _NIGHT_END_HOUR, while its
     plan stands or was set manually), else the coming one once tomorrow's
     prices are out -- not today's own "yes_today" before 14:00, which is
-    the day plan after the night (as #75)."""
+    the day plan after the night (as #75), nor while that plan still has
+    charge hours left (issue #223)."""
     today = now.date().isoformat()
     if now.hour < _NIGHT_END_HOUR and (
         status == _STATUS_YES_TODAY or attributes.get("manual_night") == today
     ):
         return today
-    if tomorrow_prices_out and (
+    if tomorrow_prices_out and not day_hours_left(status, attributes, now) and (
         status != _STATUS_YES_TODAY or (now.hour, now.minute) >= _PRICE_CHANGE_KEEP_TODAY_UNTIL
     ):
         return (now + timedelta(days=1)).date().isoformat()
@@ -3117,8 +3133,11 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         its target while status was "yes_today" (Node-RED: the "SOC >=
         target" gate, "Lader vi?"/"Intern" reset chain) -- tonight's grid
         charge is done, so go back to "not_calculated" for the next
-        scheduled recompute."""
+        scheduled recompute -- issue #223: in the afternoon right away, the
+        coming night waited for this plan."""
         self._finish_plan(target_reached=True)
+        if self._in_hourly_recheck_window():
+            self._schedule_recheck()
 
     def _finish_plan(self, target_reached: bool) -> None:
         """Back to "not_calculated", keeping how tonight's plan ended in
@@ -3144,9 +3163,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self) -> None:
-        if self._pending_hourly_recheck is not None:
-            self._pending_hourly_recheck()
-            self._pending_hourly_recheck = None
+        self._cancel_hourly_recheck()
         if self._pending_price_change is not None:
             self._pending_price_change()
             self._pending_price_change = None
@@ -3158,6 +3175,10 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         30 s delay happens before the status read, not before this
         trigger itself."""
         self._record_plan_end()
+        self._schedule_recheck()
+
+    def _schedule_recheck(self) -> None:
+        self._cancel_hourly_recheck()
         self._pending_hourly_recheck = event.async_call_later(
             self.hass,
             _HOURLY_RECHECK_FIRST_DELAY_SECONDS,
@@ -3180,7 +3201,20 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
     @callback
     def _handle_hourly_recheck_run(self, _now=None) -> None:
         self._pending_hourly_recheck = None
+        if self._attr_native_value == _STATUS_YES_TODAY and self._grid_charge_running():
+            # Issue #223: today's last charge hour just ended, or it is
+            # topping up/balancing -- data/battery_charge_level.py only stops
+            # the charge itself while the status is still "yes_today".
+            self._pending_hourly_recheck = event.async_call_later(
+                self.hass, _PRICE_CHANGE_RETRY_SECONDS, self._handle_hourly_recheck_after_first_delay
+            )
+            return
         self._run()
+
+    def _cancel_hourly_recheck(self) -> None:
+        if self._pending_hourly_recheck is not None:
+            self._pending_hourly_recheck()
+            self._pending_hourly_recheck = None
 
     def _in_hourly_recheck_window(self) -> bool:
         now = dt_util.now()
@@ -3329,6 +3363,14 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             # select.battery_mode (select.py) is "manual" -- the whole
             # charge/no-charge automation is switched off (Claus,
             # 2026-10-14). Leave the sensor exactly as it is.
+            return
+
+        if day_hours_left(
+            self._attr_native_value or _STATUS_NOT_CALCULATED,
+            self._attr_extra_state_attributes,
+            dt_util.now(),
+        ):
+            # Issue #223: today's own charge first -- see module docstring.
             return
 
         self._prune_manual()
