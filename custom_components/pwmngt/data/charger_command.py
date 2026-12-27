@@ -1192,6 +1192,12 @@ def unplug_order(control: ChargerControl) -> None:
     clear_wake(control)
 
 
+def tonight_kept(control: ChargerControl) -> bool:
+    """Issue #217: "Charge tonight" was kept when its car was unplugged, or
+    came with the car -- not placed at this charger since."""
+    return has_tonight_order(control) and not control.tonight_here
+
+
 def note_tonight_left(charger: ChargerInputs, control: ChargerControl) -> None:
     """Issue #217: how many km a started "Charge tonight" still needs."""
     mode = control.mode if control.mode in ORDER_MODES else control.fuse_paused_mode or control.offline_mode
@@ -2737,11 +2743,14 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             "charge_now_full": control.now_full,
             "charge_tonight_km": control.tonight_km,
             "charge_tonight_full": control.tonight_full,
-            # Issue #217: the car an order waits for while it is away, and
-            # the orders waiting for cars no charger shows.
+            # Issue #217: the car an order waits for while it is away,
+            # whether it was kept when that car was unplugged -- not just
+            # placed with no car there (Claus 2026-12-27) -- and the orders
+            # waiting for cars no charger shows.
             "charge_tonight_car": (
                 car.name if car is not None and has_tonight_order(control) and data.state == STATE_NO_CAR else None
             ),
+            "charge_tonight_kept": tonight_kept(control),
             "waiting_orders": waiting_orders(self._controller.entry),
             # Issue #198, for the card: when the night's charge runs.
             "charge_tonight_way": control.tonight_way if control.tonight_full else None,

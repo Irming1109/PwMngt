@@ -6220,6 +6220,7 @@ const PWM_EV_TEXTS = {
     solar: "Solar charging",
     pausedUntil: (time) => `Paused until ${time}`,
     chargesTonight: (periods) => `Charges tonight ${periods}`,
+    tonightFor: (car) => `For ${car}, when it is plugged in.`,
     tonightKept: (car) => `Charge tonight is kept for ${car} until it is plugged in.`,
     tonightWaits: (car, amount) => `${car}: ${amount} tonight, when it is plugged in`,
     cancelLower: "cancel",
@@ -6418,6 +6419,7 @@ const PWM_EV_TEXTS = {
     solar: "Solladning",
     pausedUntil: (time) => `Pause til ${time}`,
     chargesTonight: (periods) => `Lader i nat kl. ${periods}`,
+    tonightFor: (car) => `Gælder ${car}, når den sættes til.`,
     tonightKept: (car) => `"Lad i nat" gemmes til ${car}, til den sættes til.`,
     tonightWaits: (car, amount) => `${car}: ${amount} i nat, når den sættes til`,
     cancelLower: "annuller",
@@ -7538,12 +7540,16 @@ class PwMEvCard extends HTMLElement {
   }
 
   /** Issue #217: "Charge tonight" belongs to the car. A line for the one
-   * kept for this charger's car while it is away, and one for each order
+   * at this charger while its car is away -- kept since the car was
+   * unplugged, or just placed for the one that comes -- and one for each order
    * that waits for a car no charger shows. */
   _waitingOrders(t) {
     const lines = [];
     const away = this._commandAttr("charge_tonight_car");
-    if (away) lines.push(this._div("daily-note", t.tonightKept(away)));
+    if (away) {
+      const kept = this._commandAttr("charge_tonight_kept");
+      lines.push(this._div("daily-note", kept ? t.tonightKept(away) : t.tonightFor(away)));
+    }
     for (const order of this._commandAttr("waiting_orders") || []) {
       const text = t.tonightWaits(order.car, order.full ? t.fullLower : t.km(order.km));
       const line = this._div("daily-note", `${text} · ${t.cancelLower}`);
