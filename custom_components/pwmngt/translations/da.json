@@ -896,6 +896,10 @@
     }
   },
   "issues": {
+    "phone_test": {
+      "title": "Testbesked fra PwMngt",
+      "description": "Det er denne telefon, der hedder \"{phone}\" på listen."
+    },
     "missing_solcast_solar": {
       "title": "Solcast PV Forecast er ikke installeret",
       "description": "PwMngt's felter \"PV-prognose i dag\" og \"PV-prognose i morgen\" (Indstillinger -> Solar PV Plant) skal bruge en solprognose-sensor for hele anlægget (kWh), som normalt kommer fra integrationen **Solcast PV Forecast**. Uden den er der intet at vælge i de to påkrævede felter, og Solar PV Plant-wizarden kan ikke gennemføres.\n\nInstallér og opsæt Solcast PV Forecast (via HACS, eller søg direkte efter den under Indstillinger -> Enheder & tjenester -> Tilføj integration), og gå så tilbage til PwMngt's indstillinger for at vælge prognose-sensoren. Advarslen forsvinder af sig selv, når Solcast PV Forecast er installeret."
@@ -1073,6 +1077,20 @@
         "car_km": {
           "name": "På bilen nu (km)",
           "description": "De km, bilen viser, i stedet for procent."
+        }
+      }
+    },
+    "get_message_phones": {
+      "name": "Hent telefoner til beskeder",
+      "description": "Viser telefonerne med Home Assistant-appen: navn, model, bruger, og hvornår de sidst sendte nye data."
+    },
+    "test_message_phone": {
+      "name": "Send en testbesked",
+      "description": "Sender en testbesked til én telefon, så du kan se, hvilken det er.",
+      "fields": {
+        "phone": {
+          "name": "Telefon",
+          "description": "Telefonens notify-handling, fx mobile_app_min_telefon."
         }
       }
     },

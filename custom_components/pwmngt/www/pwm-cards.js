@@ -6298,6 +6298,15 @@ const PWM_EV_TEXTS = {
     phonesSave: "Save",
     phonesNo: "No thanks",
     phonesNone: "No phone with the Home Assistant app was found.",
+    phonesHint: "Not sure which one it is? Press \"Send test\" and see which phone gets the message.",
+    phonesLoading: "Finding your phones …",
+    phonesTest: "Send test",
+    phonesTesting: "Sending …",
+    phonesTested: "Sent",
+    phonesOwn: "you",
+    phonesSeen: (when) => `last seen ${when}`,
+    phonesNotSeen: "no new data for 10 days",
+    phonesOlder: (count) => `Show older devices (${count})`,
     carMissing: "No car created",
     carMissingNote: "Until then the charger charges on sun and when you order it, but there is no daily charge.",
     carCreate: "Create car",
@@ -6496,6 +6505,15 @@ const PWM_EV_TEXTS = {
     phonesSave: "Gem",
     phonesNo: "Nej tak",
     phonesNone: "Der er ikke fundet en telefon med Home Assistant-appen.",
+    phonesHint: "Er du i tvivl om, hvilken det er? Tryk \"Send test\", og se, hvilken telefon der får beskeden.",
+    phonesLoading: "Finder dine telefoner …",
+    phonesTest: "Send test",
+    phonesTesting: "Sender …",
+    phonesTested: "Sendt",
+    phonesOwn: "dig",
+    phonesSeen: (when) => `sidst set ${when}`,
+    phonesNotSeen: "ingen nye data i 10 dage",
+    phonesOlder: (count) => `Vis ældre enheder (${count})`,
     carMissing: "Ingen bil oprettet",
     carMissingNote: "Indtil da lader laderen på sol, og når du bestiller, men der er ingen daglig opladning.",
     carCreate: "Opret bil",
@@ -6726,6 +6744,12 @@ const PWM_EV_CARD_STYLE = `
   .alert .panel-title { margin:0 0 4px; }
   .phones .list { display:flex; flex-direction:column; gap:6px; margin:8px 0; }
   .phones .list button { padding:10px; text-align:left; }
+  .phones .phone { display:flex; gap:6px; }
+  .phones .phone .pick { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .phones .phone .test { flex:none; text-align:center; font-size:.85em; color: var(--primary-color); }
+  .phones .phone .test:disabled { color: var(--secondary-text-color); cursor:default; }
+  .phones .sub { font-size:.8em; color: var(--secondary-text-color); }
+  .phones .list button.older { text-align:center; color: var(--primary-color); }
   .phones .list button.active { border-color: var(--primary-color);
            background: color-mix(in srgb, var(--primary-color) 12%, var(--secondary-background-color)); }
   .km { margin-top:12px; }
@@ -7114,27 +7138,109 @@ class PwMEvCard extends HTMLElement {
     } else if (this._panel !== "phones") {
       buttons.append(this._button(t.phonesPick, () => {
         this._pickedPhones = [];
+        this._phoneTests = {};
+        this._olderPhones = false;
+        this._loadPhones(phones);
         this._toggle("phones");
       }, "primary"), no);
+    } else if (!this._phoneList) {
+      panel.appendChild(this._div("daily-note", t.phonesLoading));
+      buttons.append(this._button(t.close, () => this._close()));
     } else {
       const list = document.createElement("div");
       list.className = "list";
       const send = this._button(t.phonesSave, () => save(this._pickedPhones), "primary");
       send.disabled = this._pickedPhones.length === 0;
-      for (const [action, name] of Object.entries(phones)) {
-        const button = this._button(name, () => {
-          const on = !this._pickedPhones.includes(action);
-          this._pickedPhones = on ? [...this._pickedPhones, action] : this._pickedPhones.filter((a) => a !== action);
-          button.classList.toggle("active", on);
-          send.disabled = this._pickedPhones.length === 0;
-        }, this._pickedPhones.includes(action) ? "active" : "");
-        list.appendChild(button);
+      // Nothing in use found: then there is nothing to hide the rest behind.
+      const old = this._phoneList.filter((phone) => phone.old && !this._pickedPhones.includes(phone.action));
+      const hide = !this._olderPhones && old.length > 0 && old.length < this._phoneList.length;
+      for (const phone of this._phoneList) {
+        if (hide && old.includes(phone)) continue;
+        list.appendChild(this._phoneRow(t, phone, () => (send.disabled = this._pickedPhones.length === 0)));
       }
+      if (hide) {
+        list.appendChild(this._button(t.phonesOlder(old.length), () => {
+          this._olderPhones = true;
+          this._redraw();
+        }, "older"));
+      }
+      panel.appendChild(this._div("daily-note", t.phonesHint));
       panel.appendChild(list);
       buttons.append(send, this._button(t.close, () => this._close()));
     }
     panel.appendChild(buttons);
     return panel;
+  }
+
+  /** Issue #231: a phone with what tells it apart, and a test message to it. */
+  _phoneRow(t, phone, onPick) {
+    const text = document.createElement("div");
+    const seen = phone.last_seen ? t.phonesSeen(this._seenAt(phone.last_seen)) : phone.old ? t.phonesNotSeen : "";
+    const details = [phone.model, phone.own ? t.phonesOwn : phone.user, seen].filter(Boolean).join(" · ");
+    text.append(this._div("", phone.name), this._div("sub", details));
+    const pick = this._button(text, () => {
+      const on = !this._pickedPhones.includes(phone.action);
+      this._pickedPhones = on
+        ? [...this._pickedPhones, phone.action]
+        : this._pickedPhones.filter((action) => action !== phone.action);
+      pick.classList.toggle("active", on);
+      pick.setAttribute("aria-pressed", String(on));
+      onPick();
+    }, `pick${this._pickedPhones.includes(phone.action) ? " active" : ""}`);
+    pick.setAttribute("aria-pressed", String(this._pickedPhones.includes(phone.action)));
+    const sent = this._phoneTests[phone.action];
+    const label = { sending: t.phonesTesting, sent: t.phonesTested }[sent] || t.phonesTest;
+    const test = this._button(label, () => this._testPhone(phone.action), "test");
+    test.setAttribute("aria-label", `${label}: ${phone.name}`);
+    test.disabled = sent === "sending";
+    const row = document.createElement("div");
+    row.className = "phone";
+    row.append(pick, test);
+    return row;
+  }
+
+  /** "today 22:25" within a day of now, otherwise the date. */
+  _seenAt(iso) {
+    const language = pwmLanguage(this._hass);
+    const then = new Date(iso);
+    const midnight = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    const days = Math.round((midnight(new Date()) - midnight(then)) / 86400000);
+    if (days > 1) return then.toLocaleDateString(language, { day: "numeric", month: "short" });
+    const day = new Intl.RelativeTimeFormat(language, { numeric: "auto" }).format(-days, "day");
+    return `${day} ${this._time(iso)}`;
+  }
+
+  /** Only when the list is opened: it is read from Recorder. The names
+   * alone if that fails -- picking and testing still work. */
+  _loadPhones(names) {
+    this._phoneList = null;
+    Promise.resolve(this._hass.callWS({
+      type: "call_service", domain: PWM_DOMAIN, service: "get_message_phones", service_data: {}, return_response: true,
+    }))
+      .then((result) => result.response.phones)
+      .catch(() => Object.entries(names).map(([action, name]) => ({ action, name })))
+      .then((list) => {
+        this._phoneList = list;
+        this._redraw();
+      });
+  }
+
+  _testPhone(phone) {
+    this._error = undefined;
+    this._phoneTests[phone] = "sending";
+    this._redraw();
+    Promise.resolve(this._hass.callService(PWM_DOMAIN, "test_message_phone", { phone }))
+      .then(() => (this._phoneTests[phone] = "sent"))
+      .catch((err) => {
+        delete this._phoneTests[phone];
+        this._error = (err && err.message) || String(err);
+      })
+      .finally(() => this._redraw());
+  }
+
+  _redraw() {
+    this._signature = undefined;
+    this._update();
   }
 
   _div(className, text) {

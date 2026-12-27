@@ -408,6 +408,10 @@
     }
   },
   "issues": {
+    "phone_test": {
+      "title": "Test message from PwMngt",
+      "description": "This is the phone called \"{phone}\" on the list."
+    },
     "missing_solcast_solar": {
       "title": "Solcast PV Forecast is not installed",
       "description": "PwMngt's \"PV forecast today\" and \"PV forecast tomorrow\" fields (Options -> Solar PV Plant) expect a whole-plant solar forecast sensor (kWh), which normally comes from the **Solcast PV Forecast** integration. Without it there's nothing to pick for those two required fields, and the Solar PV Plant wizard can't be completed.\n\nInstall and set up Solcast PV Forecast (via HACS, or search for it directly in Settings -> Devices & services -> Add integration), then revisit PwMngt's options to pick its forecast sensor. This warning clears itself automatically once Solcast PV Forecast is installed."
@@ -1110,6 +1114,20 @@
         "car_km": {
           "name": "On the car now (km)",
           "description": "The km the car shows, instead of percent."
+        }
+      }
+    },
+    "get_message_phones": {
+      "name": "Get phones for messages",
+      "description": "Lists the phones with the Home Assistant app: name, model, user and when they last sent new data."
+    },
+    "test_message_phone": {
+      "name": "Send a test message",
+      "description": "Sends a test message to one phone, so you can see which one it is.",
+      "fields": {
+        "phone": {
+          "name": "Phone",
+          "description": "The phone's notify action, e.g. mobile_app_my_phone."
         }
       }
     },

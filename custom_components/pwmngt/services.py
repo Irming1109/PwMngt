@@ -2,7 +2,7 @@ import logging
 
 import voluptuous as vol
 
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -24,7 +24,7 @@ from .data.battery_charge_decision import (
     manual_night,
     signal_manual_charge_target,
 )
-from .helpers.phone_helper import phones
+from .helpers.phone_helper import async_message_text, async_phone_list, async_send_message, phones
 from .properties import charger_properties, pv_properties
 from .properties.car_properties import DEFAULT_READY_BY, async_update_car
 from .select import signal_start_manual_charge
@@ -90,6 +90,11 @@ SERVICE_SET_CAR_STATE = "set_car_state"
 SERVICE_SET_MESSAGE_PHONES = "set_message_phones"
 ATTR_PHONES = "phones"
 _SET_MESSAGE_PHONES_SCHEMA = vol.Schema({vol.Required(ATTR_PHONES): vol.All(cv.ensure_list, [cv.string])})
+# Issue #231: what tells the phones apart, and a test message to one.
+SERVICE_GET_MESSAGE_PHONES = "get_message_phones"
+SERVICE_TEST_MESSAGE_PHONE = "test_message_phone"
+ATTR_PHONE = "phone"
+_TEST_MESSAGE_PHONE_SCHEMA = vol.Schema({vol.Required(ATTR_PHONE): cv.string})
 ATTR_WAY = "way"
 ATTR_READY_BY = "ready_by"
 ATTR_CAR_PERCENT = "car_percent"
@@ -306,10 +311,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 hass, signal_car_charge(entry.entry_id), charger, call.data[ATTR_WHEN], None, False, True
             )
 
-    async def _set_message_phones(call: ServiceCall) -> None:
-        """Issue #229: also from the charger card."""
+    def _known_phones(actions: list[str]) -> list[str]:
         known = phones(hass)
-        picked = [phone.removeprefix("notify.") for phone in call.data[ATTR_PHONES]]
+        picked = [phone.removeprefix("notify.") for phone in actions]
         for phone in picked:
             if phone not in known:
                 raise ServiceValidationError(
@@ -317,12 +321,37 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     translation_key="phone_unknown",
                     translation_placeholders={"phone": phone},
                 )
+        return picked
+
+    async def _get_message_phones(call: ServiceCall) -> ServiceResponse:
+        """Issue #231: for the charger card, when its list is opened."""
+        return {"phones": await async_phone_list(hass, call.context.user_id)}
+
+    async def _test_message_phone(call: ServiceCall) -> None:
+        """Issue #231: shows which phone it is, and that messages work."""
+        (phone,) = _known_phones([call.data[ATTR_PHONE]])
+        title, message = await async_message_text(hass, "phone_test", {"phone": phones(hass)[phone]})
+        await async_send_message(hass, phone, title, message, "phone_test")
+
+    async def _set_message_phones(call: ServiceCall) -> None:
+        """Issue #229: also from the charger card."""
+        picked = _known_phones(call.data[ATTR_PHONES])
         for entry in hass.config_entries.async_loaded_entries(DOMAIN):
             hass.config_entries.async_update_entry(entry, options={**entry.options, CONF_NOTIFY_TARGETS: picked})
             async_dispatcher_send(hass, signal_charger_setting(entry.entry_id))
 
     hass.services.async_register(
         DOMAIN, SERVICE_SET_MESSAGE_PHONES, _set_message_phones, schema=_SET_MESSAGE_PHONES_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_MESSAGE_PHONES,
+        _get_message_phones,
+        schema=vol.Schema({}),
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_TEST_MESSAGE_PHONE, _test_message_phone, schema=_TEST_MESSAGE_PHONE_SCHEMA
     )
     hass.services.async_register(
         DOMAIN, SERVICE_CHARGE_CAR, _charge_car, schema=_CHARGE_CAR_SCHEMA

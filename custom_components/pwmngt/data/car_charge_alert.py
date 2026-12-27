@@ -37,7 +37,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.translation import async_get_translations
 
 from ..const import CAR_GUEST, DOMAIN
-from ..helpers.phone_helper import picked_phones
+from ..helpers.phone_helper import async_message_text, async_send_message, picked_phones
 from ..properties.car_properties import Car
 from .car_data import CHARGE_EFFICIENCY, CarState
 from .car_night_plan import NightPlan, remaining_kwh
@@ -208,39 +208,22 @@ class CarChargeAlerts:
             # The car charged again or was unplugged meanwhile.
             ir.async_delete_issue(self._hass, DOMAIN, _issue_id(charger_id))
         if push:
-            await self._async_push(charger_id, alert["key"], placeholders, language)
+            await self._async_push(charger_id, alert["key"], placeholders)
 
     async def _async_guest_name(self, language: str) -> str:
         texts = await async_get_translations(self._hass, language, "entity", [DOMAIN])
         return texts.get(f"component.{DOMAIN}.entity.select.car.state.{CAR_GUEST}", CAR_GUEST)
 
-    async def _async_push(self, charger_id: str, key: str, placeholders: dict[str, str], language: str) -> None:
+    async def _async_push(self, charger_id: str, key: str, placeholders: dict[str, str]) -> None:
         targets = picked_phones(self._entry)
         if not targets:
             return
-        texts = await async_get_translations(self._hass, language, "issues", [DOMAIN])
-        prefix = f"component.{DOMAIN}.issues.{key}"
-        title = texts.get(f"{prefix}.title", "PwMngt")
-        message = texts.get(f"{prefix}.description", key)
-        for name, value in placeholders.items():
-            title = title.replace(f"{{{name}}}", value)
-            message = message.replace(f"{{{name}}}", value)
+        title, message = await async_message_text(self._hass, key, placeholders)
         for target in targets:
             if not self._hass.services.has_service("notify", target):
                 LOGGER.warning("Phone notify.%s picked for messages doesn't exist", target)
                 continue
             try:
-                await self._hass.services.async_call(
-                    "notify",
-                    target,
-                    {
-                        "title": title,
-                        "message": message,
-                        # ttl and priority: Android delivers it at once on a
-                        # sleeping phone. The tag replaces an older message.
-                        "data": {"tag": f"{DOMAIN}_{_issue_id(charger_id)}", "ttl": 0, "priority": "high"},
-                    },
-                    blocking=True,
-                )
+                await async_send_message(self._hass, target, title, message, _issue_id(charger_id))
             except Exception:  # noqa: BLE001 -- the other phones still get it
                 LOGGER.exception("Message to notify.%s failed", target)

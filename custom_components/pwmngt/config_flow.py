@@ -18,7 +18,7 @@ from .data.inverter_derived_data import derivable_entity_map_keys
 from .devices import CHARGERS
 from .helpers.charger_options_helper import charger_option
 from .helpers.entity_registry_helper import entity_platform, find_entity_by_name
-from .helpers.phone_helper import phones, picked_phones
+from .helpers.phone_helper import async_phone_list, picked_phones
 from .select import PwM_EV_CONFIG_SELECTS, PwM_PV_CONFIG_SELECTS
 from .const import (
     DOMAIN,
@@ -568,10 +568,14 @@ async def _kostal_schedule_note(hass, inverter_type: str) -> str:
     return f'\n\n<ha-alert alert-type="warning">\n\n{text}\n\n</ha-alert>'
 
 
-def _phone_options(hass: HomeAssistant, picked: list[str]) -> list[selector.SelectOptionDict]:
-    """Issue #229: the phones to pick. A picked phone that is gone is still
-    listed, or the form couldn't be submitted."""
-    options = {**{action: action for action in picked}, **phones(hass)}
+async def _async_phone_options(hass: HomeAssistant, picked: list[str]) -> list[selector.SelectOptionDict]:
+    """Issue #229: the phones to pick, the ones in use first (#231). A picked
+    phone that is gone is still listed, or the form couldn't be submitted."""
+    options = {
+        phone["action"]: " · ".join(filter(None, (phone["name"], phone["model"], phone["user"])))
+        for phone in await async_phone_list(hass)
+    }
+    options.update({action: action for action in picked if action not in options})
     return [selector.SelectOptionDict(value=action, label=name) for action, name in options.items()]
 
 
@@ -1380,7 +1384,7 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
         )
         schema_dict[vol.Optional(CONF_NOTIFY_TARGETS)] = selector.SelectSelector(
             selector.SelectSelectorConfig(
-                options=_phone_options(self.hass, targets),
+                options=await _async_phone_options(self.hass, targets),
                 multiple=True,
                 mode=selector.SelectSelectorMode.DROPDOWN,
             )

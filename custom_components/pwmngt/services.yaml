@@ -165,6 +165,13 @@ reset_car_charge:
       selector:
         text:
 
+get_message_phones:
+test_message_phone:
+  fields:
+    phone:
+      required: true
+      selector:
+        text:
 set_message_phones:
   fields:
     phones:
