@@ -283,7 +283,11 @@
           "charger1_type": "Lader 1 type",
           "charger1_device": "Lader 1 enhed",
           "charger2_type": "Lader 2 type",
-          "charger2_device": "Lader 2 enhed"
+          "charger2_device": "Lader 2 enhed",
+          "notify_targets": "Telefoner, der får besked"
+        },
+        "data_description": {
+          "notify_targets": "Får en besked, når en bil ikke tager imod strøm om natten eller stopper, før den er færdig. Bruger Home Assistant-appen. Lad feltet stå tomt for ingen beskeder – fejlen vises stadig under Reparationer."
         }
       },
       "ev_charging_consumption": {
@@ -963,6 +967,14 @@
     "charger_not_following": {
       "title": "{charger} følger ikke ladekommandoen",
       "description": "PwMngt's Charger control har sendt \"{command}\" til {charger} 3 gange, men laderens egne entities viser det ikke -- eller skrivningerne fejlede.\n\nTjek laderen og dens integration (forbindelse, Easee's cloud og dens grænse for API-kald, Wallbox-portalen), og om noget andet (Node-RED, laderens app, en anden automation) styrer laderen. Advarslen forsvinder af sig selv, når laderen følger igen."
+    },
+    "car_not_starting": {
+      "title": "{car} lader ikke",
+      "description": "{charger} har prøvet 3 gange, men bilen tager ikke imod strøm. Der mangler ca. {kwh} kWh. Tjek stikket, og om bilen har en ladetimer eller viser en fejl."
+    },
+    "car_stopped_early": {
+      "title": "{car} stoppede med at lade for tidligt",
+      "description": "Bilen stoppede selv på {charger}, og der mangler stadig ca. {kwh} kWh. Tjek stikket, og om bilen har sin egen ladegrænse eller viser en fejl."
     }
   },
   "services": {
@@ -1064,6 +1076,16 @@
         }
       }
     },
+    "set_message_phones": {
+      "name": "Vælg telefoner til beskeder",
+      "description": "Vælger de telefoner, der får besked, når en bil ikke lader som planlagt.",
+      "fields": {
+        "phones": {
+          "name": "Telefoner",
+          "description": "Telefonernes notify-handlinger, fx mobile_app_min_telefon. Tom: ingen beskeder."
+        }
+      }
+    },
     "reset_car_charge": {
       "name": "Nulstil billadning",
       "description": "Sletter en bestilt ladning – en ladning i gang for den stopper.",
@@ -1153,6 +1175,9 @@
     },
     "car_state_not_used": {
       "message": "Denne bils stand skrives ikke i hånden: PwMngt læser den selv, eller det er en gæstebil."
+    },
+    "phone_unknown": {
+      "message": "Telefonen \"{phone}\" findes ikke i Home Assistant."
     },
     "charger_not_installed": {
       "message": "{charger} er ikke sat op i PwMngt-guiden."

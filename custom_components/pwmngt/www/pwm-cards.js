@@ -6285,6 +6285,18 @@ const PWM_EV_TEXTS = {
     dailyNone: (none) => `Daily charge: ${none}`,
     noneLower: "none",
     monitoredOnly: "The charger is only monitored – PwMngt cannot control it",
+    // Issue #229: the car didn't charge as planned, and who is told.
+    alertTitles: {
+      car_not_starting: (car) => `${car} doesn't charge`,
+      car_stopped_early: (car) => `${car} stopped charging early`,
+    },
+    alertText: (kwh, time) => `About ${kwh} kWh was missing at ${time}. Check the plug, and the car's charge timer, charge limit and any fault.`,
+    phonesTitle: "Get a message on your phone?",
+    phonesNote: "PwMngt can tell you when a car doesn't charge as planned at night. It can be changed later in PwMngt's settings under EV Charging.",
+    phonesPick: "Pick phone",
+    phonesSave: "Save",
+    phonesNo: "No thanks",
+    phonesNone: "No phone with the Home Assistant app was found.",
     carMissing: "No car created",
     carMissingNote: "Until then the charger charges on sun and when you order it, but there is no daily charge.",
     carCreate: "Create car",
@@ -6470,6 +6482,18 @@ const PWM_EV_TEXTS = {
     dailyNone: (none) => `Daglig opladning: ${none}`,
     noneLower: "ingen",
     monitoredOnly: "Laderen overvåges kun – PwMngt kan ikke styre den",
+    // Issue #229: the car didn't charge as planned, and who is told.
+    alertTitles: {
+      car_not_starting: (car) => `${car} lader ikke`,
+      car_stopped_early: (car) => `${car} stoppede med at lade for tidligt`,
+    },
+    alertText: (kwh, time) => `Der manglede ca. ${kwh} kWh kl. ${time}. Tjek stikket og bilens ladetimer, ladegrænse og eventuelle fejl.`,
+    phonesTitle: "Vil du have besked på telefonen?",
+    phonesNote: "PwMngt kan give besked, når en bil ikke lader som planlagt om natten. Det kan altid ændres i PwMngt's indstillinger under EV-ladning.",
+    phonesPick: "Vælg telefon",
+    phonesSave: "Gem",
+    phonesNo: "Nej tak",
+    phonesNone: "Der er ikke fundet en telefon med Home Assistant-appen.",
     carMissing: "Ingen bil oprettet",
     carMissingNote: "Indtil da lader laderen på sol, og når du bestiller, men der er ingen daglig opladning.",
     carCreate: "Opret bil",
@@ -6694,6 +6718,14 @@ const PWM_EV_CARD_STYLE = `
   .car.missing .panel-title { margin:0 0 4px; }
   .car.missing button { display:block; width:100%; text-align:center; margin-top:10px; padding:10px; font-weight:500;
                  background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
+  .alert { margin-top:10px; padding:12px; border-radius:8px; text-align:center;
+           border:1px solid var(--pwm-ev-warn, var(--error-color, #e53935));
+           background: color-mix(in srgb, var(--pwm-ev-warn, var(--error-color, #e53935)) 12%, transparent); }
+  .alert .panel-title { margin:0 0 4px; }
+  .phones .list { display:flex; flex-direction:column; gap:6px; margin:8px 0; }
+  .phones .list button { padding:10px; text-align:left; }
+  .phones .list button.active { border-color: var(--primary-color);
+           background: color-mix(in srgb, var(--primary-color) 12%, var(--secondary-background-color)); }
   .km { margin-top:12px; }
   .km-label { display:flex; justify-content:space-between; gap:8px; font-size:.9em; margin-bottom:4px; }
   .km-bar { height:10px; border-radius:5px; background: var(--divider-color); overflow:hidden; }
@@ -6776,7 +6808,7 @@ class PwMEvCard extends HTMLElement {
         <div class="header"><span class="title"></span><div class="pwm-hs"></div></div>
         <div class="content"></div>
       </ha-card>`;
-    // Which panel is open ("now" | "tonight" | "defer" | "car" | "onCar") and the slider's value.
+    // Which panel is open ("now" | "tonight" | "defer" | "car" | "onCar" | "phones") and the slider's value.
     this._panel = null;
     this._value = PWM_EV_DEFAULT_KM;
   }
@@ -7018,6 +7050,8 @@ class PwMEvCard extends HTMLElement {
     // A full car has nothing to tell -- unless a charge is ordered.
     const quiet = this._carFull() && !this._order("now") && !this._order("tonight");
     if (reason && !quiet && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
+    const alert = this._alertBox(t);
+    if (alert) content.appendChild(alert);
     const car = this._carBox(t);
     if (car) content.appendChild(car);
     const km = this._kmBar(t);
@@ -7041,8 +7075,64 @@ class PwMEvCard extends HTMLElement {
     if (daily) content.appendChild(daily);
     const onCar = this._onCarPanel(t);
     if (onCar) content.appendChild(onCar);
+    const phones = this._phonesPanel(t);
+    if (phones) content.appendChild(phones);
     if (this._error) content.appendChild(this._div("pwm-warning", t.failed(this._error)));
     content.appendChild(this._links(t));
+  }
+
+  /** Issue #229: the car didn't charge as planned (data/car_charge_alert.py)
+   * -- shown until it charges again or is unplugged. */
+  _alertBox(t) {
+    const alert = this._commandAttr("charge_alert");
+    const title = alert && t.alertTitles[alert.key];
+    if (!title) return null;
+    const kwh = Number(alert.kwh).toLocaleString(pwmLanguage(this._hass), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const box = document.createElement("div");
+    box.className = "alert";
+    box.append(this._div("panel-title", title(alert.car_name || t.carGuest)), this._div("", t.alertText(kwh, this._time(alert.at))));
+    return box;
+  }
+
+  /** Issue #229: pick the phones that are told -- offered until the user has
+   * picked one or said no. */
+  _phonesPanel(t) {
+    const phones = this._commandAttr("phones_to_pick");
+    if (!phones || !(this._hass.user && this._hass.user.is_admin)) return null;
+    const panel = document.createElement("div");
+    panel.className = "panel phones";
+    const buttons = document.createElement("div");
+    buttons.className = "buttons";
+    const save = (picked) => this._call("set_message_phones", { phones: picked });
+    const no = this._button(t.phonesNo, () => save([]));
+    panel.append(this._div("panel-title", t.phonesTitle), this._div("daily-note", t.phonesNote));
+    if (Object.keys(phones).length === 0) {
+      panel.appendChild(this._div("daily-note", t.phonesNone));
+      buttons.append(no);
+    } else if (this._panel !== "phones") {
+      buttons.append(this._button(t.phonesPick, () => {
+        this._pickedPhones = [];
+        this._toggle("phones");
+      }, "primary"), no);
+    } else {
+      const list = document.createElement("div");
+      list.className = "list";
+      const send = this._button(t.phonesSave, () => save(this._pickedPhones), "primary");
+      send.disabled = this._pickedPhones.length === 0;
+      for (const [action, name] of Object.entries(phones)) {
+        const button = this._button(name, () => {
+          const on = !this._pickedPhones.includes(action);
+          this._pickedPhones = on ? [...this._pickedPhones, action] : this._pickedPhones.filter((a) => a !== action);
+          button.classList.toggle("active", on);
+          send.disabled = this._pickedPhones.length === 0;
+        }, this._pickedPhones.includes(action) ? "active" : "");
+        list.appendChild(button);
+      }
+      panel.appendChild(list);
+      buttons.append(send, this._button(t.close, () => this._close()));
+    }
+    panel.appendChild(buttons);
+    return panel;
   }
 
   _div(className, text) {
@@ -7109,7 +7199,9 @@ class PwMEvCard extends HTMLElement {
     const mode = this._commandAttr("mode");
     if (command.state === "charge" && t.modes[mode] && !this._operatorControlled()) add(mode === "pv" ? "solar" : "net", t.modes[mode]);
     const state = this._state("state");
-    const shown = this._carFull() ? PWM_EV_CAR_FULL_STATE : (state || {}).state;
+    const shown = this._carFull() ? PWM_EV_CAR_FULL_STATE
+      // Not "The car is full" next to the alert that it isn't (#229).
+      : this._commandAttr("charge_alert") && this._chargerIs(PWM_EV_CAR_FULL_STATE) ? "Inactive" : (state || {}).state;
     if (t.states[shown]) add(PWM_EV_STATE_CHIP_CLASSES[shown] || "", t.states[shown]);
     const km = this._number("km");
     if (Number.isFinite(km) && km > 0) add("", `🚗 ${t.kmCharged(Math.round(km), this._sessionKwh())}${this._sessionCost(t)}`);
@@ -7402,8 +7494,10 @@ class PwMEvCard extends HTMLElement {
   /** "No demand": the car takes no power -- full, or held by its own
    * charge limit or timer, which the card cannot tell apart. The charger
    * is stopped right after and then only says "Inactive", so Charger
-   * command remembers it (Claus 2026-12-21). */
+   * command remembers it (Claus 2026-12-21). Not when PwMngt knows that
+   * the car still misses power (#229). */
   _carFull() {
+    if (this._commandAttr("charge_alert")) return false;
     return this._chargerIs(PWM_EV_CAR_FULL_STATE)
       || (this._commandAttr("car_full") === true && PWM_EV_RESTING_STATES.some((state) => this._chargerIs(state)));
   }

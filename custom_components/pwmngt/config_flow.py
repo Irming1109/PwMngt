@@ -5,7 +5,7 @@ from typing import Any
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_NAME
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
@@ -18,12 +18,14 @@ from .data.inverter_derived_data import derivable_entity_map_keys
 from .devices import CHARGERS
 from .helpers.charger_options_helper import charger_option
 from .helpers.entity_registry_helper import entity_platform, find_entity_by_name
+from .helpers.phone_helper import phones, picked_phones
 from .select import PwM_EV_CONFIG_SELECTS, PwM_PV_CONFIG_SELECTS
 from .const import (
     DOMAIN,
     CONF_DEFAULT_NAME,
     CONF_SEGMENTS,
     CONF_CHARGERS,
+    CONF_NOTIFY_TARGETS,
     CHARGER_OPTION_CONSUMPTION_SOURCE,
     CHARGER_OPTION_DEVICE,
     CHARGER_OPTION_KEYS,
@@ -566,6 +568,13 @@ async def _kostal_schedule_note(hass, inverter_type: str) -> str:
     return f'\n\n<ha-alert alert-type="warning">\n\n{text}\n\n</ha-alert>'
 
 
+def _phone_options(hass: HomeAssistant, picked: list[str]) -> list[selector.SelectOptionDict]:
+    """Issue #229: the phones to pick. A picked phone that is gone is still
+    listed, or the form couldn't be submitted."""
+    options = {**{action: action for action in picked}, **phones(hass)}
+    return [selector.SelectOptionDict(value=action, label=name) for action, name in options.items()]
+
+
 def _installed_charger_type_options(hass, options: list[str], current_value: str) -> list[str]:
     """Narrow a charger "type" select's static options (description.options
     in select.py's PwM_EV_CONFIG_SELECTS) down to what the EV Charging wizard
@@ -747,6 +756,10 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
         chargers = self._data.get(CONF_CHARGERS, self.config_entry.options.get(CONF_CHARGERS))
         if chargers is not None:
             options[CONF_CHARGERS] = chargers
+        # Issue #229: left out until the user has chosen (picked_phones()).
+        targets = self._data.get(CONF_NOTIFY_TARGETS, picked_phones(self.config_entry))
+        if targets is not None:
+            options[CONF_NOTIFY_TARGETS] = targets
         return options
 
     def _save_progress(self) -> None:
@@ -1275,6 +1288,9 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
                 self._set_charger_value(
                     charger, CHARGER_OPTION_DEVICE, user_input.get(f"{charger['id']}_device", "")
                 )
+            targets = user_input.get(CONF_NOTIFY_TARGETS, [])
+            if targets or picked_phones(self.config_entry) is not None:
+                self._data[CONF_NOTIFY_TARGETS] = targets
             # Issue #203: the picks go into the options; a charger that
             # exists already shows them at once through its entities below,
             # a new one gets them when its device is created at the reload
@@ -1355,6 +1371,21 @@ class PwMngtOptionsFlow(config_entries.OptionsFlow):
             )
             if current_device_value:
                 suggested_values[device_key] = current_device_value
+
+        # Issue #229: who is told when a car doesn't charge as planned.
+        targets = (
+            user_input.get(CONF_NOTIFY_TARGETS, [])
+            if user_input is not None
+            else self._collected_options().get(CONF_NOTIFY_TARGETS, [])
+        )
+        schema_dict[vol.Optional(CONF_NOTIFY_TARGETS)] = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=_phone_options(self.hass, targets),
+                multiple=True,
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        )
+        suggested_values[CONF_NOTIFY_TARGETS] = targets
 
         return self.async_show_form(
             step_id="ev_charging",

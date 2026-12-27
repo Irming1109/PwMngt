@@ -283,7 +283,11 @@
           "charger1_type": "Charger1 type",
           "charger1_device": "Charger1 device",
           "charger2_type": "Charger2 type",
-          "charger2_device": "Charger2 device"
+          "charger2_device": "Charger2 device",
+          "notify_targets": "Phones that get messages"
+        },
+        "data_description": {
+          "notify_targets": "Gets a message when a car doesn't take power at night, or stops before it is done. Uses the Home Assistant app. Leave empty for no messages -- the fault is still shown under Repairs."
         }
       },
       "ev_charging_consumption": {
@@ -475,6 +479,14 @@
     "charger_not_following": {
       "title": "{charger} doesn't follow the charger command",
       "description": "PwMngt's Charger control has sent \"{command}\" to {charger} 3 times, but the charger's own entities don't show it -- or the writes failed.\n\nCheck the charger and its integration (connection, Easee's cloud and its limit on API calls, the Wallbox portal), and whether something else (Node-RED, the charger's app, another automation) controls the charger. This warning clears itself when the charger follows again."
+    },
+    "car_not_starting": {
+      "title": "{car} doesn't charge",
+      "description": "{charger} has tried 3 times, but the car takes no power. About {kwh} kWh is missing. Check the plug, and whether the car has a charge timer or shows a fault."
+    },
+    "car_stopped_early": {
+      "title": "{car} stopped charging early",
+      "description": "The car stopped by itself on {charger}, with about {kwh} kWh still missing. Check the plug, and whether the car has its own charge limit or shows a fault."
     }
   },
   "entity": {
@@ -1101,6 +1113,16 @@
         }
       }
     },
+    "set_message_phones": {
+      "name": "Set phones for messages",
+      "description": "Picks the phones that get a message when a car doesn't charge as planned.",
+      "fields": {
+        "phones": {
+          "name": "Phones",
+          "description": "The phones' notify actions, e.g. mobile_app_my_phone. Empty: no messages."
+        }
+      }
+    },
     "reset_car_charge": {
       "name": "Reset car charge",
       "description": "Drops a car charge order -- a running charge for it stops.",
@@ -1190,6 +1212,9 @@
     },
     "car_state_not_used": {
       "message": "This car's battery isn't entered by hand: PwMngt reads the car itself, or it is a guest car."
+    },
+    "phone_unknown": {
+      "message": "The phone \"{phone}\" was not found in Home Assistant."
     },
     "charger_not_installed": {
       "message": "{charger} is not set up in the PwMngt wizard."

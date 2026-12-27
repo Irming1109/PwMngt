@@ -142,10 +142,12 @@ from ..const import (
     ENTITY_KEY_PV_DIRECT_CONSUMPTION,
 )
 from ..devices import charger_device_info, installed_chargers
+from ..helpers.phone_helper import phones, picked_phones
 from ..helpers.state_helper import read_float_state
 from ..properties import charger_properties, hub_properties, pv_properties
 from ..properties.car_properties import Car, async_update_car
 from .car_data import (
+    CarState,
     CarSessions,
     async_request_data,
     get_car_sessions,
@@ -320,6 +322,12 @@ EXTERNAL_PAUSE_GRACE = timedelta(minutes=1)
 WAKE_AFTER = timedelta(minutes=4)
 WAKE_OFF_FOR = timedelta(minutes=1)
 WAKE_MAX = 2
+# Issue #229: a night's charge that went wrong, for data/car_charge_alert.py
+# -- the car never started, or stopped by itself: "No demand", or not
+# charging for this long though the charger is on.
+FAILURE_NOT_STARTING = "not_starting"
+FAILURE_STOPPED_EARLY = "stopped_early"
+STALLED_AFTER = timedelta(minutes=10)
 # Node-RED waits 6 runs (of 45 s) while a charger is offline.
 OFFLINE_HOLD_RUNS = 6
 # Issue #194, "Beregninger på nat ladning": charge tonight and the daily
@@ -574,6 +582,12 @@ class ChargerControl:
     # unplugged: "No demand" is gone seconds later, when the charger is
     # stopped (Claus 2026-12-21). Only shown, nothing is decided from it.
     car_full: bool = False
+    # Issue #229 (data/car_charge_alert.py): what just went wrong with the
+    # night's charge, since when the car has taken no power though it had
+    # started, and what the user was last told.
+    charge_failure: str | None = None
+    stalled_since: datetime | None = None
+    alert: dict | None = None
 
 
 _DATE_FIELDS = ("tonight_night", "daily_done_night")
@@ -1254,6 +1268,24 @@ def _paused_order_reset(control: ChargerControl) -> bool:
     return control.fuse_paused_mode == MODE_TONIGHT and not has_tonight_order(control)
 
 
+def is_charging(charger: ChargerInputs) -> bool:
+    """The car takes power now."""
+    return charger.state in _ACTIVE_STATES and (charger.power_w or 0) >= _CHARGING_AGAIN_W
+
+
+def note_failure(charger: ChargerInputs, control: ChargerControl, now: datetime) -> None:
+    """Issue #229: the night's charge runs, but the car has stopped by
+    itself. One that never started is wake_car()'s."""
+    if charger.state == STATE_NO_DEMAND:
+        control.charge_failure = control.charge_failure or FAILURE_STOPPED_EARLY
+    if charger.state not in _IDLE_STATES or control.wake_tries > WAKE_MAX:
+        control.stalled_since = None
+    elif control.stalled_since is None:
+        control.stalled_since = now
+    elif now - control.stalled_since >= STALLED_AFTER:
+        control.charge_failure = control.charge_failure or FAILURE_STOPPED_EARLY
+
+
 def note_car_full(charger: ChargerInputs, control: ChargerControl) -> None:
     """Remember for the card that the car is full (ChargerControl.car_full)."""
     if charger.state == STATE_NO_DEMAND:
@@ -1436,6 +1468,7 @@ def run(
         control.wake_off_until = None
         watched = mode in PLANNED_MODES and shared.charger_control and not takeover
         control.wake_since = now if watched else None
+        control.stalled_since = None
         amount = "full" if control.target_full else f"{km} km" if not resume else f"to {control.target_km} km"
         log(cid, f"{'resume' if resume else 'start'} {mode} ({amount}), {control.phases} phase(s)")
 
@@ -1456,6 +1489,7 @@ def run(
         control.wake_since = None
         if control.wake_tries >= WAKE_MAX:
             control.wake_tries += 1
+            control.charge_failure = FAILURE_NOT_STARTING
             # "No demand" is a full car, not one that sleeps.
             if control.plan_paused and charger.state != STATE_NO_DEMAND:
                 control.needs_one_period = True
@@ -1591,6 +1625,8 @@ def run(
             waking = control.mode in PLANNED_MODES and wake_car(cid, charger)
             if control.command != COMMAND_CHARGE:
                 continue
+            if control.mode in PLANNED_MODES and shared.charger_control and not waking:
+                note_failure(charger, control, now)
             if charger.state == STATE_NO_DEMAND and not waking:
                 finish(cid, REASON_CAR_FULL)
                 continue
@@ -2038,6 +2074,11 @@ class ChargerCommandController:
         from .car_night_plan import NightPlanner
 
         self.planner = NightPlanner(hass, entry)
+        # Issue #229: tells the user when a car doesn't charge as planned.
+        from .car_charge_alert import CarChargeAlerts
+
+        self._alerts = CarChargeAlerts(hass, entry)
+        self._alerts_failed = False
         # Issue #217: the chargers with no car, where an order waited at the
         # previous run.
         self._waiting: set[str] = set()
@@ -2184,6 +2225,7 @@ class ChargerCommandController:
             shared.battery_grid_w = max(-(shared.battery_power_w or 0.0), 0.0)
             self._refresh_budget_battery(shared)
         shared.budget = self._allocate_budget(chargers, shared, loads)
+        missing = self._missing_kwh(chargers)
         done_before = {charger_id: control.daily_done_night for charger_id, control in self.controls.items()}
         result = run(chargers, self.controls, shared)
         was_full = {charger_id: control.car_full for charger_id, control in self.controls.items()}
@@ -2193,6 +2235,7 @@ class ChargerCommandController:
         remember_daily_done(self.hass, self.entry, self.cars, self.controls, done_before)
         for event in result.events:
             self._log(event)
+        self._check_alerts(chargers, missing, shared.now)
         for charger_id, control in self.controls.items():
             # Issue #194: the charger's State reads "Active - manual" while
             # an ordered or outside charge runs.
@@ -2203,6 +2246,51 @@ class ChargerCommandController:
             listener()
         for run_listener in list(self._run_listeners):
             run_listener()
+
+    def _missing_kwh(self, chargers: dict[str, ChargerInputs]) -> dict[str, float | None]:
+        """Issue #229: what each night's charge misses, before the run. An
+        error in the alerts must never stop the chargers; logged once."""
+        from .car_charge_alert import missing_kwh
+
+        try:
+            return {
+                charger_id: missing_kwh(
+                    self.planner.plans.get(charger_id),
+                    charger,
+                    self.controls[charger_id],
+                    self.cars.current_car(self.entry, charger_id),
+                    self.cars.states.get(charger_id) or CarState(),
+                )
+                for charger_id, charger in chargers.items()
+            }
+        except Exception:  # noqa: BLE001
+            self._alert_error()
+            return {}
+
+    def _check_alerts(
+        self, chargers: dict[str, ChargerInputs], missing: dict[str, float | None], now: datetime
+    ) -> None:
+        try:
+            for charger_id, charger in chargers.items():
+                told = self._alerts.check(
+                    charger_id,
+                    self._names.get(charger_id, charger_id),
+                    charger,
+                    self.controls,
+                    self.cars.current_car(self.entry, charger_id),
+                    self.planner.plans.get(charger_id),
+                    missing.get(charger_id),
+                    now,
+                )
+                if told:
+                    self._log(Event_(charger_id, told))
+        except Exception:  # noqa: BLE001
+            self._alert_error()
+
+    def _alert_error(self) -> None:
+        if not self._alerts_failed:
+            LOGGER.exception("Checking whether the cars charge as planned failed")
+            self._alerts_failed = True
 
     def _share_night_hours(self, chargers: dict[str, ChargerInputs], shared: SharedInputs) -> None:
         """Issue #198: tell the battery's plan which night hours the cars
@@ -2593,6 +2681,7 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = [COMMAND_CHARGE, COMMAND_STOP]
     _attr_icon = "mdi:ev-station"
+    _unrecorded_attributes = frozenset({"phones_to_pick"})
 
     def __init__(self, entry: ConfigEntry, charger: dict, controller: ChargerCommandController) -> None:
         self._attr_unique_id = f"{entry.entry_id}_{charger['id']}_charger_command"
@@ -2616,6 +2705,7 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
 
     @callback
     def _handle_update(self) -> None:
+        from .car_charge_alert import shown_alert
         from .car_orders import waiting_orders
 
         control = self._controller.controls[self._charger["id"]]
@@ -2683,5 +2773,14 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
                 daily_tonight(now, car.charge_period == CAR_PERIOD_EVERY_DAY) if car else None
             ),
             "daily_off": daily_off(control, now),
+            # Issue #229, for the card: the car didn't charge as planned, and
+            # -- until the user has chosen -- the phones that can be told.
+            "charge_alert": shown_alert(control),
+            "phones_to_pick": (
+                phones(self.hass)
+                if picked_phones(self._controller.entry) is None
+                and charger_properties.charger_control_on(self.hass, self._controller.entry)
+                else None
+            ),
         }
         self.async_write_ha_state()

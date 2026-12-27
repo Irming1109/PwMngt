@@ -164,3 +164,11 @@ reset_car_charge:
     car:
       selector:
         text:
+
+set_message_phones:
+  fields:
+    phones:
+      required: true
+      selector:
+        text:
+          multiple: true

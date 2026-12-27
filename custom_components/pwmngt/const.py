@@ -609,6 +609,9 @@ SEGMENT_PV_SURPLUS = "pv_surplus"
 # (helpers/charger_options_helper.py), so a charger first set up in the
 # wizard gets its picks when its device is created at the reload after.
 CONF_CHARGERS = "chargers"
+# Issue #229: the phones told when a car doesn't charge -- the names of
+# mobile_app's notify actions, without "notify.".
+CONF_NOTIFY_TARGETS = "notify_targets"
 CHARGER_OPTION_TYPE = "type"
 CHARGER_OPTION_DEVICE = "charging_device_id"
 CHARGER_OPTION_CONSUMPTION_SOURCE = "consumption_source_entity"

@@ -8,7 +8,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
-from .const import CAR_READY_BY_HOURS, CAR_TONIGHT_ORDER, DOMAIN
+from .const import CAR_READY_BY_HOURS, CAR_TONIGHT_ORDER, CONF_NOTIFY_TARGETS, DOMAIN
 from .data.car_data import async_state_car, get_car_sessions
 from .data.charger_command import (
     WAY_CHEAPEST,
@@ -24,6 +24,7 @@ from .data.battery_charge_decision import (
     manual_night,
     signal_manual_charge_target,
 )
+from .helpers.phone_helper import phones
 from .properties import charger_properties, pv_properties
 from .properties.car_properties import DEFAULT_READY_BY, async_update_car
 from .select import signal_start_manual_charge
@@ -85,6 +86,10 @@ _CHARGER_IDS = [charger["id"] for charger in CHARGERS]
 # Issue #198: "Full" tonight -- in the cheapest hours, done by an hour, or
 # from midnight -- and what is on a car PwMngt can't read.
 SERVICE_SET_CAR_STATE = "set_car_state"
+# Issue #229: the phones told when a car doesn't charge; none = no messages.
+SERVICE_SET_MESSAGE_PHONES = "set_message_phones"
+ATTR_PHONES = "phones"
+_SET_MESSAGE_PHONES_SCHEMA = vol.Schema({vol.Required(ATTR_PHONES): vol.All(cv.ensure_list, [cv.string])})
 ATTR_WAY = "way"
 ATTR_READY_BY = "ready_by"
 ATTR_CAR_PERCENT = "car_percent"
@@ -301,6 +306,24 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 hass, signal_car_charge(entry.entry_id), charger, call.data[ATTR_WHEN], None, False, True
             )
 
+    async def _set_message_phones(call: ServiceCall) -> None:
+        """Issue #229: also from the charger card."""
+        known = phones(hass)
+        picked = [phone.removeprefix("notify.") for phone in call.data[ATTR_PHONES]]
+        for phone in picked:
+            if phone not in known:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="phone_unknown",
+                    translation_placeholders={"phone": phone},
+                )
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+            hass.config_entries.async_update_entry(entry, options={**entry.options, CONF_NOTIFY_TARGETS: picked})
+            async_dispatcher_send(hass, signal_charger_setting(entry.entry_id))
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_SET_MESSAGE_PHONES, _set_message_phones, schema=_SET_MESSAGE_PHONES_SCHEMA
+    )
     hass.services.async_register(
         DOMAIN, SERVICE_CHARGE_CAR, _charge_car, schema=_CHARGE_CAR_SCHEMA
     )
