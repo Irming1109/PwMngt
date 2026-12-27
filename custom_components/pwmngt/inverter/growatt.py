@@ -21,10 +21,18 @@ the earlier "Lad nu - Growatt" and "Oversætter til Growatt":
   Growatt). The fuse check steps between levels when the house load
   changes, and each step cost an EEPROM write (3.12.2026: 75 -> 50 -> 75
   within 10 minutes while the battery didn't even charge).
+- charge_now_X/discharge_now_X -> hold_min_soc/block_charging (issue #228,
+  Claus 2026-12-27): only the power changes too -- the inverter already runs
+  under remote control. set_battery_mode would write Control Authority
+  (30100) and the TOU period count (30411) again, both stored in EEPROM,
+  with the values they have. Sent as a mode after all when VPP Control State
+  shows "released", or "Battery hold power" isn't known yet (the charge
+  would run on). The other way, hold -> charge, stays a mode change: it also
+  switches AC charging (30410) on.
 - Leaving any of these for anything else: "release" -- at once.
 - Anything else (internal, ...) after nothing of the above: nothing.
 
-Every mode change (set_battery_mode) is written to EEPROM and logged in the
+Every mode change (set_battery_mode) writes EEPROM registers and is logged in the
 logbook; power changes aren't logged, as in Node-RED -- except a change of
 charge/discharge level, which comes from a new battery_command.
 
@@ -298,14 +306,16 @@ class GrowattWriter(InverterWriter):
         # Only when the previous command really runs: a start still waiting
         # for the lockout must be sent as a start.
         if self._pending is None and self._last_power_percent is not None and (
-            (is_held(command) and is_held(previous)) or same_level_kind(command, previous)
+            (is_held(command) and is_held(previous))
+            or same_level_kind(command, previous)
+            or self._can_hold_by_power(command, previous)
         ):
-            # Hold <-> block charging, or another charge/discharge level
-            # (issue #173): the same remote control, only the power changes
+            # Hold <-> block charging, another charge/discharge level (issue
+            # #173), or a charge/discharge that ends in a hold (#228): the same remote control, only the power changes
             # -- no new mode, no EEPROM write.
             await self._async_follow_power(command)
             target = self._target_power_percent(command)
-            power = f" {target} %" if target is not None and not is_held(command) else ""
+            power = f" {target} %" if target is not None and not is_held(previous) else ""
             return f"{previous} -> {command}: power{power} only"
 
         if is_remote(command):
@@ -321,6 +331,16 @@ class GrowattWriter(InverterWriter):
             await self._async_release()
             return f"{previous or '-'} -> {command}: release [EEPROM]"
         return None
+
+    def _can_hold_by_power(self, command: str, previous: str | None) -> bool:
+        """Issue #228: a charge/discharge goes over to a hold with a new
+        power only -- see the module docstring."""
+        return (
+            is_held(command)
+            and is_remote(previous)
+            and self._vpp_state() != VPP_RELEASED
+            and self._target_power_percent(command) is not None
+        )
 
     async def async_follow(self, command: str) -> str | None:
         if self._pending is not None:

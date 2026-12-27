@@ -187,9 +187,9 @@ no EEPROM writes are added.
 Straight to the hold (issue #64, Claus 2026-11-10): a grid charge or a
 sale from the battery that ends at or below the limit sets
 "hold_min_soc" itself (stop_command()) instead of "internal" -- the hold
-then takes it over at once like a hold set by hand. One EEPROM write
-(discharge) instead of two (release, then discharge after the wait at
-the limit), and the battery doesn't cover the house below the limit
+then takes it over at once like a hold set by hand. Only a new
+power (issue #228) instead of two EEPROM writes (release, then discharge
+after the wait at the limit), and the battery doesn't cover the house below the limit
 during that wait. A manual charge ends the same way (issue #219).
 
 Near full (issue #219, Claus 2026-12-24): Node-RED always released at
@@ -506,13 +506,13 @@ def stop_command(
     """The command a grid charge or a sale ends with (Claus 2026-11-10):
     "hold_min_soc" when the hold would take over anyway -- a Growatt, at
     or below battery_data's minimum SoC -- otherwise "internal". Straight
-    to the hold is one EEPROM write in the translator (mode discharge)
-    instead of two (release, then discharge three minutes later, while
+    to the hold is only a new power in the translator (issue #228) instead
+    of two EEPROM writes (release, then discharge three minutes later, while
     the battery covered the house below the limit).
 
     Issue #171: "block_charging" while the "Prioritize tenants" boolean is
     on, on every inverter -- the block it set is back at once, and on a
-    Growatt that is one EEPROM write (discharge) instead of two (release,
+    Growatt that is only a new power instead of two EEPROM writes (release,
     then discharge again)."""
     if pv_properties.sell_override_on(hass, entry):
         return COMMAND_BLOCK_CHARGING
