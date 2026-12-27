@@ -1754,6 +1754,12 @@ def charge_hours_needed(target_pct: float, battery_size: float, battery_max_char
     return math.ceil((charge_kwh * 1000) / battery_max_charge * _CHARGETIME_SAFETY_MARGIN)
 
 
+def charge_room_pct(hours: float, battery_size: float, battery_max_charge: float) -> float:
+    """charge_hours_needed() the other way (issue #232): the points a grid
+    charge of this many whole charge hours gives."""
+    return hours * battery_max_charge / 1000 / _CHARGETIME_SAFETY_MARGIN / battery_size * 100
+
+
 def day_hours_left(status: str, attributes: dict[str, Any], now: Any) -> bool:
     """Issue #223: today's own plan still has a charge hour to run (the
     current one counts) before _DAY_END_HOUR."""

@@ -192,6 +192,17 @@ power (issue #228) instead of two EEPROM writes (release, then discharge
 after the wait at the limit), and the battery doesn't cover the house below the limit
 during that wait. A manual charge ends the same way (issue #219).
 
+The tenants after 21:00 (issue #232, Claus 2026-12-27): in the hours
+21-06 today's plan doesn't cover, the battery covers the tenants too
+while there is enough for the house. A kWh saves the same for both, and
+the house's own price rule is battery_data's minimum SoC, so the tenants
+follow it: only above that. Enough for the house (tenants_spare_floor())
+is its expected use until the next planned grid charge plus
+_TENANTS_SPARE_HOURS hours, and a SoC the planned charge hours can still
+bring to the night's target. Without a planned grid charge the energy is
+left for the house. A cover that runs past 21:00 just goes on -- no
+EEPROM write.
+
 Near full (issue #219, Claus 2026-12-24): Node-RED always released at
 98 % (FULD_SOC), but after a charge to 100 % the limit itself is 98-100.
 The hold then released and started again every 10 minutes, two EEPROM
@@ -242,6 +253,9 @@ from ..helpers.state_helper import read_float_state
 from ..helpers.time_average_helper import TimeAverage
 from ..properties import charger_properties, pv_properties
 from ..select import signal_set_battery_command
+from .battery_car_room import share_of
+from .battery_charge_decision import charge_room_pct, effective_max_charge
+from .power_budget import get_budget
 
 LOGGER = logging.getLogger(__name__)
 
@@ -404,6 +418,11 @@ _TENANTS_AVERAGE_SECONDS = 60
 # house's floor while "Prioritize tenants" covers them on a day without
 # a grid charged plan.
 _TENANTS_DEFAULT_COVERED_HOURS = (17, 18, 19, 20)
+# Issue #232 (Claus 2026-12-27): the hours the tenants are covered from what
+# the house can spare, and the hours of the house's use kept on top.
+_TENANTS_SPARE_FROM = 21
+_TENANTS_SPARE_UNTIL = 6
+_TENANTS_SPARE_HOURS = 2
 
 
 @dataclass
@@ -429,6 +448,8 @@ def tenants_allowed(hour: int, day: TenantsDay | None, prioritize: bool) -> bool
     if day is None:
         return False
     return hour in day.covered_hours or hour in day.day_hours
+
+
 # The power never goes above the house plus the tenants plus this, so a
 # main meter that lags can't make the battery export.
 _TENANTS_CAP_MARGIN_W = 300.0
@@ -638,6 +659,8 @@ class BatteryHoldInputs:
     tenants_cover: bool = False
     tenants_power: float | None = None
     tenants_floor: float | None = None
+    # Issue #232: that floor is tenants_spare_floor().
+    tenants_spare: bool = False
     main_meter_average: float | None = None
     house_average: float | None = None
 
@@ -890,6 +913,41 @@ def tenants_house_floor(
         kwh -= house_hourly.get(hour, 0.0) * minute / 60
     floor = battery_min_soc + math.ceil(max(kwh, 0.0) * battery_factor / battery_size * 100)
     return max(limit, min(floor, _FULL_SOC))
+
+
+def tenants_spare_floor(
+    hour: int,
+    minute: int,
+    house_hourly: dict[int, float],
+    charge_hours: list[int],
+    charge_room: float,
+    charge_target: float,
+    battery_min_soc: float,
+    battery_size: float,
+    battery_factor: float,
+) -> float | None:
+    """Issue #232: the SoC (%) the battery keeps for the house alone 21-06
+    outside the hours today's plan covers -- the higher of
+    - tonight: the battery's minimum plus the house's expected use until the
+      next planned grid charge and _TENANTS_SPARE_HOURS hours more, for an
+      evening above the average.
+    - tomorrow: the SoC from which charge_room (the points the planned
+      charge hours give) still reaches charge_target, after the house's use
+      until the charge.
+    charge_hours: the planned hours after this one, in time order. None
+    without any (the energy is the house's), or without a battery size."""
+    if battery_size <= 0 or not charge_hours:
+        return None
+    this_hour = house_hourly.get(hour, 0.0)
+    kwh = this_hour * (1 - minute / 60)
+    current = (hour + 1) % 24
+    while current != charge_hours[0]:
+        kwh += house_hourly.get(current, 0.0)
+        current = (current + 1) % 24
+    to_points = battery_factor / battery_size * 100
+    tonight = battery_min_soc + (kwh + _TENANTS_SPARE_HOURS * this_hour) * to_points
+    tomorrow = charge_target - charge_room + kwh * to_points
+    return float(math.ceil(max(tonight, tomorrow)))
 
 
 def _tenants_target(st: BatteryHoldState, inputs: BatteryHoldInputs, starting: bool) -> float:
@@ -1161,8 +1219,11 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
         # Paused at the house's floor or the tenants are quiet: back to the
         # inverter's own control, which covers the house only. At or below
         # the limit the hold simply goes on holding (no EEPROM write).
-        if not inputs.tenants_cover and now - tenants_end_start < _TENANTS_END_WAIT_SECONDS:
-            # Issue #227: the hold covers the house alone meanwhile.
+        if (
+            not inputs.tenants_cover or inputs.tenants_spare
+        ) and now - tenants_end_start < _TENANTS_END_WAIT_SECONDS:
+            # Issue #227: the hold covers the house alone meanwhile. Issue
+            # #232: also when the house's floor stops the cover at 21:00.
             st.tenants_end_start = tenants_end_start
         elif switch_ok:
             should_hold = False
@@ -1463,6 +1524,9 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             "target_power": result.target_power_w,
             # Issue #73: the winter limit in use (None outside winter).
             "winter_limit": inputs.winter_limit if inputs.winter else None,
+            # Issue #232: the SoC kept for the house alone (None: the
+            # tenants aren't covered in this hour).
+            "tenants_floor": inputs.tenants_floor,
         }
         if native_value != self._attr_native_value or attributes != self._attr_extra_state_attributes:
             self._attr_native_value = native_value
@@ -1508,29 +1572,37 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
 
     def _read_tenants(self, limit: float | None) -> dict[str, Any]:
         """Issue #187: the tenants' inputs -- nothing while the switch is
-        off, or outside the hours tenants_allowed() gives them."""
+        off, or outside the hours tenants_allowed() and (issue #232)
+        _spare_floor() give them."""
         if limit is None or not pv_properties.tenants_cover_on(self.hass, self._entry):
             return {}
         now = dt_util.now()
         day = self._tenants_day(now)
-        if not tenants_allowed(
+        spare = not tenants_allowed(
             now.hour, day, pv_properties.sell_override_on(self.hass, self._entry)
-        ):
+        )
+        if spare and _TENANTS_SPARE_UNTIL <= now.hour < _TENANTS_SPARE_FROM:
             return {}
         house_hourly = self._house_hourly_kwh()
         if house_hourly is None:
             return {}
-        floor = tenants_house_floor(
-            limit,
-            now.hour,
-            now.minute,
-            house_hourly,
-            day.covered_hours if day is not None else list(_TENANTS_DEFAULT_COVERED_HOURS),
-            self._next_charge_hour(now.hour),
-            pv_properties.battery_min_soc(self.hass, self._entry),
-            self._read(pv_properties.battery_size_entity_id(self.hass, self._entry)) or 0.0,
-            pv_properties.battery_factor(self.hass, self._entry),
-        )
+        if spare:
+            floor = self._spare_floor(now, house_hourly)
+            if floor is None:
+                return {}
+            floor = max(limit, floor)
+        else:
+            floor = tenants_house_floor(
+                limit,
+                now.hour,
+                now.minute,
+                house_hourly,
+                day.covered_hours if day is not None else list(_TENANTS_DEFAULT_COVERED_HOURS),
+                self._next_charge_hour(now.hour),
+                pv_properties.battery_min_soc(self.hass, self._entry),
+                self._battery_size(),
+                pv_properties.battery_factor(self.hass, self._entry),
+            )
         # The latest readings too, so a sensor that has gone unavailable
         # stops the cover.
         self._add_tenants_readings()
@@ -1539,9 +1611,53 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             "tenants_cover": True,
             "tenants_power": self._tenants_average.average(timestamp),
             "tenants_floor": floor,
+            "tenants_spare": spare,
             "main_meter_average": self._main_meter_average.average(timestamp),
             "house_average": self._house_average.average(timestamp),
         }
+
+    def _battery_size(self) -> float:
+        return self._read(pv_properties.battery_size_entity_id(self.hass, self._entry)) or 0.0
+
+    def _spare_floor(self, now, house_hourly: dict[int, float]) -> float | None:
+        """Issue #232: tenants_spare_floor() from tonight's plan -- None
+        while there is no planned grid charge ahead."""
+        entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        # Until midnight only a plan for tomorrow is tonight's: "yes_today"
+        # still has last night's hours.
+        planned = "yes_tomorrow" if now.hour >= _TENANTS_SPARE_FROM else "yes_today"
+        if state is None or state.state != planned:
+            return None
+        try:
+            charge_target = float(state.attributes.get("charge_target"))
+        except (TypeError, ValueError):
+            return None
+        battery_size = self._battery_size()
+        if battery_size <= 0:
+            return None
+        charge_hours = self._charge_hours_ahead(now.hour)
+        # What the cars leave of the fuse (issue #198), as the plan counts
+        # it. Those shares are the night's: today's own evening hours are whole.
+        night = now.date() + timedelta(days=1 if now.hour >= _TENANTS_SPARE_FROM else 0)
+        shares = get_budget(self._entry.entry_id).car_shares(night.isoformat())
+        whole_hours = sum(
+            share_of(shares, hour) if hour < _TENANTS_SPARE_UNTIL else 1.0 for hour in charge_hours
+        )
+        max_charge = effective_max_charge(
+            self._read(pv_properties.battery_max_charge_effect_entity_id(self.hass, self._entry))
+        )
+        return tenants_spare_floor(
+            now.hour,
+            now.minute,
+            house_hourly,
+            charge_hours,
+            charge_room_pct(whole_hours, battery_size, max_charge),
+            charge_target,
+            pv_properties.battery_min_soc(self.hass, self._entry),
+            battery_size,
+            pv_properties.battery_factor(self.hass, self._entry),
+        )
 
     def _house_hourly_kwh(self) -> dict[int, float] | None:
         """Issue #187: the house's own kWh for each hour 17-06 from
@@ -1591,21 +1707,27 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
         return TenantsDay(hours("today_covered_hours"), hours("today_day_hours"))
 
     def _next_charge_hour(self, hour: int) -> int | None:
-        """Issue #187: the next planned grid charge hour before 06:00 --
-        today's evening hours (today_charge_hours) or tonight's (hour_N)."""
+        """Issue #187: the next planned grid charge hour before 06:00."""
+        return next(iter(self._charge_hours_ahead(hour)), None)
+
+    def _charge_hours_ahead(self, hour: int) -> list[int]:
+        """The planned grid charge hours after this one and before 06:00, in
+        time order -- today's evening hours (today_charge_hours) and
+        tonight's (hour_N)."""
         entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
         if state is None:
-            return None
+            return []
         today = set(state.attributes.get("today_charge_hours") or [])
+        hours: list[int] = []
         current = (hour + 1) % 24
         while current != 6:
             if (current >= 17 and current in today) or (
                 current < 6 and state.attributes.get(f"hour_{current}") is True
             ):
-                return current
+                hours.append(current)
             current = (current + 1) % 24
-        return None
+        return hours
 
     def _read_main_meter_power(self) -> float | None:
         """Issue #171: Main meter power (W, positive = buying), or None."""
