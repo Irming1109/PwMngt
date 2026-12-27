@@ -16,8 +16,10 @@ night plan still misses (data/car_night_plan.py):
 Only "Charge tonight" and the daily charge, and only while "Charger
 control" is on. Nothing is told when a full car can't be told from a
 fault: "Full" on a car whose battery isn't known, and the daily km of such
-a car -- it is often full before its limit. A pause PwMngt makes itself
-(fuse, plan) never sets charge_failure.
+a car -- it is often full before its limit. Nor when a car that doesn't
+report its battery itself has charged this night and then stops: the
+figure entered for it was most likely wrong (Claus 2026-12-27). A pause
+PwMngt makes itself (fuse, plan) never sets charge_failure.
 
 Once per car and night, also over a restart (ChargerControl.alert). The
 Repair goes when the car charges again or is unplugged. Its title and
@@ -54,6 +56,8 @@ LOGGER = logging.getLogger(__name__)
 
 MISSING_MIN_KWH = 1.0
 EARLY_SHARE = 0.15
+# From this much delivered by the plan, the car has charged this night.
+CHARGED_MIN_KWH = 0.5
 
 _ISSUE_KEYS = {
     FAILURE_NOT_STARTING: "car_not_starting",
@@ -74,8 +78,10 @@ def missing_kwh(
     car_state: CarState,
 ) -> float | None:
     """What the night's charge still misses (kWh from the charger) -- None
-    when a full car can't be told from a fault."""
+    when a full car can't be told from a fault, so nobody is told."""
     if plan is None or plan.mode not in PLANNED_MODES:
+        return None
+    if may_be_full(plan, charger, control, car, car_state):
         return None
     left = remaining_kwh(plan, charger, control, car, car_state)
     if left is None or plan.full:
@@ -84,6 +90,21 @@ def missing_kwh(
         room = max(0.0, car.charge_limit - car_state.soc) / 100 * car.battery_kwh / CHARGE_EFFICIENCY
         return min(left, room)
     return None if plan.mode == MODE_DAILY else left
+
+
+def may_be_full(
+    plan: NightPlan,
+    charger: ChargerInputs,
+    control: ChargerControl,
+    car: Car | None,
+    car_state: CarState,
+) -> bool:
+    """The car has charged this night, and what is missing isn't the car's
+    own figure -- so it has probably just become full."""
+    if car is not None and car.intelligent and car_state.known:
+        return False
+    left = remaining_kwh(plan, charger, control, car, car_state)
+    return left is not None and (plan.kwh or 0.0) - left >= CHARGED_MIN_KWH
 
 
 def should_tell(failure: str | None, missing: float | None, planned: float | None) -> bool:
