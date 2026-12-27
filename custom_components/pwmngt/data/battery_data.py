@@ -580,6 +580,10 @@ class BatteryLedger:
     # (PvReleasePlan as a dict), remembered for the day.
     pv_release_date: str | None = None
     pv_release: dict[str, Any] | None = None
+    # Issue #230: refit_day_floor()'s floor and the hour it is for
+    # ("2026-12-27T15") -- it only moves down in that hour.
+    day_refit_hour: str | None = None
+    day_refit_floor: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -621,6 +625,8 @@ class BatteryLedger:
             "sale_kwh": dict(self.sale_kwh),
             "pv_release_date": self.pv_release_date,
             "pv_release": dict(self.pv_release) if self.pv_release else None,
+            "day_refit_hour": self.day_refit_hour,
+            "day_refit_floor": self.day_refit_floor,
         }
 
     @classmethod
@@ -664,6 +670,8 @@ class BatteryLedger:
             sale_kwh={str(k): float(v) for k, v in (restored.get("sale_kwh") or {}).items()},
             pv_release_date=restored.get("pv_release_date"),
             pv_release=restored.get("pv_release") if isinstance(restored.get("pv_release"), dict) else None,
+            day_refit_hour=restored.get("day_refit_hour"),
+            day_refit_floor=restored.get("day_refit_floor"),
         )
 
 
@@ -1138,6 +1146,7 @@ def _float_or_none(value: Any) -> float | None:
 
 def refit_day_floor(
     hour: int,
+    minute: int,
     soc: float,
     empty_soc: float,
     reserve: float,
@@ -1167,7 +1176,12 @@ def refit_day_floor(
     a daytime hour's is the house's average less today's PV forecast, plus
     the tenants while the battery covers them. A remaining daytime hour
     with more PV than the house uses leaves the plan alone: the PV refills
-    the battery, which the plan's own floors already count on (#70/#163)."""
+    the battery, which the plan's own floors already count on (#70/#163).
+
+    Issue #230 (Claus 2026-12-27): only the rest of this hour counts -- the
+    SoC has already paid for the part that has passed. With the whole hour
+    a plan that fitted at 15:00 seemed short at 15:22, and the floor went
+    74 -> 83, down with the SoC to 76 and up to 86 (Kasper)."""
     if release is None or release.battery_size <= 0 or not covered_hours:
         return None
     days = sorted(h for h in day_plan_hours if hour <= h < _DAY_PLAN_END_HOUR)
@@ -1183,6 +1197,7 @@ def refit_day_floor(
     day_needs = {
         h: release.day_need.get(h, 0.0) - pv_today.get(h, 0.0) + tenants.get(h, 0.0) for h in days
     }
+    day_needs[hour] *= 1 - minute / 60
     room = max(soc - empty_soc, 0.0) * to_kwh
     if room >= evening_total + sum(day_needs.values()):
         return None
@@ -1735,6 +1750,17 @@ def calculate_battery_data(
     # purpose -- it ends the charge lock below (issue #67).
     released = False
     plan_lock = None
+    # Issue #230: once shared out again, the floor only moves down for
+    # the rest of the hour -- down when the house uses more than planned,
+    # never up again: near the limit the hour was chosen and dropped in
+    # turns, each an EEPROM write on a Kostal.
+    this_hour = f"{today}T{hour:02d}"
+    day_refit_hour, day_refit_floor = previous.day_refit_hour, previous.day_refit_floor
+    if day_refit_hour != this_hour or (day_plan_hours, day_plan_reserve) != (
+        previous.day_plan_hours,
+        previous.day_plan_reserve,
+    ):
+        day_refit_hour, day_refit_floor = None, None
     if (
         day_plan_reserve is not None
         and hour in day_plan_hours
@@ -1747,6 +1773,7 @@ def calculate_battery_data(
         floor = day_plan_floors.get(hour, day_plan_reserve)
         refit = refit_day_floor(
             hour,
+            inputs.now.minute,
             soc,
             empty_soc,
             day_plan_reserve,
@@ -1757,7 +1784,10 @@ def calculate_battery_data(
             inputs.tenants_today_hourly,
         )
         if refit is not None:
-            floor = refit
+            day_refit_hour = this_hour
+            day_refit_floor = refit if day_refit_floor is None else min(day_refit_floor, refit)
+        if day_refit_floor is not None:
+            floor = day_refit_floor
         min_soc = max(empty_soc, min(floor, soc))
         rule = MinSocRule(RULE_DAY_PLAN)
         target_floor_date, target_floor = None, None
@@ -1943,6 +1973,8 @@ def calculate_battery_data(
         sale_kwh=sale_kwh,
         pv_release_date=pv_release_date,
         pv_release=pv_release,
+        day_refit_hour=day_refit_hour,
+        day_refit_floor=day_refit_floor,
     )
     return min_soc_rounded, ledger, forced_charge, behind_charge_curve, rule
 
