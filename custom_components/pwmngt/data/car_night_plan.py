@@ -29,8 +29,9 @@ Rules (Claus 2026-12-18 / 2026-12-19):
   and never when the plan has no more periods: then it goes on until done.
 
 The house battery's plan counts on what the cars leave of the fuse
-(battery_shares(), step 3a). Not included yet: the house's own load, and
-which of the car and the battery gets an hour with no room for both (3b).
+(battery_shares(), step 3a). Not included: the house's own load. The car
+always gets its cheapest hours -- weighing it against the battery (3b) was
+dropped, as the night hours cost nearly the same (Claus 2026-12-28).
 
 Every period has its estimated "cost" (kr, at the purchase price), which
 the EV card shows after the times (Claus 2026-12-23).
