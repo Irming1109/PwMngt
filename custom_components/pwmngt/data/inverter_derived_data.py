@@ -345,6 +345,5 @@ class PwMngtPvDirectConsumptionDerivedSensor(_PwMngtDerivedSensor):
             house,
             (self._read(self._grid_id) or 0.0)
             * pv_properties.power_sign(self._entry, ENTITY_KEY_GRID_POWER),
-            (self._read(self._battery_id) or 0.0)
-            * pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER),
+            pv_properties.battery_power_w(self.hass, self._entry) or 0.0,
         )

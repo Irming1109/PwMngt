@@ -241,7 +241,6 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     CONF_ENTITY_MAP,
     DEFAULT_BATTERY_MIN_SOC,
-    ENTITY_KEY_BATTERY_POWER,
     ENTITY_KEY_BATTERY_SOC,
     ENTITY_KEY_MAIN_METER_POWER,
     GROWATT_MODBUS_HOUSE_CONSUMPTION,
@@ -1416,7 +1415,6 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
 
         entity_map = entry.options.get(CONF_ENTITY_MAP, {})
         self._soc_entity_id = entity_map.get(ENTITY_KEY_BATTERY_SOC) or None
-        self._battery_power_entity_id = entity_map.get(ENTITY_KEY_BATTERY_POWER) or None
         self._main_meter_entity_id = entity_map.get(ENTITY_KEY_MAIN_METER_POWER) or None
         self._house_entity_id = find_entity_by_name(
             hass, GROWATT_MODBUS_PLATFORM, GROWATT_MODBUS_HOUSE_CONSUMPTION
@@ -1540,9 +1538,7 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             )
 
     def _read_inputs(self) -> BatteryHoldInputs:
-        battery_power = self._read(self._battery_power_entity_id)
-        if battery_power is not None:
-            battery_power *= pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER)
+        battery_power = pv_properties.battery_power_w(self.hass, self._entry)
         command_entity_id = pv_properties.battery_command_entity_id(self.hass, self._entry)
         command_state = self.hass.states.get(command_entity_id) if command_entity_id else None
         limit = self._read(pv_properties.battery_data_entity_id(self.hass, self._entry))

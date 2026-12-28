@@ -11,7 +11,12 @@ from ..const import (
     DEFAULT_BATTERY_FACTOR,
     DEFAULT_BATTERY_MIN_SOC,
     DOMAIN,
+    ENTITY_KEY_BATTERY_POWER,
+    ENTITY_KEY_GRID_POWER,
     ENTITY_KEY_MAIN_METER_POWER,
+    ENTITY_KEY_PV1_POWER,
+    ENTITY_KEY_PV2_POWER,
+    ENTITY_KEY_PV3_POWER,
     ENTITY_KEY_SELL_FORCE_OVERRIDE,
     GRID_CONNECTION_OFF_GRID,
     GRID_CONNECTION_STATUS_KEYS,
@@ -21,8 +26,22 @@ from ..const import (
     POWER_SIGN_OPTIONS,
 )
 from ..helpers.entity_registry_helper import find_entity_by_name, find_entity_by_translation_key
+from ..helpers.state_helper import read_float_state
 
 _DEFAULT_HISTORY_PERIOD_DAYS = 7
+
+_PV_POWER_KEYS = (ENTITY_KEY_PV1_POWER, ENTITY_KEY_PV2_POWER, ENTITY_KEY_PV3_POWER)
+
+# Issue #233: the battery power's sign is checked from this many watts --
+# below it the inverter's own use and the sensors' timing blur the balance.
+_SIGN_CHECK_MIN_W = 1000.0
+# The other sign must make PV + grid + battery match the house within this
+# share of the battery power. The reported sign is then off by at least
+# 1.5 times the battery power, which no real reading is.
+_SIGN_CHECK_MAX_ERROR = 0.5
+# "source" of PwM PV's House power when PwMngt calculates it itself
+# (data/inverter_own_consumption.py).
+HOUSE_SOURCE_CALCULATED = "calculated"
 
 
 def power_sign(entry: ConfigEntry, entity_map_key: str) -> float:
@@ -34,6 +53,57 @@ def power_sign(entry: ConfigEntry, entity_map_key: str) -> float:
     are always 1.0."""
     option = POWER_SIGN_OPTIONS.get(entity_map_key)
     return -1.0 if option and entry.options.get(option) else 1.0
+
+
+def battery_sign_is_wrong(
+    battery_w: float, pv_w: float, grid_w: float, house_w: float
+) -> bool:
+    """Whether battery_w (normalized, positive = discharging) has the wrong
+    sign: only the opposite one makes PV + grid + battery match the house.
+
+    Issue #233 (Claus 2026-12-28): his growatt_modbus reported a steady
+    10.4 kW charge as +10.4 and -10.4 kW in turns. Read as a discharge, the
+    charge counted as the house's load, and the battery was turned down."""
+    if abs(battery_w) < _SIGN_CHECK_MIN_W:
+        return False
+    error_with_other_sign = abs(pv_w + grid_w - battery_w - house_w)
+    return error_with_other_sign < abs(battery_w) * _SIGN_CHECK_MAX_ERROR
+
+
+def battery_power_sign(hass: HomeAssistant, entry: ConfigEntry, raw_w: float) -> float:
+    """power_sign() for this raw Battery power reading, turned around when
+    the energy balance shows that the source got the sign wrong. Needs the
+    inverter's own house sensor: PwMngt's calculated house power is made
+    from the battery power, so it can't check it."""
+    sign = power_sign(entry, ENTITY_KEY_BATTERY_POWER)
+    if abs(raw_w) < _SIGN_CHECK_MIN_W:
+        return sign
+    house_id = house_power_entity_id(hass, entry)
+    house_state = hass.states.get(house_id) if house_id else None
+    if house_state is None or house_state.attributes.get("source") in (None, HOUSE_SOURCE_CALCULATED):
+        return sign
+    entity_map = entry.options.get(CONF_ENTITY_MAP, {})
+
+    def read(key: str) -> float | None:
+        entity_id = entity_map.get(key)
+        return read_float_state(hass.states.get(entity_id)) if entity_id else None
+
+    house = read_float_state(house_state)
+    grid = read(ENTITY_KEY_GRID_POWER)
+    if house is None or grid is None:
+        return sign
+    pv = sum(read(key) or 0.0 for key in _PV_POWER_KEYS)
+    grid *= power_sign(entry, ENTITY_KEY_GRID_POWER)
+    return -sign if battery_sign_is_wrong(raw_w * sign, pv, grid, house) else sign
+
+
+def battery_power_w(hass: HomeAssistant, entry: ConfigEntry) -> float | None:
+    """Battery power (W, positive = discharging) straight from the source,
+    with its sign checked -- every reader of the source goes through this.
+    None when it isn't mapped or can't be read."""
+    entity_id = entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_BATTERY_POWER)
+    raw = read_float_state(hass.states.get(entity_id)) if entity_id else None
+    return None if raw is None else raw * battery_power_sign(hass, entry, raw)
 
 
 def _pv_entity_id(hass: HomeAssistant, entry: ConfigEntry, platform: str, key: str) -> str | None:

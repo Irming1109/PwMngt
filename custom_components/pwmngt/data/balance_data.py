@@ -309,15 +309,12 @@ class PwMngtBalanceDataSensor(RestoreEntity, SensorEntity):
         for the math and write its result out.
         """
         grid_power = read_float_state(self.hass.states.get(self._grid_entity_id))
-        battery_power = read_float_state(
-            self.hass.states.get(self._battery_entity_id)
-        )
+        battery_power = pv_properties.battery_power_w(self.hass, self._entry)
         if grid_power is None or battery_power is None:
             return
-        # Normalized to grid positive = buying, battery positive =
-        # discharging (the wizard's "invert sign" options).
+        # Normalized to grid positive = buying (the wizard's "invert sign"
+        # option); battery_power_w() is positive = discharging already.
         grid_power *= pv_properties.power_sign(self._entry, ENTITY_KEY_GRID_POWER)
-        battery_power *= pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER)
 
         status = grid_power
         if not self._battery_charging_on_command():

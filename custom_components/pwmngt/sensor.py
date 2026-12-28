@@ -1191,6 +1191,8 @@ class PwMngtPvMirrorSensor(_PwMngtMirrorSensor):
         self._source_entity_id = entity_map.get(entity_map_key) or None
         self._value_factor = pv_properties.power_sign(entry, entity_map_key)
         self._ignore_zero_after_restart = entity_map_key == ENTITY_KEY_BATTERY_SOC
+        self._entry = entry
+        self._is_battery_power = entity_map_key == ENTITY_KEY_BATTERY_POWER
         if self._source_entity_id is None:
             if zero_if_unconfigured:
                 # Not installed -- 0 W is the correct reading, not
@@ -1207,6 +1209,14 @@ class PwMngtPvMirrorSensor(_PwMngtMirrorSensor):
                 "Options -> Solar PV Plant), it will stay unavailable",
                 self.entity_description.key,
             )
+
+    @callback
+    def _apply_source_state(self, source_state) -> None:
+        # Issue #233: the source can get the battery power's sign wrong.
+        raw = read_float_state(source_state) if self._is_battery_power else None
+        if raw is not None:
+            self._value_factor = pv_properties.battery_power_sign(self.hass, self._entry, raw)
+        super()._apply_source_state(source_state)
 
 
 class PwMngtHubMirrorSensor(_PwMngtMirrorSensor):
@@ -1409,6 +1419,8 @@ class PwMngtGridSplitSensor(SensorEntity):
         # The split assumes Grid power positive = buying -- see
         # pv_properties.power_sign().
         self._sign = pv_properties.power_sign(entry, entity_map_key)
+        self._entry = entry
+        self._is_battery_power = entity_map_key == ENTITY_KEY_BATTERY_POWER
         if not self._source_entity_id:
             LOGGER.warning(
                 "PwMngt: no source entity configured for '%s' (set it under "
@@ -1442,7 +1454,13 @@ class PwMngtGridSplitSensor(SensorEntity):
             self._attr_available = False
             self.async_write_ha_state()
             return
-        self._attr_native_value = self._split_fn(value * self._sign)
+        # Issue #233: the source can get the battery power's sign wrong.
+        sign = (
+            pv_properties.battery_power_sign(self.hass, self._entry, value)
+            if self._is_battery_power
+            else self._sign
+        )
+        self._attr_native_value = self._split_fn(value * sign)
         self._attr_available = True
         self.async_write_ha_state()
 

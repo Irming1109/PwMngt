@@ -1770,15 +1770,10 @@ class PwMngtBatteryChargeLevelController:
     def _battery_is_charging(self) -> bool:
         """True while Battery power shows charging -- and while it is
         missing, so an unavailable sensor never ends a manual charge."""
-        power = (
-            read_float_state(self.hass.states.get(self._battery_power_entity_id))
-            if self._battery_power_entity_id
-            else None
-        )
+        power = self._read_battery_power()
         if power is None:
             return True
         # Normalized: positive = discharging, so charging is negative.
-        power *= pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER)
         return -power >= _MANUAL_CHARGING_MIN_W
 
     def _end_manual_charge(self, reason: str) -> None:
@@ -2156,14 +2151,7 @@ class PwMngtBatteryChargeLevelController:
 
     def _read_battery_power(self) -> float | None:
         """Battery power, normalized: positive = discharging."""
-        power = (
-            read_float_state(self.hass.states.get(self._battery_power_entity_id))
-            if self._battery_power_entity_id
-            else None
-        )
-        if power is None:
-            return None
-        return power * pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER)
+        return pv_properties.battery_power_w(self.hass, self._entry)
 
     def _step_allowed(self, result: str, no_wait: bool = False) -> bool:
         """Issue #15's step-up wait (see module docstring): records a step
@@ -2445,16 +2433,8 @@ class PwMngtBatteryChargeLevelController:
         command = self.hass.states.get(entity_id) if entity_id else None
         if command is None or not currently_charging(command.state):
             return 0.0
-        power = (
-            read_float_state(self.hass.states.get(self._battery_power_entity_id))
-            if self._battery_power_entity_id
-            else None
-        )
-        measured = 0.0
-        if power is not None:
-            # Normalized: positive = discharging, so charging is negative.
-            power *= pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER)
-            measured = max(-power, 0.0)
+        # Normalized: positive = discharging, so charging is negative.
+        measured = max(-(self._read_battery_power() or 0.0), 0.0)
         since_set = (dt_util.utcnow() - command.last_changed).total_seconds()
         if since_set < _CHARGE_START_GRACE_SECONDS:
             # Issue #27 -- see _CHARGE_START_GRACE_SECONDS.

@@ -148,7 +148,6 @@ from ..helpers.statistics_helper import (
 from ..properties import charger_properties, pv_properties
 from . import DATA_SENSOR_STATE
 from .charge_speed import measure_losses, measure_start, periods_from_statistics
-from .inverter_own_consumption import HOUSE_SOURCE_CALCULATED
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1389,7 +1388,7 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
         max_charge_w = read_float_state(hass.states.get(max_charge_id))
         if (
             house is None
-            or house.attributes.get("source") in (None, HOUSE_SOURCE_CALCULATED)
+            or house.attributes.get("source") in (None, pv_properties.HOUSE_SOURCE_CALCULATED)
             or not max_charge_w
         ):
             return

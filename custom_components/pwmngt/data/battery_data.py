@@ -2158,6 +2158,8 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
         """A power field from the wizard's entity map (W), normalized with
         the wizard's "invert sign" (pv_properties.power_sign()); None
         when unmapped or unknown."""
+        if entity_map_key == ENTITY_KEY_BATTERY_POWER:
+            return pv_properties.battery_power_w(self.hass, self._entry)
         entity_id = self._entry.options.get(CONF_ENTITY_MAP, {}).get(entity_map_key)
         power = read_float_state(self.hass.states.get(entity_id)) if entity_id else None
         if power is None:

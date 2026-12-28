@@ -106,7 +106,6 @@ PwM_HOUSE_POWER_SENSORS: list[SensorEntityDescription] = [
         native_unit_of_measurement="W",
     ),
 ]
-HOUSE_SOURCE_CALCULATED = "calculated"
 
 
 # ---------------------------------------------------------------------------
@@ -253,8 +252,7 @@ class PwMngtInverterOwnConsumptionSensor(SensorEntity):
                 sum(self._read(entity_id) or 0.0 for entity_id in self._pv_ids),
                 (self._read(self._grid_id) or 0.0)
                 * pv_properties.power_sign(self._entry, ENTITY_KEY_GRID_POWER),
-                (self._read(self._battery_id) or 0.0)
-                * pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER),
+                pv_properties.battery_power_w(self.hass, self._entry) or 0.0,
                 house,
             )
             self._samples.append((now, raw))
@@ -313,7 +311,7 @@ class PwMngtHousePowerSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        return {"source": self._house_id or HOUSE_SOURCE_CALCULATED}
+        return {"source": self._house_id or pv_properties.HOUSE_SOURCE_CALCULATED}
 
     def _read(self, entity_id: str | None) -> float | None:
         return read_float_state(self.hass.states.get(entity_id)) if entity_id else None
@@ -333,8 +331,7 @@ class PwMngtHousePowerSensor(SensorEntity):
                 value = max(
                     sum(self._read(entity_id) or 0.0 for entity_id in self._pv_ids)
                     + grid * pv_properties.power_sign(self._entry, ENTITY_KEY_GRID_POWER)
-                    + (self._read(self._battery_id) or 0.0)
-                    * pv_properties.power_sign(self._entry, ENTITY_KEY_BATTERY_POWER),
+                    + (pv_properties.battery_power_w(self.hass, self._entry) or 0.0),
                     0.0,
                 )
         new_value = None if value is None else round(value)

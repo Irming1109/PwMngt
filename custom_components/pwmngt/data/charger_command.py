@@ -2626,6 +2626,8 @@ class ChargerCommandController:
         return dict(state.attributes) if state is not None else {}
 
     def _map_power(self, key: str) -> float | None:
+        if key == ENTITY_KEY_BATTERY_POWER:
+            return pv_properties.battery_power_w(self.hass, self.entry)
         entity_id = self.entry.options.get(CONF_ENTITY_MAP, {}).get(key)
         value = _float(self._state(entity_id))
         if value is None:
