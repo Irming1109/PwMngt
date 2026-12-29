@@ -105,6 +105,8 @@ REASON_CHOSEN = "chosen"
 SPLIT_MIN_SAVING_KR = 2.0
 # Below this (kWh) nothing is left to charge.
 _MIN_KWH = 0.05
+# How far (points) below its charge limit a full car's own battery level may be.
+_FULL_MARGIN_PCT = 5
 # The km are whole numbers and a start takes a few minutes, so a little
 # less than planned isn't falling behind.
 BEHIND_KWH = 0.5
@@ -264,6 +266,18 @@ def night_order(
     return None
 
 
+def is_daily_car_full(control: ChargerControl, car: Car | None, car_state: CarState) -> bool:
+    """Issue #235: a car that filled up needs no daily charge until it has
+    charged again or been unplugged, though the daily km aren't reached. The
+    car's own battery level wins: it may have stopped early, or used power
+    since. A stated level is only a guess, so there the car's stop counts."""
+    if not control.filled_up:
+        return False
+    if car is None or not car.intelligent or not car_state.known or car_state.soc is None:
+        return True
+    return car_state.soc >= car.charge_limit - _FULL_MARGIN_PCT
+
+
 def plan_phases(charger: ChargerInputs, control: ChargerControl) -> tuple[int, bool]:
     """The phases to plan with, and whether they are known. An order
     switches an Easee up to 3 phases, so what it charges on now (1 phase
@@ -321,7 +335,7 @@ def plan_night(
     if order is None:
         return none(REASON_NO_ORDER)
     plan.mode, plan.km, plan.full = order
-    if charger.state == STATE_NO_DEMAND:
+    if charger.state == STATE_NO_DEMAND or (plan.mode == MODE_DAILY and charger.daily_car_full):
         return none(REASON_CAR_FULL)
     if plan.mode == MODE_TONIGHT:
         plan.end_hour = control.tonight_end_hour
@@ -729,6 +743,7 @@ class NightPlanner:
             self._failed.discard(charger_id)
         except Exception:  # noqa: BLE001
             charger.night_hold = False
+            charger.daily_car_full = False
             self.plans.pop(charger_id, None)
             self._followed.discard(charger_id)
             if charger_id not in self._failed:
@@ -746,6 +761,7 @@ class NightPlanner:
     ) -> bool:
         car = cars.current_car(self._entry, charger_id)
         car_state = cars.states.get(charger_id) or CarState()
+        charger.daily_car_full = is_daily_car_full(control, car, car_state)
         signature = order_signature(charger, control, car, cars.session(charger_id).stated_at)
         plan = self.plans.get(charger_id)
         if plan is None or not keep_plan(

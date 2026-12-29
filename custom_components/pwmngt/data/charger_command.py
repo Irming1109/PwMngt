@@ -455,6 +455,8 @@ class ChargerInputs:
     # Issue #198: "Charge tonight" or the daily charge waits for a cheaper hour
     # (data/car_night_plan.py).
     night_hold: bool = False
+    # Issue #235: the car filled up and hasn't charged since -- no daily charge.
+    daily_car_full: bool = False
 
 
 @dataclass
@@ -580,8 +582,14 @@ class ChargerControl:
     order_replaced: bool = False
     # The car took no more power -- kept until it charges again or is
     # unplugged: "No demand" is gone seconds later, when the charger is
-    # stopped (Claus 2026-12-21). Only shown, nothing is decided from it.
+    # stopped (Claus 2026-12-21). Only shown, nothing is decided from it: a
+    # car that doesn't wake up reports "No demand" too.
     car_full: bool = False
+    # Issue #235: the car went from charging straight to "No demand" by
+    # itself, so it really is full -- kept like car_full, and skips the daily
+    # charge. took_power: it has charged since it was last stopped.
+    filled_up: bool = False
+    took_power: bool = False
     # Issue #229 (data/car_charge_alert.py): what just went wrong with the
     # night's charge, since when the car has taken no power though it had
     # started, and what the user was last told.
@@ -1241,6 +1249,7 @@ def wanted_order(
         and not charger.skip_tonight
         and period_ok(now, charger.every_day)
         and not charger.night_hold
+        and not charger.daily_car_full
     ):
         km, full = daily_missing(charger)
         if km is not None or full:
@@ -1293,13 +1302,20 @@ def note_failure(charger: ChargerInputs, control: ChargerControl, now: datetime)
 
 
 def note_car_full(charger: ChargerInputs, control: ChargerControl) -> None:
-    """Remember for the card that the car is full (ChargerControl.car_full)."""
+    """Remember that the car is full: for the card (car_full), and for the
+    daily charge when it is certain (filled_up)."""
     if charger.state == STATE_NO_DEMAND:
         control.car_full = True
-    elif charger.state == STATE_NO_CAR or (
-        charger.state in _ACTIVE_STATES and (charger.power_w or 0) >= _CHARGING_AGAIN_W
-    ):
+        # Not when PwMngt has just stopped it: then the car didn't.
+        if control.took_power and control.command == COMMAND_CHARGE:
+            control.filled_up = True
+        control.took_power = False
+    elif charger.state == STATE_NO_CAR or is_charging(charger):
         control.car_full = False
+        control.filled_up = False
+        control.took_power = charger.state != STATE_NO_CAR
+    elif charger.state in _IDLE_STATES:
+        control.took_power = False
 
 
 def operator_phases(charger: ChargerInputs, control: ChargerControl) -> int:
