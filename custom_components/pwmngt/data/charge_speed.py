@@ -25,6 +25,10 @@ Rules:
   with RESERVE_HOURS to spare; otherwise the normal rules decide.
 - Without a (recent) measurement of "Charge 50", a planned hour may run at it
   to measure it, when that costs at most LEARN_MAX_COST_KR.
+- In a night a car charges (Claus 2026-12-29: in winter that is nearly every
+  night): "Charge 50" only in the hours without a car. An hour with one runs
+  at up to "Charge 75", as the fuse allows, and counts as the part of an hour
+  the car leaves the battery (battery_car_room.py) -- also in the reserve.
 
 "Charge 100" (issue #221, Claus 2026-12-26) -- a big charge the cheap hours
 are too few for: on 2026-12-27 Claus's battery needed 70 kWh, and the hours
@@ -45,10 +49,11 @@ Not counted: the house's own use in a charge hour (the grid covers it then)
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from statistics import median
+
+from .battery_car_room import MIN_SHARE, share_of
 
 SLOW = 50
 FAST = 75
@@ -224,12 +229,17 @@ def _fill(chunks: list[tuple[float, int, int, float]], need_kwh: float) -> tuple
 
 
 def _reserve_ok(
-    hour: int, given_kwh: float, hours: dict[int, float], need_kwh: float, fast_kwh: float
+    hour: int,
+    given_kwh: float,
+    hours: dict[int, float],
+    need_kwh: float,
+    fast_kwh: float,
+    car_shares: dict[int, float] | None,
 ) -> bool:
     """The hours after this one can finish the charge at "Charge 75", with
-    RESERVE_HOURS to spare."""
+    RESERVE_HOURS to spare -- an hour a car charges in counts as its share."""
     left = max(need_kwh * _CHARGETIME_SAFETY_MARGIN - given_kwh, 0.0)
-    after = sum(1 for other in hours if other > hour)
+    after = sum(share_of(car_shares, other) for other in hours if other > hour)
     return (after - RESERVE_HOURS) * fast_kwh >= left
 
 
@@ -241,11 +251,15 @@ def choose_level(
     slow: LevelCost | None,
     fast: LevelCost | None,
     running: bool,
+    car_shares: dict[int, float] | None = None,
 ) -> int | None:
     """The level (%) for this hour -- 0 = leave it out for cheaper hours --
     or None when the normal rules are to decide. planned: the plan's charge
     hours from this one on -> price; free: the night's other hours. running:
-    the slower charge was already chosen earlier tonight."""
+    the slower charge was already chosen earlier tonight. car_shares: the
+    hours a car charges in -> how much of a "Charge 75" hour is left for the
+    battery."""
+    cars = car_shares or {}
     hours = {**free, **planned}
     if slow is None or fast is None or need_kwh <= 0 or not planned or hour not in hours:
         return None
@@ -260,13 +274,21 @@ def choose_level(
         return None  # The loss doesn't grow with the power.
 
     _, normal_cost, missing = _fill(
-        [(price * fast.factor, h, FAST, fast.battery_kwh) for h, price in planned.items()], need_kwh
+        [
+            (price * fast.factor, h, FAST, fast.battery_kwh * share_of(cars, h))
+            for h, price in planned.items()
+        ],
+        need_kwh,
     )
     if missing:
         # The night's extension (#22/#157) is needed: no time to spare.
         return None
     chunks = []
     for h, price in hours.items():
+        if h in cars:
+            if cars[h] >= MIN_SHARE:
+                chunks.append((price * fast.factor, h, FAST, fast.battery_kwh * cars[h]))
+            continue
         chunks.append((price * slow.factor, h, SLOW, slow.battery_kwh))
         chunks.append((price * extra_factor, h, FAST, extra_kwh))
     levels, cost, _ = _fill(chunks, need_kwh)
@@ -274,8 +296,8 @@ def choose_level(
     if saving < (0.005 if running else MIN_SAVING_KR):
         return None
     level = levels.get(hour, 0)
-    given = {0: 0.0, SLOW: slow.battery_kwh, FAST: fast.battery_kwh}[level]
-    return level if _reserve_ok(hour, given, hours, need_kwh, fast.battery_kwh) else None
+    given = {0: 0.0, SLOW: slow.battery_kwh, FAST: fast.battery_kwh * share_of(cars, hour)}[level]
+    return level if _reserve_ok(hour, given, hours, need_kwh, fast.battery_kwh, cars) else None
 
 
 def choose_boost(
@@ -326,23 +348,29 @@ def may_learn(
     free: dict[int, float],
     need_kwh: float,
     fast: LevelCost | None,
+    car_shares: dict[int, float] | None = None,
 ) -> bool:
     """Whether this hour, which would run at "Charge 75", can run at "Charge
-    50" to measure it: there is a full hour's charge left, time to spare, and
-    what is moved to the cheapest unused hour costs next to nothing."""
-    if fast is None or hour not in planned or need_kwh < fast.battery_kwh:
+    50" to measure it: no car charges in it, there is a full hour's charge
+    left, time to spare, and what is moved to the cheapest unused hour costs
+    next to nothing. car_shares: as in choose_level()."""
+    cars = car_shares or {}
+    if fast is None or hour not in planned or hour in cars or need_kwh < fast.battery_kwh:
         return False
     hours = {**free, **planned}
     slow_kwh = fast.battery_kwh * SLOW / FAST
-    if not _reserve_ok(hour, slow_kwh, hours, need_kwh, fast.battery_kwh):
-        return False
-    later = sorted(price for h, price in hours.items() if h > hour)
-    # The hours after this one the rest of the charge fills anyway.
-    used = math.ceil((need_kwh - fast.battery_kwh) / fast.battery_kwh)
-    if used >= len(later):
+    if not _reserve_ok(hour, slow_kwh, hours, need_kwh, fast.battery_kwh, cars):
         return False
     moved_kwh = fast.battery_kwh - slow_kwh
-    return moved_kwh * (later[used] - planned[hour]) <= LEARN_MAX_COST_KR
+    left_kwh = need_kwh - fast.battery_kwh
+    for price, later in sorted((price, h) for h, price in hours.items() if h > hour):
+        room_kwh = fast.battery_kwh * share_of(cars, later)
+        if left_kwh > 1e-6:
+            # An hour the rest of the charge fills anyway.
+            left_kwh -= room_kwh
+        elif room_kwh >= moved_kwh:
+            return moved_kwh * (price - planned[hour]) <= LEARN_MAX_COST_KR
+    return False
 
 
 def periods_from_statistics(

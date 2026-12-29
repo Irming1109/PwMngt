@@ -226,8 +226,9 @@ installation's own measured loss makes "Charge 50" in more hours cheaper than
 "Charge 75" in fewer, a "yes_today" charge runs that way in the hours 0-5 --
 see data/charge_speed.py for the rules. Decided when an hour starts, and kept
 for that hour: "Charge 50", "Charge 75", or left out (also a planned hour);
-or not at all, and then everything above decides. Never in a night a car
-charges, nor near the end of a charge to 100 % (#218).
+or not at all, and then everything above decides. In a night a car charges,
+only in the hours without the car (Claus 2026-12-29). Never near the end of a
+charge to 100 % (#218).
 
 New in PwMngt (issue #221, Claus 2026-12-26): "Charge 100" in an hour 0-5
 when the cheap hours are too few for a big charge -- the same file has the
@@ -267,7 +268,7 @@ from ..select import (
     signal_set_battery_command,
 )
 from . import charge_speed
-from .battery_car_room import pick_hours, share_of
+from .battery_car_room import pick_hours, share_of, shares_differ
 from .power_budget import (
     CHARGE_SETTLE,
     BatteryWish,
@@ -1049,9 +1050,10 @@ class PwMngtBatteryChargeLevelController:
         self._skip_logged: tuple[str, int] | None = None
         self._tomorrow_prices_entity_id: str | None = None
         # Issue #222: the level chosen for (date, hour, target, a car charges
-        # now, a car charges tonight); the date the
+        # now), and the cars' hours it was chosen with; the date the
         # slower charge is in use; (date, hours) "Charge 50" was measured in.
-        self._speed: tuple[tuple[str, int, float, bool, bool], int | None] | None = None
+        self._speed: tuple[tuple[str, int, float, bool], int | None] | None = None
+        self._speed_shares: dict[int, float] = {}
         self._slow_night: str | None = None
         # Issue #221: the date "Charge 100" is in use.
         self._boost_night: str | None = None
@@ -1518,7 +1520,7 @@ class PwMngtBatteryChargeLevelController:
 
     def _charge_speed(self, inputs: BatteryChargeLevelInputs, now) -> int | None:
         """Issue #222/#221: BatteryChargeLevelInputs.speed_pct, decided once
-        per hour (again when the target changes)."""
+        per hour (again when the target or the cars' hours change)."""
         hour = now.hour
         today = now.date().isoformat()
         if (
@@ -1536,10 +1538,23 @@ class PwMngtBatteryChargeLevelController:
             return None
         # A car plugged in or ordered during the hour decides again at once.
         car_now = self._car_charges_now()
-        car_tonight = self._car_charges_tonight(inputs, hour)
-        key = (today, hour, inputs.battery_target, car_now, car_tonight)
-        if self._speed is not None and self._speed[0] == key:
+        car_shares = {
+            h: share
+            for h, share in (inputs.hour_shares or {}).items()
+            if hour <= h < _NIGHT_END_HOUR
+        }
+        key = (today, hour, inputs.battery_target, car_now)
+        if (
+            self._speed is not None
+            and self._speed[0] == key
+            and car_shares.keys() == self._speed_shares.keys()
+            and not shares_differ(car_shares, self._speed_shares)
+        ):
             return self._speed[1]
+        # A car that charges outside its planned hours ("Charge now", or
+        # longer than planned): nobody knows for how long, so the battery
+        # needs its normal speed.
+        car_unplanned = car_now and hour not in car_shares
         prices = hub_properties.electricity_prices_today(self.hass, self._entry, today)
         ahead = [h for h in range(hour, _NIGHT_END_HOUR) if h not in inputs.cheap_hours]
         planned = inputs.hours_ahead
@@ -1554,9 +1569,16 @@ class PwMngtBatteryChargeLevelController:
         fast = charge_speed.level_cost(losses, charge_speed.FAST, max_charge_w)
         slow = charge_speed.level_cost(losses, charge_speed.SLOW, max_charge_w)
         level = None
-        if not car_tonight:
+        if not car_unplanned:
             level = charge_speed.choose_level(
-                hour, planned, free, need_kwh, slow, fast, running=self._slow_night == today
+                hour,
+                planned,
+                free,
+                need_kwh,
+                slow,
+                fast,
+                running=self._slow_night == today,
+                car_shares=car_shares,
             )
         if level is not None:
             self._slow_night = today
@@ -1573,16 +1595,17 @@ class PwMngtBatteryChargeLevelController:
             level = charge_speed.BOOST
             self._boost_night = today
         elif (
-            not car_tonight
+            not car_now
             and charge_speed.needs_learning(losses, now.date())
             and self._learned_hours(today) < _LEARN_HOURS_PER_NIGHT
-            and charge_speed.may_learn(hour, planned, free, need_kwh, fast)
+            and charge_speed.may_learn(hour, planned, free, need_kwh, fast, car_shares)
             and calculate_battery_charge_level(inputs)[0] == f"charge_now_{charge_speed.FAST}"
         ):
             level = charge_speed.SLOW
             self._learned = (today, self._learned_hours(today) + 1)
         LOGGER.debug("PwMngt: charge speed for hour %02d: %s (need %.1f kWh)", hour, level, need_kwh)
         self._speed = (key, level)
+        self._speed_shares = car_shares
         return level
 
     def _learned_hours(self, today: str) -> int:
@@ -1592,13 +1615,6 @@ class PwMngtBatteryChargeLevelController:
         """An ordered car charge runs or waits to start."""
         budget = get_budget(self._entry.entry_id)
         return budget.active and bool(budget.cars)
-
-    def _car_charges_tonight(self, inputs: BatteryChargeLevelInputs, hour: int) -> bool:
-        """An ordered car charge runs, or is planned for the rest of the
-        night -- the battery then needs its speed."""
-        return self._car_charges_now() or any(
-            hour <= h < _NIGHT_END_HOUR for h in inputs.hour_shares or {}
-        )
 
     def _hour_shares(self, now) -> dict[int, float]:
         """Issue #198: BatteryChargeLevelInputs.hour_shares -- today's hours,
