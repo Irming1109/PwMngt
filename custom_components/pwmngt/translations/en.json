@@ -818,7 +818,14 @@
               "combined_limit": "Turned down for the chargers' combined maximum",
               "waiting_for_cheap_hours": "Waiting for cheaper hours",
               "waking_car": "Waking the car",
-              "car_not_starting": "The car doesn't charge"
+              "car_not_starting": "The car doesn't charge",
+              "battery_adapt": "Charging from the house battery",
+              "battery_max": "Charging at full power, the house battery helps",
+              "battery_waits": "Waiting - another car is charging",
+              "battery_stop_soc": "The house battery reached its stop level",
+              "battery_grid_charge": "The house battery started charging from the grid",
+              "battery_taken": "The other charger took over the house battery",
+              "battery_unavailable": "The house battery can't be used now"
             }
           },
           "stage": {
@@ -1096,6 +1103,32 @@
         "car_km": {
           "name": "On the car now (km)",
           "description": "The km the car shows, instead of percent."
+        },
+        "battery_way": {
+          "name": "House battery",
+          "description": "For Charge now only: adapt (the charger follows what the house battery can deliver) or max (the charger charges at full power and the grid delivers the rest)."
+        },
+        "battery_stop_soc": {
+          "name": "Stop discharging at",
+          "description": "The house battery percent where it stops charging the car. With adapt the charge ends there, with max it goes on from the grid."
+        }
+      }
+    },
+    "set_car_battery": {
+      "name": "Set car battery",
+      "description": "Changes or stops the house battery's part of a running Charge now, without counting the km again.",
+      "fields": {
+        "charger": {
+          "name": "Charger",
+          "description": "The charger (charger1 or charger2)."
+        },
+        "battery_way": {
+          "name": "House battery",
+          "description": "adapt, max or off (the car goes on from the grid)."
+        },
+        "battery_stop_soc": {
+          "name": "Stop discharging at",
+          "description": "The house battery percent where it stops charging the car. With adapt the charge ends there, with max it goes on from the grid."
         }
       }
     },
@@ -1239,6 +1272,21 @@
     },
     "charger_operator_control": {
       "message": "{charger} is run by Enkel Energi right now, so it can't be controlled from Home Assistant."
+    },
+    "car_battery_no_control": {
+      "message": "The house battery can only be used while Charger control is on."
+    },
+    "car_battery_not_now": {
+      "message": "The house battery can't charge the car right now."
+    },
+    "car_battery_stop_soc": {
+      "message": "Pick a stop level between {lowest}% and the house battery's {soc}%."
+    },
+    "car_battery_no_charge": {
+      "message": "There is no Charge now to change."
+    },
+    "car_battery_now_only": {
+      "message": "The house battery can only be used for Charge now."
     }
   }
 }

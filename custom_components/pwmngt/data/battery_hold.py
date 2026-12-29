@@ -215,6 +215,11 @@ next cloud.
 
 Triggers (as Node-RED): every minute, and whenever PV total, battery_data
 or battery_command changes -- plus battery_mode, for the manual pause.
+
+A car charging from the battery (issue #200): that car counts as the house's
+use, and only the other chargers are kept out of the battery; the tenants
+aren't covered meanwhile. A car locked at its SoC is also held below the
+winter limit -- otherwise it went on using the battery after its stop SoC.
 """
 
 from __future__ import annotations
@@ -236,7 +241,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import event
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import dt as dt_util
 
@@ -256,6 +261,7 @@ from ..properties import charger_properties, pv_properties
 from ..select import signal_set_battery_command
 from .battery_car_room import share_of
 from .battery_charge_decision import charge_room_pct, effective_max_charge
+from .car_battery import granted, signal_car_battery
 from .power_budget import get_budget
 
 LOGGER = logging.getLogger(__name__)
@@ -637,6 +643,10 @@ class BatteryHoldInputs:
     # the charger has no power sensor).
     car_charging: bool = False
     car_power_w: float | None = None
+    # Issue #200: a car holds the battery at its SoC (battery_data's
+    # car_lock) -- also below the winter limit, or a car that had used the
+    # battery down to its stop SoC would go on using it.
+    car_locked: bool = False
     # battery_data's behind_charge_curve: the PV surplus goes to the
     # battery first while a car charges.
     behind_charge_curve: bool = False
@@ -1216,11 +1226,12 @@ def calculate_battery_hold(state: BatteryHoldState, inputs: BatteryHoldInputs) -
             should_hold = False
         else:
             status = STATUS_WAITING_MIN_SWITCH_TIME
-    elif (
-        (limit < inputs.winter_limit and not inputs.grid_energy)
-        if inputs.winter
-        else (limit <= _FLOOR_LIMIT)
-    ) or limit <= _FLOOR_LIMIT:
+    elif limit <= _FLOOR_LIMIT or (
+        inputs.winter
+        and limit < inputs.winter_limit
+        and not inputs.grid_energy
+        and not (inputs.car_locked and soc <= limit)
+    ):
         # No (relevant) limit: always normal operation, at once.
         should_hold = False
         status = (
@@ -1445,6 +1456,12 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
         self.async_on_remove(
             charger_properties.async_track_car_charging(self.hass, self._entry, self._handle_trigger)
         )
+        # Issue #200: a car starts or stops charging from the battery.
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, signal_car_battery(self._entry.entry_id), self._handle_trigger
+            )
+        )
         # Issue #42: collect House Consumption readings for the median --
         # no run of its own, the hold keeps its own triggers.
         if self._house_entity_id:
@@ -1557,6 +1574,9 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
         off, or outside the hours tenants_allowed() and (issue #232)
         _spare_floor() give them."""
         if limit is None or not pv_properties.tenants_cover_on(self.hass, self._entry):
+            return {}
+        if granted(self._entry.entry_id) is not None:
+            # Issue #200: down to the stop SoC the battery is the car's.
             return {}
         now = dt_util.now()
         day = self._tenants_day(now)
@@ -1726,11 +1746,18 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
 
     def _read_car_charging(self) -> dict[str, Any]:
         """Issue #33: car_charging/car_power_w/behind_charge_curve for
-        BatteryHoldInputs."""
-        car = charger_properties.car_charging(self.hass, self._entry)
+        BatteryHoldInputs. Issue #200: without the car the battery may
+        charge -- that one counts as the house's."""
+        grant = granted(self._entry.entry_id)
+        car = charger_properties.car_charging(
+            self.hass, self._entry, skip_charger=grant.charger_id if grant is not None else None
+        )
         entity_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
+        if grant is not None:
+            return {"car_charging": car.charging, "car_power_w": car.power_w}
         return {
+            "car_locked": bool(state and state.attributes.get("car_lock") is not None),
             "car_charging": car.charging,
             "car_power_w": car.power_w,
             "behind_charge_curve": bool(state and state.attributes.get("behind_charge_curve")),

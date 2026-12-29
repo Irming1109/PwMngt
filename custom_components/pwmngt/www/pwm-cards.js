@@ -5385,6 +5385,7 @@ const PWM_PLAN_TEXTS = {
       pv_release: ["PV energy used in a dear hour", "Solar energy above the evening reserve is used in today's dearest hours instead of after 21:00."],
       sale: ["Selling from the battery", "The battery sells to the grid in a dear hour, down to the hour's floor - slower near the floor. Once it is reached, the battery covers the house for the rest of the hour."],
       grid_charge: ["Grid charge", "The battery charges from the grid in a cheap hour, up to tonight's charge level."],
+      car_battery: ["Car charges from the battery", "You let Charge now use the house battery, down to the stop level you chose. The other rules wait meanwhile."],
       car: ["Car charging – battery held", "A car is charging, so the battery is held and doesn't cover the car."],
       blocked: ["Charging blocked", "Charging is blocked, and the battery is held at its SoC."],
       unknown: ["Waiting for tomorrow's prices", "Tomorrow's prices come around noon. Only then is the night planned."],
@@ -5431,6 +5432,7 @@ const PWM_PLAN_TEXTS = {
       pv_release: ["PV-strøm bruges i en dyr time", "Solstrøm over aftenreserven bruges i dagens dyreste timer i stedet for efter kl. 21."],
       sale: ["Salg fra batteriet", "Batteriet sælger til nettet i en dyr time ned til timens gulv - langsommere tæt på gulvet. Når det er nået, dækker batteriet huset resten af timen."],
       grid_charge: ["Netladning", "Batteriet lades fra nettet i en billig time op til nattens ladeprocent."],
+      car_battery: ["Bilen lader fra batteriet", "Du har ladet Lad nu bruge husbatteriet ned til det stop-niveau, du valgte. De andre regler venter imens."],
       car: ["Bil lader – batteriet holdes", "En bil lader, så batteriet holdes og ikke dækker bilen."],
       blocked: ["Ladning blokeret", "Ladning er blokeret, og batteriet holdes på sin SoC."],
       unknown: ["Afventer morgendagens priser", "Morgendagens priser kommer ved middagstid. Først da planlægges natten."],
@@ -5456,6 +5458,7 @@ const PWM_PLAN_RULE_COLORS = {
   hold: "#8d6e63",
   free: "#9e9e9e",
   car: "#ef6c00",
+  car_battery: "#d81b60",
   blocked: "#e53935",
 };
 const PWM_PLAN_UNKNOWN_COLOR = "#9e9e9e";
@@ -6206,7 +6209,47 @@ const PWM_EV_TEXTS = {
       waiting_for_cheap_hours: "Waiting for cheaper hours",
       waking_car: "The car doesn't start – trying again",
       car_not_starting: "The car doesn't charge – the charger is ready",
+      battery_waits: "Waiting – another car is charging, so the house battery is held",
     },
+    // Issue #200: "Charge now" with the house battery.
+    batteryUse: "Use the house battery",
+    batteryOnSub: "Only for this charge",
+    batteryOffSub: "The battery is held, and the car charges from the grid",
+    batteryBlocked: {
+      grid_charge: "Not now – the battery is charging from the grid",
+      manual_mode: "Not while the battery control is set to manual",
+      off_grid: "Not during a power cut",
+      low_soc: "Not now – the battery is empty",
+      unknown: "Not now – no data from the battery",
+    },
+    batteryAdapt: "Follow the battery",
+    batteryAdaptSub: "Buys as little as possible",
+    batteryMax: "Full power",
+    batteryMaxSub: "The grid delivers the rest",
+    batteryStopTitle: "Stop discharging at",
+    batteryGives: (kwh, km) => `The battery can give about ${kwh} kWh, or ${km} km.`,
+    batteryEnough: "That is enough for the whole charge.",
+    batteryAdaptEnds: (soc) => `The charge stops at ${soc}%, also if the car misses km.`,
+    batteryMaxEnds: (amount) => `After that it charges from the grid until the car ${amount}.`,
+    batteryUntilKm: (km) => `has got ${km} km`,
+    batteryUntilFull: "is full",
+    batteryHouseShort: (kwh) => `The house will miss about ${kwh} kWh before the battery is charged again.`,
+    batterySale: "A planned sale from the battery may be dropped.",
+    batteryTakes: "The other charger is using the battery – this one takes it over.",
+    batterySave: "Save battery choice",
+    batteryShort: "battery",
+    batteryRuns: {
+      battery_adapt: (soc) => `Charging from the house battery, stops at ${soc}%`,
+      battery_max: (soc) => `Charging at full power, the house battery helps down to ${soc}%`,
+    },
+    batteryEnded: {
+      battery_stop_soc: "the house battery reached its stop level",
+      battery_grid_charge: "the house battery started charging from the grid",
+      battery_taken: "the other charger took over the house battery",
+      battery_unavailable: "the house battery can't be used any more",
+    },
+    batteryGoesOn: (why) => `${why.charAt(0).toUpperCase()}${why.slice(1)} – the car goes on from the grid`,
+    batteryStopped: (why) => `Charge now has ended: ${why}`,
     operatorNote: "Charging can't be controlled from Home Assistant while Enkel Energi runs the charger",
     chargeNow: "Charge now",
     maxAmpsTitle: "Max current",
@@ -6415,7 +6458,47 @@ const PWM_EV_TEXTS = {
       waiting_for_cheap_hours: "Venter på billigere timer",
       waking_car: "Bilen starter ikke – prøver igen",
       car_not_starting: "Bilen lader ikke – laderen er klar",
+      battery_waits: "Venter – en anden bil lader, så husbatteriet holdes",
     },
+    // Issue #200: "Charge now" with the house battery.
+    batteryUse: "Brug husbatteriet",
+    batteryOnSub: "Kun for denne ladning",
+    batteryOffSub: "Batteriet holdes, og bilen lader fra nettet",
+    batteryBlocked: {
+      grid_charge: "Ikke nu – batteriet lader fra nettet",
+      manual_mode: "Ikke mens batteristyringen står på manuel",
+      off_grid: "Ikke under en strømafbrydelse",
+      low_soc: "Ikke nu – batteriet er tomt",
+      unknown: "Ikke nu – ingen data fra batteriet",
+    },
+    batteryAdapt: "Tilpas til batteriet",
+    batteryAdaptSub: "Køber mindst muligt",
+    batteryMax: "Lad maksimalt",
+    batteryMaxSub: "Nettet leverer resten",
+    batteryStopTitle: "Stop afladning ved",
+    batteryGives: (kwh, km) => `Batteriet kan give ca. ${kwh} kWh, eller ${km} km.`,
+    batteryEnough: "Det rækker til hele ladningen.",
+    batteryAdaptEnds: (soc) => `Ladningen stopper ved ${soc} %, også selv om bilen mangler km.`,
+    batteryMaxEnds: (amount) => `Derefter lades der fra nettet, til bilen ${amount}.`,
+    batteryUntilKm: (km) => `har fået ${km} km`,
+    batteryUntilFull: "er fuld",
+    batteryHouseShort: (kwh) => `Huset kommer til at mangle ca. ${kwh} kWh, før batteriet lades igen.`,
+    batterySale: "Et planlagt salg fra batteriet kan falde væk.",
+    batteryTakes: "Den anden lader bruger batteriet – denne overtager det.",
+    batterySave: "Gem batterivalg",
+    batteryShort: "batteri",
+    batteryRuns: {
+      battery_adapt: (soc) => `Lader fra husbatteriet, stopper ved ${soc} %`,
+      battery_max: (soc) => `Lader maksimalt, husbatteriet hjælper ned til ${soc} %`,
+    },
+    batteryEnded: {
+      battery_stop_soc: "husbatteriet nåede stop-niveauet",
+      battery_grid_charge: "husbatteriet begyndte at lade fra nettet",
+      battery_taken: "den anden lader overtog husbatteriet",
+      battery_unavailable: "husbatteriet kan ikke bruges længere",
+    },
+    batteryGoesOn: (why) => `${why.charAt(0).toUpperCase()}${why.slice(1)} – bilen lader videre fra nettet`,
+    batteryStopped: (why) => `Lad nu er slut: ${why}`,
     operatorNote: "Ladningen kan ikke betjenes fra Home Assistant, mens Enkel Energi styrer laderen",
     chargeNow: "Lad nu",
     maxAmpsTitle: "Max ampere",
@@ -6586,6 +6669,12 @@ const PWM_EV_STATE_UNITS = {
 const PWM_EV_VOLT = 230;
 const PWM_EV_MAX_A = 16;
 const PWM_EV_IDLE_W = 50;
+// Issue #200: the ways "Charge now" can use the house battery.
+const PWM_EV_BATTERY_ADAPT = "adapt";
+const PWM_EV_BATTERY_MAX = "max";
+const PWM_EV_BATTERY_STEP = 5;
+// Less than this (kWh) isn't worth a warning.
+const PWM_EV_BATTERY_SHORT_KWH = 0.5;
 // const.py's CAR_DAILY_NONE / CAR_DAILY_FULL and CAR_GUEST (#206).
 const PWM_EV_DAILY_NONE = "none";
 const PWM_EV_DAILY_FULL = "full";
@@ -6645,12 +6734,14 @@ const PWM_EV_MIN_SOURCE_SHARE = 0.02;
 // waiting, stopped by a rule, or nothing to do (no car, full).
 const PWM_EV_STATUS_TONES = {
   ok: ["surplus", "start_surplus", "start_battery_full", "startup", "unstable_sun", "phase_down", "phase_up",
-    "phase_retry", "phase_switching", "manual_charge", "tonight_charge", "daily_charge", "external_charge"],
+    "phase_retry", "phase_switching", "manual_charge", "tonight_charge", "daily_charge", "external_charge",
+    "battery_adapt", "battery_max"],
   wait: ["waiting_for_surplus", "waiting_for_priority", "stopped_recently", "ordered_tonight",
     "charger_offline_hold", "deferred", "fuse_limit", "fuse_paused", "combined_limit",
-    "waiting_for_cheap_hours", "waking_car", "car_not_starting"],
+    "waiting_for_cheap_hours", "waking_car", "car_not_starting", "battery_waits"],
   stop: ["price_above_max", "battery_below_buffer", "pv_share_too_low", "charger_offline", "external_stopped"],
-  idle: ["no_car", "no_demand", "car_full", "km_reached", "order_reset", "not_installed"],
+  idle: ["no_car", "no_demand", "car_full", "km_reached", "order_reset", "not_installed",
+    "battery_stop_soc", "battery_grid_charge", "battery_taken", "battery_unavailable"],
 };
 const PWM_EV_TONE_COLORS = {
   ok: "var(--success-color, #43a047)",
@@ -6812,6 +6903,15 @@ const PWM_EV_CARD_STYLE = `
                    border-radius:50%; background:#fff; transition: left .15s; }
   .daily.off .switch { background: var(--disabled-text-color, #8a8a8a); }
   .daily.off .switch::after { left:2px; }
+  .battery { margin-top:12px; }
+  .battery .daily { margin-top:0; }
+  .battery + .buttons { margin-top:12px; }
+  .battery .daily.off { border-color: var(--divider-color); }
+  .battery .ways, .battery .panel-title { margin-top:12px; }
+  .battery .ways .sub { font-size:.8em; color: var(--secondary-text-color); }
+  .battery .warn { margin-top:8px; padding:8px 10px; border-radius:8px; font-size:.9em; text-align:center;
+           border:1px solid var(--warning-color, #ffa000);
+           background: color-mix(in srgb, var(--warning-color, #ffa000) 12%, transparent); }
   .text-link { color: var(--primary-color); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
   .daily-note { margin-top:8px; text-align:center; font-size:.9em; color: var(--pwm-ev-note, var(--secondary-text-color)); }
   .links { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px; margin-top:12px; font-size:.85em; }
@@ -7071,11 +7171,13 @@ class PwMEvCard extends HTMLElement {
     const holdUntil = this._commandAttr("stop_hold_until");
     const reason = this._commandAttr("reason") === "stopped_recently" && holdUntil
       ? t.stoppedUntil(this._time(holdUntil))
-      : this._tonightTimes(t) || t.reasons[this._commandAttr("reason")];
+      : this._batteryRuns(t) || this._tonightTimes(t) || t.reasons[this._commandAttr("reason")];
     const shown = [...chips.children].map((chip) => chip.textContent);
     // A full car has nothing to tell -- unless a charge is ordered.
     const quiet = this._carFull() && !this._order("now") && !this._order("tonight");
     if (reason && !quiet && !shown.includes(reason)) content.appendChild(this._div("reason", reason));
+    const batteryNote = this._batteryNote(t);
+    if (batteryNote) content.appendChild(batteryNote);
     const alert = this._alertBox(t);
     if (alert) content.appendChild(alert);
     const car = this._carBox(t);
@@ -7633,12 +7735,13 @@ class PwMEvCard extends HTMLElement {
     // A full car takes nothing now: the orders are toned down but still
     // there, since "No demand" may only be the car's own limit.
     const carFull = this._carFull();
-    const orderTile = (label, order, panel) =>
-      tile(label, order || !carFull ? this._orderText(t, order) : t.carFullSub, panel, Boolean(order),
+    const orderTile = (label, order, panel, extra = "") =>
+      tile(label, order || !carFull ? `${this._orderText(t, order)}${order ? extra : ""}` : t.carFullSub, panel, Boolean(order),
         carFull && !order, order ? this._orderColor(panel) : "");
     const solar = this._solarStatus(t);
     row.append(
-      orderTile(this._noCar() ? t.chargeOnPlugIn : t.chargeNow, now, "now"),
+      orderTile(this._noCar() ? t.chargeOnPlugIn : t.chargeNow, now, "now",
+        this._commandAttr("battery_way") ? ` · ${t.batteryShort}` : ""),
       orderTile(t.chargeTonight, tonight, "tonight"),
       tile(t.solar, solar.text, "defer", solar.active, carFull || this._noCar())
     );
@@ -7705,6 +7808,7 @@ class PwMEvCard extends HTMLElement {
       const order = this._order(panel);
       this._value = order ? (order.full ? PWM_EV_SLIDER_FULL : order.km) : PWM_EV_DEFAULT_KM;
       this._night = this._nightDefaults(order);
+      this._battery = this._batteryDefaults();
     }
     this._signature = undefined;
     this._render(pwmEvTexts(this._hass));
@@ -7897,6 +8001,7 @@ class PwMEvCard extends HTMLElement {
     if (this._carFull()) panel.appendChild(this._div("daily-note", t.carFullHint));
     const row = document.createElement("div");
     row.className = "row";
+    const battery = when === "now" ? this._batteryBox(t) : null;
     const slider = document.createElement("input");
     slider.type = "range";
     slider.min = String(PWM_EV_SLIDER_MIN);
@@ -7916,6 +8021,7 @@ class PwMEvCard extends HTMLElement {
       const text = when === "now" || replaces ? t.kmFromNow : t.kmTonight;
       note.textContent = counted ? text(this._value, charged) : "";
       showNight();
+      if (battery) battery.update();
     };
     // Tonight: done by when, and for "Full" also how and what is on the
     // car (#198). Only rebuilt when the slider goes to or from "Full".
@@ -7956,6 +8062,10 @@ class PwMEvCard extends HTMLElement {
     const send = () => {
       const full = this._value >= PWM_EV_SLIDER_FULL;
       const data = { charger: this._config.charger, when, full };
+      if (battery && this._battery.on) {
+        data.battery_way = this._battery.way;
+        data.battery_stop_soc = this._battery.stop;
+      }
       if (!full) data.km = this._value;
       if (!full && when === "tonight") data.ready_by = this._night.readyBy;
       if (full && when === "tonight") {
@@ -7971,6 +8081,23 @@ class PwMEvCard extends HTMLElement {
     const startText = this._noCar() ? t.startOnPlugIn : t.start;
     const orderText = when === "now" ? startText : t.order;
     order.textContent = replaces ? t.startOver : orderText;
+    // Issue #200: the battery's part can be changed without the km starting
+    // over -- then that is the main button.
+    if (battery && this._order("now")) {
+      const save = this._button(t.batterySave, () => {
+        const picked = this._battery;
+        const data = { charger: this._config.charger, battery_way: picked.on ? picked.way : "off" };
+        if (picked.on) data.battery_stop_soc = picked.stop;
+        this._call("set_car_battery", data);
+      }, "primary");
+      battery.onChange = () => {
+        const changed = this._batteryChanged();
+        save.hidden = !changed;
+        order.classList.toggle("primary", !changed);
+      };
+      battery.onChange();
+      buttons.appendChild(save);
+    }
     buttons.appendChild(order);
     if (this._order(when)) {
       buttons.appendChild(this._button(t.cancel, () =>
@@ -7978,12 +8105,165 @@ class PwMEvCard extends HTMLElement {
     }
     buttons.appendChild(this._button(t.close, () => this._close()));
     panel.append(row, quick, note, nightBox);
+    if (battery) panel.appendChild(battery.box);
     // The same "Charger max load" as under a running order, so the current
     // can be limited before the charge starts.
     const maxLoad = this._maxLoadRow(t);
     if (maxLoad) panel.appendChild(maxLoad);
     panel.appendChild(buttons);
     return panel;
+  }
+
+  /** Issue #200: the house battery's part of the running "Charge now", or
+   * off and the proposed stop SoC. */
+  _batteryDefaults() {
+    const way = this._commandAttr("battery_way");
+    const offer = this._commandAttr("battery_offer") || {};
+    return {
+      on: Boolean(way),
+      way: way || PWM_EV_BATTERY_ADAPT,
+      stop: way ? this._commandAttr("battery_stop_soc") : offer.proposed_stop_soc,
+    };
+  }
+
+  _batteryChanged() {
+    const running = this._batteryDefaults();
+    const picked = this._battery;
+    return picked.on !== running.on || (picked.on && (picked.way !== running.way || picked.stop !== running.stop));
+  }
+
+  /** "Use the house battery" in the "Charge now" panel: a switch, the two
+   * ways, the stop SoC, and what the battery gives. Null while PwMngt
+   * doesn't steer the chargers. */
+  _batteryBox(t) {
+    const offer = this._commandAttr("battery_offer");
+    if (!offer) return null;
+    const picked = this._battery;
+    const usable = !offer.blocked && Number.isFinite(offer.min_stop_soc) && Number.isFinite(offer.max_stop_soc);
+    const box = document.createElement("div");
+    box.className = "battery";
+    const result = { box, update: () => {}, onChange: () => {} };
+    if (!usable && !picked.on) {
+      const text = this._div("text", "");
+      text.append(this._div("", t.batteryUse), this._div("sub", t.batteryBlocked[offer.blocked] || t.batteryBlocked.unknown));
+      const button = this._button(text, () => {}, "daily off locked");
+      button.disabled = true;
+      button.appendChild(this._div("switch", ""));
+      box.appendChild(button);
+      return result;
+    }
+    const draw = () => {
+      box.innerHTML = "";
+      const text = this._div("text", "");
+      text.append(this._div("", t.batteryUse), this._div("sub", picked.on ? t.batteryOnSub : t.batteryOffSub));
+      const button = this._button(text, () => {
+        picked.on = !picked.on;
+        draw();
+        result.onChange();
+      }, picked.on ? "daily" : "daily off");
+      button.setAttribute("role", "switch");
+      button.setAttribute("aria-checked", String(picked.on));
+      button.appendChild(this._div("switch", ""));
+      box.appendChild(button);
+      result.update = () => {};
+      if (!picked.on || !usable) return;
+      const ways = document.createElement("div");
+      ways.className = "grid ways";
+      for (const [way, label, sub] of [
+        [PWM_EV_BATTERY_ADAPT, t.batteryAdapt, t.batteryAdaptSub],
+        [PWM_EV_BATTERY_MAX, t.batteryMax, t.batteryMaxSub],
+      ]) {
+        const inner = document.createDocumentFragment();
+        inner.append(this._div("", label), this._div("sub", sub));
+        ways.appendChild(this._button(inner, () => {
+          picked.way = way;
+          draw();
+          result.onChange();
+        }, picked.way === way ? "active" : ""));
+      }
+      box.append(ways, ...this._batteryStop(t, offer, result));
+    };
+    draw();
+    return result;
+  }
+
+  /** The stop SoC's slider, and what it means for the car and the house. */
+  _batteryStop(t, offer, result) {
+    const picked = this._battery;
+    const row = document.createElement("div");
+    row.className = "row";
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = String(offer.min_stop_soc);
+    slider.max = String(offer.max_stop_soc);
+    slider.step = String(PWM_EV_BATTERY_STEP);
+    const shown = this._div("value", "");
+    const notes = document.createElement("div");
+    result.update = () => notes.replaceChildren(...this._batteryNotes(t, offer));
+    const show = (value) => {
+      const stepped = Math.round(value / PWM_EV_BATTERY_STEP) * PWM_EV_BATTERY_STEP;
+      picked.stop = Math.min(offer.max_stop_soc, Math.max(offer.min_stop_soc, stepped));
+      slider.value = String(picked.stop);
+      shown.textContent = `${picked.stop} %`;
+      result.update();
+      result.onChange();
+    };
+    slider.addEventListener("input", () => show(Number(slider.value)));
+    row.append(
+      this._button("−", () => show(picked.stop - PWM_EV_BATTERY_STEP)),
+      slider,
+      this._button("+", () => show(picked.stop + PWM_EV_BATTERY_STEP)),
+      shown
+    );
+    show(Number.isFinite(picked.stop) ? picked.stop : offer.max_stop_soc);
+    return [this._div("panel-title", t.batteryStopTitle), row, notes];
+  }
+
+  _batteryNotes(t, offer) {
+    const { way, stop } = this._battery;
+    const number = (kwh) => kwh.toLocaleString(pwmLanguage(this._hass), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    const notes = [];
+    const warn = (text) => notes.push(this._div("warn", text));
+    const full = this._value >= PWM_EV_SLIDER_FULL;
+    const ends = way === PWM_EV_BATTERY_ADAPT
+      ? t.batteryAdaptEnds(stop)
+      : t.batteryMaxEnds(full ? t.batteryUntilFull : t.batteryUntilKm(this._value));
+    if (offer.kwh_per_point > 0) {
+      const kwh = Math.max(0, offer.soc - stop) * offer.kwh_per_point;
+      const km = Math.round(kwh * (Number(this._carAttr("km_per_kwh")) || 0));
+      const enough = !full && km >= this._value;
+      notes.push(this._div("daily-note", `${t.batteryGives(number(kwh), km)} ${enough ? t.batteryEnough : ends}`));
+      const missing = (offer.house_need_soc - stop) * offer.kwh_per_point;
+      if (offer.house_need_soc !== null && missing >= PWM_EV_BATTERY_SHORT_KWH) warn(t.batteryHouseShort(number(missing)));
+    } else {
+      notes.push(this._div("daily-note", ends));
+    }
+    if (offer.sale_ahead) warn(t.batterySale);
+    if (this._otherUsesBattery()) warn(t.batteryTakes);
+    return notes;
+  }
+
+  /** One car at a time uses the battery; the newest choice wins. */
+  _otherUsesBattery() {
+    return pwmChargerIds(this._hass).some((charger) => {
+      if (charger === this._config.charger) return false;
+      const entityId = pwmFindEntityId(this._hass, charger, "sensor", "charger_command");
+      const command = entityId ? this._hass.states[entityId] : undefined;
+      return Boolean(command && command.attributes.battery_way);
+    });
+  }
+
+  _batteryRuns(t) {
+    const text = t.batteryRuns[this._commandAttr("reason")];
+    return text ? text(this._commandAttr("battery_stop_soc")) : "";
+  }
+
+  /** Why the battery stopped charging the car -- until a new order, or the
+   * car is unplugged. */
+  _batteryNote(t) {
+    const why = t.batteryEnded[this._commandAttr("battery_note")];
+    if (!why) return null;
+    return this._div("daily-note", this._order("now") ? t.batteryGoesOn(why) : t.batteryStopped(why));
   }
 
   /** "Solar charging": the pause and the max sale price. A choice is

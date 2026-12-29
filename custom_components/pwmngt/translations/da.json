@@ -701,7 +701,14 @@
               "combined_limit": "Skruet ned for ladernes samlede max",
               "waiting_for_cheap_hours": "Venter på billigere timer",
               "waking_car": "Vækker bilen",
-              "car_not_starting": "Bilen lader ikke"
+              "car_not_starting": "Bilen lader ikke",
+              "battery_adapt": "Lader fra husbatteriet",
+              "battery_max": "Lader maksimalt, husbatteriet hjælper",
+              "battery_waits": "Venter - en anden bil lader",
+              "battery_stop_soc": "Husbatteriet nåede stop-niveauet",
+              "battery_grid_charge": "Husbatteriet begyndte at lade fra nettet",
+              "battery_taken": "Den anden lader overtog husbatteriet",
+              "battery_unavailable": "Husbatteriet kan ikke bruges nu"
             }
           },
           "stage": {
@@ -1059,6 +1066,32 @@
         "car_km": {
           "name": "På bilen nu (km)",
           "description": "De km, bilen viser, i stedet for procent."
+        },
+        "battery_way": {
+          "name": "Husbatteri",
+          "description": "Kun for Lad nu: adapt (laderen følger, hvad husbatteriet kan levere) eller max (laderen lader maksimalt, og nettet leverer resten)."
+        },
+        "battery_stop_soc": {
+          "name": "Stop afladning ved",
+          "description": "Husbatteriets procent, hvor afladningen til bilen stopper. Med adapt stopper ladningen dér, med max fortsætter den fra nettet."
+        }
+      }
+    },
+    "set_car_battery": {
+      "name": "Brug husbatteriet til bilen",
+      "description": "Ændrer eller stopper husbatteriets del af en \"Lad nu\", der kører, uden at km tælles forfra.",
+      "fields": {
+        "charger": {
+          "name": "Lader",
+          "description": "Laderen (charger1 eller charger2)."
+        },
+        "battery_way": {
+          "name": "Husbatteri",
+          "description": "adapt, max eller off (bilen lader videre fra nettet)."
+        },
+        "battery_stop_soc": {
+          "name": "Stop afladning ved",
+          "description": "Husbatteriets procent, hvor afladningen til bilen stopper. Med adapt stopper ladningen dér, med max fortsætter den fra nettet."
         }
       }
     },
@@ -1202,6 +1235,21 @@
     },
     "charger_operator_control": {
       "message": "{charger} styres af Enkel Energi lige nu og kan ikke betjenes fra Home Assistant."
+    },
+    "car_battery_no_control": {
+      "message": "Husbatteriet kan kun bruges, når \"Charger control\" er slået til."
+    },
+    "car_battery_not_now": {
+      "message": "Husbatteriet kan ikke lade bilen lige nu."
+    },
+    "car_battery_stop_soc": {
+      "message": "Vælg et stop-niveau mellem {lowest} % og husbatteriets {soc} %."
+    },
+    "car_battery_no_charge": {
+      "message": "Der er ingen \"Lad nu\" at ændre."
+    },
+    "car_battery_now_only": {
+      "message": "Husbatteriet kan kun bruges til \"Lad nu\"."
     }
   }
 }

@@ -179,6 +179,13 @@ changes, Battery nightly target changes (only 00:01-16:59), target end
 time / battery command / either charger's state changes, every 15 min
 06:00-23:45, and once at startup. Runs at most once per 5 seconds (Node-RED
 "limit 1 msg/5s"); triggers in between are merged into one run.
+
+A car charging from the battery (issue #200, no Node-RED port): while
+data/car_battery.py grants it, min_soc is the user's stop SoC (rule
+"car_battery"), before every other rule and the sale, and the car lock (#33)
+is off. The charge curve starts again from the SoC the car leaves.
+house_need_soc is the SoC the house needs until the next planned grid charge,
+for the card's proposal.
 """
 
 from __future__ import annotations
@@ -199,7 +206,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import event, restore_state
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
 from ..const import (
@@ -217,6 +224,7 @@ from ..devices import installed_chargers, pv_device_info
 from ..helpers.state_helper import read_float_state
 from ..properties import charger_properties, hub_properties, pv_properties
 from ..select import signal_set_battery_command
+from .car_battery import granted, hours_until_charge, house_need_soc, signal_car_battery
 from .battery_charge_decision import (
     auto_detect_tomorrow_prices_entity_id,
     evening_hourly_need,
@@ -454,6 +462,9 @@ class BatteryInputs:
     # the car (any time of day; PV still charges the battery). A Growatt covers the house only instead
     # (data/battery_hold.py), so this stays False there.
     car_charging_lock: bool = False
+    # Issue #200: a car may be charged from the battery down to this SoC (%)
+    # now -- it replaces every other rule, and the lock above; None = no.
+    car_battery_stop_soc: float | None = None
     # Issue #59: today's daytime hours the night charge covered and the SoC
     # (%) kept for the evening in them -- from Battery charge status while
     # it is "yes_today". None = not known now.
@@ -1370,6 +1381,7 @@ RULE_PV_RELEASE = "pv_release"
 RULE_SALE = "sale"
 RULE_GRID_CHARGE = "grid_charge"
 RULE_CAR = "car"
+RULE_CAR_BATTERY = "car_battery"
 RULE_BLOCKED = "blocked"
 
 
@@ -1590,7 +1602,11 @@ def calculate_battery_data(
         cells = []
 
     # ---- Restart plan (see _restart_plan()) ---------------------------
-    blocked = inputs.battery_command == _COMMAND_BLOCK_CHARGING
+    # Issue #200: a car charging from the battery takes it off the charge
+    # curve too -- it starts again from the SoC the car leaves, or min_soc
+    # would jump above the SoC and buy the car's energy back.
+    car_battery = inputs.car_battery_stop_soc is not None
+    blocked = inputs.battery_command == _COMMAND_BLOCK_CHARGING or car_battery
     plan_date, plan_start_minutes, plan_start_soc = _restart_plan(
         previous, today, blocked, hour, now_minutes, soc
     )
@@ -1605,7 +1621,9 @@ def calculate_battery_data(
     # ---- Minimum SoC ----------------------------------------------------
     manual_charger_active = (
         _CHARGER_STATE_ACTIVE_MANUAL in inputs.charger_states or inputs.car_charging_lock
-    )
+    ) and not car_battery
+    # The day plan, the PV release and the sale wait for either.
+    car_first = manual_charger_active or car_battery
     charging_blocked = inputs.battery_command == _COMMAND_BLOCK_CHARGING
     grid_charge_planned_today = inputs.charge_status == _CHARGE_STATUS_YES_TODAY
 
@@ -1764,7 +1782,7 @@ def calculate_battery_data(
     if (
         day_plan_reserve is not None
         and hour in day_plan_hours
-        and not manual_charger_active
+        and not car_first
         and not charging
         and not charging_blocked
     ):
@@ -1824,7 +1842,7 @@ def calculate_battery_data(
         and hour in (pv_release.get("hours") or [])
         and hour not in day_plan_hours
         and hour not in sale_hours
-        and not manual_charger_active
+        and not car_first
         and not charging
         and not charging_blocked
     ):
@@ -1839,7 +1857,7 @@ def calculate_battery_data(
     sale_lock = None
     sale_done_hour = previous.sale_done_hour if previous.sale_date == today else None
     sale_kwh = dict(previous.sale_kwh) if previous.sale_date == today else {}
-    if hour in sale_hours and not manual_charger_active and not charging:
+    if hour in sale_hours and not car_first and not charging:
         floor = max(empty_soc, sale_floors[sale_hours.index(hour)])
         rule = MinSocRule(RULE_SALE)
         target_floor_date, target_floor = None, None
@@ -1852,6 +1870,17 @@ def calculate_battery_data(
         # docstring.
         min_soc = empty_soc if sale_done_hour == hour else max(empty_soc, min(floor, soc))
         sale_lock = floor if selling else None
+
+    # ---- A car charging from the battery (issue #200) ---------------------
+    # The user's stop SoC wins over every rule above, never below the
+    # battery's minimum.
+    if car_battery and not charging:
+        min_soc = max(empty_soc, min(inputs.car_battery_stop_soc, soc))
+        rule = MinSocRule(RULE_CAR_BATTERY)
+        target_floor_date, target_floor = None, None
+        released = True
+        plan_lock = min_soc
+        behind_charge_curve = False
 
     # An active charge_now_* command counts as forced grid charging too,
     # even when min_soc > soc isn't itself true (most commonly while
@@ -2121,6 +2150,13 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             )
         )
 
+        # Issue #200: a car starts or stops charging from the battery.
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, signal_car_battery(self._entry.entry_id), self._handle_car_battery
+            )
+        )
+
         # Target: only 00:01-16:59 (Node-RED's time-range switch).
         target_entity_id = pv_properties.battery_nightly_target_entity_id(
             self.hass, self._entry
@@ -2208,6 +2244,10 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             self._handle_trigger(None)
 
     @callback
+    def _handle_car_battery(self) -> None:
+        self._handle_trigger(None)
+
+    @callback
     def _handle_car_charging_changed(self, _state_event) -> None:
         previous = self._last_car_charging_lock
         if self._update_car_charging_lock() != previous:
@@ -2229,6 +2269,12 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
         from .battery_hold import battery_hold_supported
 
         if battery_hold_supported(self.hass):
+            return False
+        if granted(self._entry.entry_id) is not None:
+            # Issue #200: the battery is meant to discharge to the car.
+            self._car_stopped_since = None
+            self._car_discharge_since = None
+            self._cancel_car_recheck()
             return False
         car = charger_properties.car_charging(self.hass, self._entry)
         now = dt_util.utcnow()
@@ -2345,6 +2391,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             return
 
         battery_min_soc = pv_properties.battery_min_soc(self.hass, self._entry)
+        car_grant = granted(self._entry.entry_id)
         pv_release_inputs = self._read_pv_release()
         # Issue #73: battery_hold's winter limit in daytime.
         evening_reserve = (
@@ -2392,6 +2439,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             else [],
             battery_min_soc=battery_min_soc,
             car_charging_lock=self._update_car_charging_lock(),
+            car_battery_stop_soc=car_grant.stop_soc if car_grant is not None else None,
             grid_feeds_battery=grid_feeds_battery(
                 self._read_power(ENTITY_KEY_GRID_POWER),
                 self._read_power(ENTITY_KEY_BATTERY_POWER),
@@ -2484,6 +2532,10 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             # Issue #122: the rules hour by hour, today 00:00 to tomorrow
             # 06:00 (data/battery_plan.py) -- for the battery plan card.
             "min_soc_plan": self._min_soc_plan(inputs, ledger, min_soc, rule, pv_release_inputs),
+            # Issue #200: the SoC the house needs now to get to the next
+            # planned grid charge (None: unknown) -- the stop SoC proposed
+            # for a car charging from the battery.
+            "house_need_soc": self._house_need_soc(inputs, pv_release_inputs),
         }
         self._attr_available = True
         self.async_write_ha_state()
@@ -2498,6 +2550,55 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             inputs.battery_command, was_selling, ledger.selling, inputs.battery_soc, min_soc
         )
 
+    def _soc_forecast(self, pv_release_inputs: PvReleaseInputs):
+        """Issue #167: battery_plan's SocForecast from this run's inputs."""
+        # Imported here: battery_plan imports this module.
+        from .battery_plan import SocForecast
+
+        solar = self._attributes_of(pv_properties.solar_data_entity_id)
+        return SocForecast(
+            pv_today=_day_hour_kwh(solar.get("pv_forecast_hourly_6_17_today")),
+            pv_tomorrow=_day_hour_kwh(solar.get("pv_forecast_hourly_6_17_tomorrow")),
+            day_need=pv_release_inputs.day_need,
+            evening_need=pv_release_inputs.evening_need,
+            night_need_per_hour=pv_release_inputs.night_need_per_hour,
+            battery_size=pv_release_inputs.battery_size,
+            battery_factor=pv_release_inputs.battery_factor,
+        )
+
+    def _house_need_soc(
+        self, inputs: BatteryInputs, pv_release_inputs: PvReleaseInputs | None
+    ) -> float | None:
+        """Issue #200: see car_battery.house_need_soc(). Only a proposal on
+        the card, so a failure is logged and leaves it out."""
+        if pv_release_inputs is None or not pv_release_inputs.evening_need:
+            return None
+        try:
+            from .battery_plan import day_charge_plans
+
+            now = inputs.now
+            entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
+            state = self.hass.states.get(entity_id) if entity_id else None
+            status = state.state if state is not None else None
+            attributes = dict(state.attributes) if state is not None else {}
+            today_plan, tomorrow_plan = day_charge_plans(
+                status, attributes, now.date().isoformat(), inputs.battery_soc
+            )
+            forecast = self._soc_forecast(pv_release_inputs)
+            hours = hours_until_charge(
+                now.hour,
+                today_plan.charge_hours,
+                tomorrow_plan.charge_hours,
+                # Tonight's plan needs tomorrow's prices.
+                bool(pv_release_inputs.prices_tomorrow) and status != _CHARGE_STATUS_YES_TODAY,
+            )
+            points = [forecast.change(now.hour, True) * (1 - now.minute / 60)]
+            points += [forecast.change(hour, is_today) for hour, is_today in hours]
+            return round(house_need_soc(points, inputs.battery_min_soc), 1)
+        except Exception:  # noqa: BLE001 -- see docstring
+            LOGGER.exception("PwMngt: the SoC the house needs could not be worked out")
+            return None
+
     def _min_soc_plan(
         self,
         inputs: BatteryInputs,
@@ -2511,7 +2612,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
         rather than stopping the run."""
         try:
             # Imported here: battery_plan imports this module.
-            from .battery_plan import SocForecast, day_charge_plans, plan_battery_day, recorded_hour
+            from .battery_plan import day_charge_plans, plan_battery_day, recorded_hour
 
             now = inputs.now
             today = now.date().isoformat()
@@ -2534,19 +2635,8 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
                 prices_tomorrow = hub_properties.electricity_prices_tomorrow(
                     self.hass, self._entry, self._tomorrow_prices_entity_id
                 )
-            forecast = None
-            if pv_release_inputs is not None:
-                # Issue #167: the SoC estimate.
-                solar = self._attributes_of(pv_properties.solar_data_entity_id)
-                forecast = SocForecast(
-                    pv_today=_day_hour_kwh(solar.get("pv_forecast_hourly_6_17_today")),
-                    pv_tomorrow=_day_hour_kwh(solar.get("pv_forecast_hourly_6_17_tomorrow")),
-                    day_need=pv_release_inputs.day_need,
-                    evening_need=pv_release_inputs.evening_need,
-                    night_need_per_hour=pv_release_inputs.night_need_per_hour,
-                    battery_size=pv_release_inputs.battery_size,
-                    battery_factor=pv_release_inputs.battery_factor,
-                )
+            # Issue #167: the SoC estimate.
+            forecast = self._soc_forecast(pv_release_inputs) if pv_release_inputs is not None else None
             date, past = self._past_rules
             if date != today:
                 past = {}

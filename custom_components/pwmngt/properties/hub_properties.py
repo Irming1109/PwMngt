@@ -32,6 +32,11 @@ def tariff_fuse_size_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str |
     return _hub_entity_id(hass, entry, "select", "tariff_fuse_size")
 
 
+def savings_data_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Entity id of data/savings_data.py's savings_data sensor."""
+    return _hub_entity_id(hass, entry, "sensor", "savings_data")
+
+
 def billing_method_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
     """Entity id of select.<hub>_billing_method (see PwM_CONFIG_SELECTS in
     select.py) -- fixed-price vs. variable (spot) billing."""

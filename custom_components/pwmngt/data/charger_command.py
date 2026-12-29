@@ -103,12 +103,22 @@ Differences from Node-RED (#40, #193):
   sensor.sensor.pv_batteri_min_soc, i.e. 0).
 - Mining and the pool heat pump are left out (Node-RED keeps a car
   charging while they run, and starts the pool with the car).
+
+"Charge now" with the house battery (issue #200, Claus 2026-12-29, no
+Node-RED port): see data/car_battery.py. battery_way "adapt" follows what
+the battery can deliver (adapt_request()) and ends at the stop SoC; "max"
+charges at "Charger max load" and goes on from the grid there. The battery's
+grid charge, its manual mode, a power cut or the other charger's newer order
+ends it the same way (battery_end()). On a Kostal, which can't tell two cars
+apart, the battery is off while another car charges from the grid
+(battery_waits()).
 """
 
 from __future__ import annotations
 
 import logging
 import math
+from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import date, datetime, timedelta
@@ -156,6 +166,7 @@ from .car_data import (
     session_to_dict,
     signal_cars,
 )
+from . import car_battery
 from .battery_car_room import shares_differ
 from .power_budget import (
     BUDGET_FACTOR,
@@ -254,6 +265,16 @@ REASON_COMBINED = "combined_limit"
 REASON_CHEAPER_LATER = "waiting_for_cheap_hours"
 REASON_WAKING = "waking_car"
 REASON_NOT_STARTING = "car_not_starting"
+# Issue #200: "Charge now" with the house battery -- running, waiting for it,
+# and why it ended (also ChargerControl.battery_note).
+REASON_BATTERY_ADAPT = "battery_adapt"
+REASON_BATTERY_MAX = "battery_max"
+REASON_BATTERY_WAITS = "battery_waits"
+REASON_BATTERY_SOC = "battery_stop_soc"
+REASON_BATTERY_GRID_CHARGE = "battery_grid_charge"
+REASON_BATTERY_TAKEN = "battery_taken"
+REASON_BATTERY_UNAVAILABLE = "battery_unavailable"
+_BATTERY_REASONS = {car_battery.WAY_ADAPT: REASON_BATTERY_ADAPT, car_battery.WAY_MAX: REASON_BATTERY_MAX}
 _ORDER_REASONS = {MODE_MANUAL: REASON_MANUAL, MODE_TONIGHT: REASON_TONIGHT, MODE_DAILY: REASON_DAILY}
 REASONS = [
     REASON_NOT_INSTALLED,
@@ -293,6 +314,13 @@ REASONS = [
     REASON_CHEAPER_LATER,
     REASON_WAKING,
     REASON_NOT_STARTING,
+    REASON_BATTERY_ADAPT,
+    REASON_BATTERY_MAX,
+    REASON_BATTERY_WAITS,
+    REASON_BATTERY_SOC,
+    REASON_BATTERY_GRID_CHARGE,
+    REASON_BATTERY_TAKEN,
+    REASON_BATTERY_UNAVAILABLE,
 ]
 
 # Start checks run on every balance update (Node-RED's trigger-state on
@@ -393,10 +421,34 @@ HEADROOM_LOWER_W = 200.0
 # A big PV shift count makes Node-RED wait 60 / shifts minutes before a
 # charge goes down to 1 phase or stops.
 UNSTABLE_SUN_SHIFTS = 3
+# Issue #200, WAY_ADAPT: the grid's average import (W) that turns the charge
+# down, and below which it goes up by about ADAPT_STEP_W. A current the
+# battery couldn't deliver isn't tried again for ADAPT_CAP_FOR, so the
+# charge doesn't go up and down at the battery's limit.
+ADAPT_IMPORT_W = 250.0
+ADAPT_ROOM_W = 100.0
+ADAPT_STEP_W = 1400.0
+ADAPT_CAP_FOR = timedelta(minutes=5)
+# The battery really delivers from here -- below it, it hasn't taken over yet
+# and its import says nothing about what it can.
+ADAPT_BATTERY_W = 500.0
+# Still buying at 6 A on 3 phases this long: an Easee goes to 1 phase.
+ADAPT_SHORT_FOR = timedelta(minutes=5)
+# The grid's average is over this many runs (30 s, shorter than ADJUST_EVERY).
+_GRID_SAMPLES = 3
+# A Kostal's battery can't tell the cars apart: it is off this long after
+# another car last charged from the grid.
+BATTERY_WAIT_FOR = timedelta(minutes=2)
+_OTHER_CAR_W = 500.0
 
 def signal_car_charge(entry_id: str) -> str:
     """Issue #194: services.py's charge_car / reset_car_charge."""
     return f"{DOMAIN}_{entry_id}_car_charge"
+
+
+def signal_change_car_battery(entry_id: str) -> str:
+    """Issue #200: services.py's set_car_battery."""
+    return f"{DOMAIN}_{entry_id}_change_car_battery"
 
 
 def signal_charger_setting(entry_id: str) -> str:
@@ -457,6 +509,9 @@ class ChargerInputs:
     night_hold: bool = False
     # Issue #235: the car filled up and hasn't charged since -- no daily charge.
     daily_car_full: bool = False
+    # Issue #200: the amps the car draws per phase; None while the charger's
+    # power is from before its current was last changed.
+    draw_a: float | None = None
 
 
 @dataclass
@@ -498,6 +553,12 @@ class SharedInputs:
     # (amps, the house phases it is counted on, None = all three). None
     # while the budget isn't in use ("Charger control" off).
     budget: dict[str, tuple[int, tuple[int, ...] | None]] | None = None
+    # Issue #200: the grid's average (W, + = import; None: can't be read), why
+    # the house battery can't charge a car now (car_battery.BLOCK_*), and
+    # whether it can keep a second car out of it (a Growatt with the hold).
+    grid_average_w: float | None = None
+    battery_blocked: str | None = None
+    battery_splits_cars: bool = False
 
 
 @dataclass
@@ -596,6 +657,21 @@ class ChargerControl:
     charge_failure: str | None = None
     stalled_since: datetime | None = None
     alert: dict | None = None
+    # Issue #200: "Charge now" uses the house battery (car_battery.WAY_*) down
+    # to this SoC. taken: another car has got it since. note: why it ended
+    # (REASON_BATTERY_*), for the card until a new order or an unplugging.
+    battery_way: str | None = None
+    battery_stop_soc: float | None = None
+    battery_taken: bool = False
+    battery_note: str | None = None
+    # The battery is off while another car charges (a Kostal).
+    battery_wait_until: datetime | None = None
+    # WAY_ADAPT: the most the battery could deliver lately, since when it
+    # couldn't deliver even 6 A on 3 phases, and that it went to 1 for that.
+    battery_cap_a: int | None = None
+    battery_cap_until: datetime | None = None
+    battery_short_since: datetime | None = None
+    battery_one_phase: bool = False
 
 
 _DATE_FIELDS = ("tonight_night", "daily_done_night")
@@ -712,6 +788,7 @@ def order_wants_phase_up(charger: ChargerInputs, control: ChargerControl, now: d
         and control.phases != 3
         and phase_ceiling(charger, control) != 1
         and not locked
+        and not control.battery_one_phase
     )
 
 
@@ -1130,6 +1207,80 @@ def planned_night(control: ChargerControl, now: datetime) -> date:
     return now.date() if tonight_active(control, now) else night_of(now)
 
 
+def set_battery(control: ChargerControl, way: str | None, stop_soc: float | None = None) -> None:
+    """Issue #200: "Charge now" uses the house battery from now, or (way None)
+    not any more. The km ordered and charged are untouched."""
+    control.battery_way = way
+    control.battery_stop_soc = stop_soc if way is not None else None
+    control.battery_taken = False
+    control.battery_wait_until = None
+    control.battery_cap_a = None
+    control.battery_cap_until = None
+    control.battery_short_since = None
+    control.battery_one_phase = False
+
+
+def change_battery(control: ChargerControl, way: str | None, stop_soc: float | None = None) -> None:
+    """Issue #200: the user changed it while "Charge now" runs or waits."""
+    set_battery(control, way, stop_soc)
+    control.battery_note = None
+    if control.mode == MODE_MANUAL:
+        control.last_adjust = None
+
+
+def battery_end(control: ChargerControl, shared: SharedInputs) -> str | None:
+    """Issue #200: why the battery stops charging the car now, or None."""
+    if control.battery_taken:
+        return REASON_BATTERY_TAKEN
+    if shared.battery_blocked == car_battery.BLOCK_GRID_CHARGE:
+        return REASON_BATTERY_GRID_CHARGE
+    if shared.battery_blocked in (car_battery.BLOCK_MANUAL_MODE, car_battery.BLOCK_OFF_GRID) or not shared.charger_control:
+        return REASON_BATTERY_UNAVAILABLE
+    if shared.battery_soc is not None and shared.battery_soc <= (control.battery_stop_soc or 0):
+        return REASON_BATTERY_SOC
+    return None
+
+
+def battery_waits(control: ChargerControl, now: datetime) -> bool:
+    """Issue #200: another car has the battery locked (a Kostal)."""
+    return (
+        control.battery_way is not None
+        and control.battery_wait_until is not None
+        and now < control.battery_wait_until
+    )
+
+
+def battery_feeds(control: ChargerControl, now: datetime) -> bool:
+    """Issue #200: the battery charges this charger's car now."""
+    return (
+        control.battery_way is not None
+        and control.command == COMMAND_CHARGE
+        and control.mode == MODE_MANUAL
+        and not battery_waits(control, now)
+    )
+
+
+def order_reason(control: ChargerControl, now: datetime) -> str:
+    if battery_feeds(control, now):
+        return _BATTERY_REASONS[control.battery_way]
+    return _ORDER_REASONS[control.mode]
+
+
+def other_cars_grid_w(
+    cid: str, chargers: dict[str, ChargerInputs], ctl: dict[str, ChargerControl]
+) -> float:
+    """Issue #200: what the other cars draw besides solar charging -- the
+    battery doesn't cover them."""
+    return sum(
+        charger.power_w or 0.0
+        for other, charger in chargers.items()
+        if other != cid
+        and charger.installed
+        and ctl[other].mode != MODE_PV
+        and (charger.power_w or 0.0) >= _OTHER_CAR_W
+    )
+
+
 def place_order(
     control: ChargerControl,
     when: str,
@@ -1138,6 +1289,8 @@ def place_order(
     now: datetime,
     way: str = WAY_MIDNIGHT,
     end_hour: int = NIGHT_END_HOUR,
+    battery_way: str | None = None,
+    battery_stop_soc: float | None = None,
 ) -> None:
     """Issue #194: a new "Charge now" / "Charge tonight" replaces the
     previous one of the same kind -- also while it charges: the new km
@@ -1147,6 +1300,7 @@ def place_order(
         control.offline_mode = None
     if when == WHEN_NOW:
         control.now_km, control.now_full = (None, True) if full else (km, False)
+        change_battery(control, battery_way, battery_stop_soc)
     else:
         # "Full" from midnight just runs until the car is full. An end hour
         # that has passed means the next night.
@@ -1167,6 +1321,7 @@ def clear_order(control: ChargerControl, when: str) -> None:
         control.offline_mode = None
     if when == WHEN_NOW:
         control.now_km, control.now_full = None, False
+        set_battery(control, None)
     else:
         control.tonight_km, control.tonight_full = None, False
         control.tonight_night = None
@@ -1237,6 +1392,8 @@ def wanted_order(
     first, then "Charge tonight" for this night until its end hour, then the
     daily charge in its period between midnight and 06."""
     if has_now_order(control):
+        if control.battery_way == car_battery.WAY_ADAPT and battery_waits(control, now):
+            return None
         return MODE_MANUAL, control.now_km, control.now_full
     if tonight_active(control, now):
         if charger.night_hold:
@@ -1380,6 +1537,53 @@ def order_request(charger: ChargerInputs, control: ChargerControl, shared: Share
     return int(budget_limit(charger, control, limited, shared))
 
 
+def adapt_request(
+    charger: ChargerInputs, control: ChargerControl, shared: SharedInputs, others_w: float
+) -> int:
+    """Issue #200, WAY_ADAPT: the current (A) the house battery can deliver,
+    found from what is still bought: down by the import, up a step while
+    there is none. Nothing needs to know the battery's max power, and the
+    house (first) and the sun count by themselves. 5 = go down to 1 phase.
+    others_w: the other cars' grid power, which isn't this charge's."""
+    now = shared.now
+    limit = order_request(charger, control, shared)
+    if limit == CHARGER_MAX_CURRENT_A + 1:
+        return limit
+    current = max(control.current_a, MIN_CURRENT_A)
+    if shared.grid_average_w is None:
+        return min(current, limit)
+    phases = calc_phases(charger, control)
+    watts_per_a = phases * VOLTAGE
+    bought = shared.grid_average_w - others_w
+    if bought < ADAPT_ROOM_W:
+        control.battery_short_since = None
+        current += math.ceil(ADAPT_STEP_W / watts_per_a)
+        if control.battery_cap_until is not None and now < control.battery_cap_until:
+            current = min(current, control.battery_cap_a or current)
+        return min(current, limit)
+    if bought <= ADAPT_IMPORT_W:
+        control.battery_short_since = None
+        return min(current, limit)
+    delivers = (shared.battery_power_w or 0) >= ADAPT_BATTERY_W
+    if current == MIN_CURRENT_A:
+        if not (delivers and phases > 1 and can_switch_phases(charger)):
+            control.battery_short_since = None
+        elif control.battery_short_since is None:
+            control.battery_short_since = now
+        elif now - control.battery_short_since >= ADAPT_SHORT_FOR:
+            control.battery_short_since = None
+            control.battery_one_phase = True
+            return MIN_CURRENT_A - 1
+    # A car that takes less than it may is turned down from what it takes.
+    if charger.draw_a is not None and charger.draw_a >= MIN_CURRENT_A - 1:
+        current = min(current, math.ceil(charger.draw_a))
+    current = max(current - math.ceil((bought - ADAPT_ROOM_W) / watts_per_a), MIN_CURRENT_A)
+    if delivers:
+        control.battery_cap_a = current
+        control.battery_cap_until = now + ADAPT_CAP_FOR
+    return min(current, limit)
+
+
 # ---------------------------------------------------------------------------
 # One run for all chargers.
 # ---------------------------------------------------------------------------
@@ -1482,7 +1686,7 @@ def run(
             control.target_km, control.target_full = order_target(charger, mode, km, full)
         control.stage = STAGE_RUNNING if takeover else STAGE_STARTUP
         control.stage_since = now
-        control.reason = _ORDER_REASONS[mode]
+        control.reason = order_reason(control, now)
         control.last_adjust = None if takeover else now
         control.wait_since = None
         if control.wake_off_until is None:
@@ -1555,6 +1759,7 @@ def run(
             if control.car_connected:
                 clear_order(control, WHEN_NOW)
                 unplug_order(control)
+                control.battery_note = None
             control.car_connected = False
             control.plan_paused = False
             clear_fuse_pause(control)
@@ -1583,6 +1788,38 @@ def run(
         if control.stage == STAGE_STARTUP and control.stage_since and now - control.stage_since >= STARTUP_FOR:
             control.stage = STAGE_RUNNING
             control.stage_since = now
+
+        # Issue #200: the house battery ends its part of "Charge now".
+        ended = battery_end(control, shared) if control.battery_way is not None else None
+        if ended is not None:
+            if control.battery_way == car_battery.WAY_MAX:
+                set_battery(control, None)
+                if charging and control.mode == MODE_MANUAL:
+                    control.reason = REASON_MANUAL
+                    control.last_adjust = None
+                log(cid, f"goes on from the grid ({ended})")
+            elif charging and control.mode == MODE_MANUAL:
+                finish(cid, ended, charger)
+                control.battery_note = ended
+                continue
+            else:
+                clear_order(control, WHEN_NOW)
+            control.battery_note = ended
+        if (
+            control.battery_way is not None
+            and not shared.battery_splits_cars
+            and other_cars_grid_w(cid, chargers, ctl) > 0
+        ):
+            control.battery_wait_until = now + BATTERY_WAIT_FOR
+        if (
+            charging
+            and control.mode == MODE_MANUAL
+            and control.battery_way == car_battery.WAY_ADAPT
+            and battery_waits(control, now)
+        ):
+            control.offline_mode = MODE_MANUAL
+            stop(cid, REASON_BATTERY_WAITS)
+            continue
 
         if control.order_replaced:
             control.order_replaced = False
@@ -1756,6 +1993,8 @@ def run(
         if charging:
             _check_phase_attempts(cid, charger, control, now, log)
             active.append(cid)
+        elif has_now_order(control) and battery_waits(control, now):
+            control.reason = REASON_BATTERY_WAITS
         elif charger.night_hold:
             control.reason = REASON_CHEAPER_LATER
         elif control.stage == STAGE_STOPPED:
@@ -1805,10 +2044,24 @@ def run(
                 requests[cid] = single_current(chargers[cid], ctl[cid], shared)
 
     for cid in adjustable:
+        control = ctl[cid]
+        if control.battery_way != car_battery.WAY_ADAPT or not battery_feeds(control, now):
+            continue
+        # Issue #200: at most what the battery delivers.
+        wanted_a, _ = requests.get(cid, (CHARGER_MAX_CURRENT_A, True))
+        if wanted_a != CHARGER_MAX_CURRENT_A + 1:
+            adapted_a = adapt_request(chargers[cid], control, shared, other_cars_grid_w(cid, chargers, ctl))
+            requests[cid] = (min(wanted_a, adapted_a), True)
+
+    for cid in adjustable:
         if cid not in requests:
             continue
         charger, control = chargers[cid], ctl[cid]
         request, share = requests[cid]
+        if control.battery_one_phase and request == MIN_CURRENT_A - 1:
+            control.last_adjust = now
+            _order_phases(cid, control, 1, now, log, REASON_PHASE_DOWN)
+            continue
         if control.mode in ORDER_MODES:
             # Never stopped or phased down for want of sun -- below 6 A
             # (the fuse) it stays at 6 A, like Node-RED's charger 2.
@@ -1818,7 +2071,7 @@ def run(
                 decision = request
             if decision != CHARGER_MAX_CURRENT_A + 1:
                 decision = max(MIN_CURRENT_A, min(decision, charger.manual_max_a))
-            reason = _ORDER_REASONS[control.mode]
+            reason = order_reason(control, now)
         else:
             decision, reason = after_request(request, charger, control, shared, share)
         control.last_adjust = now
@@ -1884,7 +2137,9 @@ def run(
         other = (chargers[other_ids[0]], ctl[other_ids[0]]) if other_ids else None
         reason = start_reason(charger, control, other, shared)
         if reason is None:
-            if has_tonight_order(control) or charger.night_hold:
+            if has_now_order(control) and battery_waits(control, now):
+                control.reason = REASON_BATTERY_WAITS
+            elif has_tonight_order(control) or charger.night_hold:
                 if control.wake_off_until is None:
                     control.reason = _tonight_reason(charger)
             elif not price_ok(charger, shared):
@@ -2120,6 +2375,8 @@ class ChargerCommandController:
         self._cars_told: object = None
         # The car and its remembered phases at the previous run.
         self._known_phases: dict[str, list] = {}
+        # Issue #200: the grid's latest readings (W, + = import).
+        self._grid_samples: deque[float] = deque(maxlen=_GRID_SAMPLES)
 
     @callback
     def async_register(self, charger_id: str, name: str, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -2135,6 +2392,11 @@ class ChargerCommandController:
                     self.hass, signal_charger_setting(self.entry.entry_id), self._async_setting_changed
                 )
             )
+            self._unsubs.append(
+                async_dispatcher_connect(
+                    self.hass, signal_change_car_battery(self.entry.entry_id), self._async_change_battery
+                )
+            )
 
         @callback
         def _remove() -> None:
@@ -2143,6 +2405,7 @@ class ChargerCommandController:
                 for unsub in self._unsubs:
                     unsub()
                 self._unsubs.clear()
+                car_battery.async_grant(self.hass, self.entry.entry_id, None)
 
         return _remove
 
@@ -2160,6 +2423,10 @@ class ChargerCommandController:
         control = data.get("control")
         if isinstance(control, dict):
             self.controls[charger_id] = control_from_dict(control)
+            # At once, so the battery isn't locked for the car (#33) until
+            # the first run.
+            if battery_feeds(self.controls[charger_id], dt_util.now()):
+                self._grant_battery(dt_util.now())
         until = data.get("deferred_until")
         self.deferred_until[charger_id] = dt_util.parse_datetime(until) if until else None
         if charger_id in self.learners:
@@ -2192,6 +2459,8 @@ class ChargerCommandController:
         reset: bool,
         way: str = WAY_MIDNIGHT,
         end_hour: int = NIGHT_END_HOUR,
+        battery_way: str | None = None,
+        battery_stop_soc: float | None = None,
     ) -> None:
         """Issue #194: pwmngt.charge_car / pwmngt.reset_car_charge."""
         control = self.controls.get(charger_id)
@@ -2200,8 +2469,38 @@ class ChargerCommandController:
         if reset:
             clear_order(control, when)
         else:
-            place_order(control, when, km, full, dt_util.now(), way, end_hour)
+            place_order(control, when, km, full, dt_util.now(), way, end_hour, battery_way, battery_stop_soc)
+            if battery_way is not None:
+                self._take_battery(charger_id)
         await self._async_run()
+
+    async def _async_change_battery(self, charger_id: str, way: str | None, stop_soc: float | None) -> None:
+        """Issue #200: pwmngt.set_car_battery."""
+        control = self.controls.get(charger_id)
+        if control is None or not has_now_order(control):
+            return
+        change_battery(control, way, stop_soc)
+        if way is not None:
+            self._take_battery(charger_id)
+        await self._async_run()
+
+    def _take_battery(self, charger_id: str) -> None:
+        """Issue #200: one car at a time -- the newest choice wins."""
+        for other, control in self.controls.items():
+            if other != charger_id and control.battery_way is not None:
+                control.battery_taken = True
+
+    def _grant_battery(self, now: datetime) -> None:
+        """Issue #200: tell the battery which car it may charge now."""
+        grant = next(
+            (
+                car_battery.CarBattery(charger_id, control.battery_stop_soc or 0.0)
+                for charger_id, control in self.controls.items()
+                if battery_feeds(control, now)
+            ),
+            None,
+        )
+        car_battery.async_grant(self.hass, self.entry.entry_id, grant)
 
     def _update_deferrals(self, now: datetime) -> None:
         """A changed "Defer surplus charging" option starts or ends a
@@ -2252,6 +2551,8 @@ class ChargerCommandController:
         result = run(chargers, self.controls, shared)
         was_full = {charger_id: control.car_full for charger_id, control in self.controls.items()}
         self.controls = result.controls
+        # Before the chargers' State below, which locks the battery (#33).
+        self._grant_battery(shared.now)
         self._remember_phases(chargers)
         self._remember_night_charge(was_full)
         remember_daily_done(self.hass, self.entry, self.cars, self.controls, done_before)
@@ -2574,6 +2875,9 @@ class ChargerCommandController:
         # None: a guest car -- no daily charge.
         car: Car | None = self.cars.current_car(self.entry, charger_id)
         session = data.phase_session
+        draw_a = None
+        if data.power_w and not report_is_stale(data.power_at, data.current_at):
+            draw_a = data.power_w / (VOLTAGE * (session.phases or session.car_phases or 3))
         return ChargerInputs(
             charger_id=charger_id,
             installed=installed,
@@ -2595,15 +2899,23 @@ class ChargerCommandController:
             deferred_until=self.deferred_until.get(charger_id),
             operator_controlled=charger_properties.operator_controlled(self.hass, self.entry, charger_id),
             house_phase=self.learners[charger_id].for_charge(data.phase_currents),
+            draw_a=draw_a,
         )
 
     def _shared_inputs(self) -> SharedInputs:
+        # Imported here: battery_hold builds on the battery modules.
+        from .battery_hold import battery_hold_supported
+
         hass, entry = self.hass, self.entry
         balance = self._balance_attributes()
         entity_map = entry.options.get(CONF_ENTITY_MAP, {})
         fuse = _float(self._state(hub_properties.tariff_fuse_size_entity_id(hass, entry)))
         inverter_kw = _float(self._state(pv_properties.inverter_max_ac_kw_entity_id(hass, entry)))
         grid = self._map_power(ENTITY_KEY_GRID_POWER)
+        if grid is None:
+            self._grid_samples.clear()
+        else:
+            self._grid_samples.append(grid)
         priority = self._option("select", "charger_priority") or "Charger1"
         now = dt_util.now()
         return SharedInputs(
@@ -2632,6 +2944,9 @@ class ChargerCommandController:
             priority=priority.lower(),
             max_combined_a=int(_float(self._option("select", "chargers_max_load_combined")) or 16),
             pv_power_w=_float(self._state(pv_properties.pv_total_entity_id(hass, entry))) or 0.0,
+            grid_average_w=sum(self._grid_samples) / len(self._grid_samples) if self._grid_samples else None,
+            battery_blocked=battery_blocked(hass, entry),
+            battery_splits_cars=battery_hold_supported(hass),
         )
 
     def _balance_attributes(self) -> dict:
@@ -2665,6 +2980,66 @@ class ChargerCommandController:
 
     def _own_entity_id(self, charger_id: str) -> str | None:
         return self._charger_entity_id("sensor", charger_id, "charger_command")
+
+
+def battery_blocked(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Issue #200: why the house battery can't charge a car now
+    (car_battery.BLOCK_*), or None."""
+    if pv_properties.is_off_grid(hass):
+        return car_battery.BLOCK_OFF_GRID
+    if pv_properties.is_battery_mode_manual(hass, entry):
+        return car_battery.BLOCK_MANUAL_MODE
+    entity_id = pv_properties.battery_command_entity_id(hass, entry)
+    command = hass.states.get(entity_id) if entity_id else None
+    if command is not None and charge_level_pct(command.state) > 0:
+        return car_battery.BLOCK_GRID_CHARGE
+    soc_id = pv_properties.battery_soc_entity_id(hass, entry)
+    soc = hass.states.get(soc_id) if soc_id else None
+    value = _float(soc.state) if soc is not None else None
+    if value is None:
+        return car_battery.BLOCK_UNKNOWN
+    if car_battery.stop_soc_range(value, pv_properties.battery_min_soc(hass, entry)) is None:
+        return car_battery.BLOCK_LOW_SOC
+    return None
+
+
+def battery_offer(hass: HomeAssistant, entry: ConfigEntry, now: datetime) -> dict | None:
+    """Issue #200, for the card: what the battery can give a car now -- the
+    stop SoCs to pick from and the proposed one, the SoC the house needs
+    until the next grid charge, the kWh of one SoC point, and whether a
+    sale is still planned today. Only while PwMngt steers the chargers."""
+    if not charger_properties.charger_control_on(hass, entry):
+        return None
+    blocked = battery_blocked(hass, entry)
+    offer = {"blocked": blocked}
+
+    def number(entity_id: str | None) -> float | None:
+        state = hass.states.get(entity_id) if entity_id else None
+        return _float(state.state) if state is not None else None
+
+    soc = number(pv_properties.battery_soc_entity_id(hass, entry))
+    limits = (
+        car_battery.stop_soc_range(soc, pv_properties.battery_min_soc(hass, entry)) if soc is not None else None
+    )
+    if limits is None:
+        return offer
+    low, high = limits
+    entity_id = pv_properties.battery_data_entity_id(hass, entry)
+    data = hass.states.get(entity_id) if entity_id else None
+    attributes = data.attributes if data is not None else {}
+    need = _float(attributes.get("house_need_soc"))
+    size = number(pv_properties.battery_size_entity_id(hass, entry))
+    return {
+        **offer,
+        "soc": soc,
+        "min_stop_soc": low,
+        "max_stop_soc": high,
+        # Unknown need: keep what the battery has as far as possible.
+        "proposed_stop_soc": min(max(car_battery.round_up_soc(need), low), high) if need is not None else high,
+        "house_need_soc": need,
+        "kwh_per_point": round(size / 100 / pv_properties.battery_factor(hass, entry), 4) if size else None,
+        "sale_ahead": any(hour >= now.hour for hour in attributes.get("sale_hours") or []),
+    }
 
 
 def _float(value) -> float | None:
@@ -2705,7 +3080,7 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = [COMMAND_CHARGE, COMMAND_STOP]
     _attr_icon = "mdi:ev-station"
-    _unrecorded_attributes = frozenset({"phones_to_pick"})
+    _unrecorded_attributes = frozenset({"phones_to_pick", "battery_offer"})
 
     def __init__(self, entry: ConfigEntry, charger: dict, controller: ChargerCommandController) -> None:
         self._attr_unique_id = f"{entry.entry_id}_{charger['id']}_charger_command"
@@ -2800,6 +3175,11 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
                 daily_tonight(now, car.charge_period == CAR_PERIOD_EVERY_DAY) if car else None
             ),
             "daily_off": daily_off(control, now),
+            # Issue #200: "Charge now" with the house battery.
+            "battery_way": control.battery_way,
+            "battery_stop_soc": control.battery_stop_soc,
+            "battery_note": control.battery_note,
+            "battery_offer": battery_offer(self.hass, self._controller.entry, now),
             # Issue #229, for the card: the car didn't charge as planned, and
             # -- until the user has chosen -- the phones that can be told.
             "charge_alert": shown_alert(control),

@@ -293,16 +293,21 @@ def async_track_car_charging(
     return _unsubscribe
 
 
-def car_charging(hass: HomeAssistant, entry: ConfigEntry) -> CarCharging:
+def car_charging(
+    hass: HomeAssistant, entry: ConfigEntry, skip_charger: str | None = None
+) -> CarCharging:
     """Whether any installed charger is charging a car right now (issue
     #33). A charger with a power sensor charges at CAR_CHARGING_MIN_W or
     more; one without counts as charging while its consumption source has
-    changed within the last _ENERGY_FALLBACK_SECONDS (power unknown)."""
+    changed within the last _ENERGY_FALLBACK_SECONDS (power unknown).
+    skip_charger: leave this charger out (issue #200)."""
     charging = False
     power_known = True
     power_unavailable = False
     total_w = 0.0
-    for source in consumption_source_entity_ids(hass, entry):
+    for charger_id, source in consumption_sources(hass, entry):
+        if charger_id == skip_charger:
+            continue
         power_entity_id = charger_power_entity_id(hass, source)
         if power_entity_id is not None:
             watts = _power_w(hass.states.get(power_entity_id))

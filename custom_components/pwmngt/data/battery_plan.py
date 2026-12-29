@@ -231,6 +231,7 @@ def plan_battery_day(
             charge_status=inputs.charge_status if is_today else (_STATUS_YES_TODAY if plan.charge_hours else ""),
             charger_states=[],
             car_charging_lock=False,
+            car_battery_stop_soc=None,
             grid_feeds_battery=False,
             # Today: the day plan and sale in the ledger. Tomorrow: its own
             # (the ledger's are today's and drop at midnight).

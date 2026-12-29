@@ -4,18 +4,21 @@ import voluptuous as vol
 
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
 from .const import CAR_READY_BY_HOURS, CAR_TONIGHT_ORDER, CONF_NOTIFY_TARGETS, DOMAIN
 from .data.car_data import async_state_car, get_car_sessions
+from .data import car_battery
 from .data.charger_command import (
     WAY_CHEAPEST,
     WAY_MIDNIGHT,
     WHEN_NOW,
     WHEN_TONIGHT,
+    battery_blocked,
     signal_car_charge,
+    signal_change_car_battery,
     signal_charger_setting,
 )
 from .devices import CHARGERS, installed_chargers
@@ -24,6 +27,7 @@ from .data.battery_charge_decision import (
     manual_night,
     signal_manual_charge_target,
 )
+from .helpers.state_helper import read_float_state
 from .helpers.phone_helper import async_message_text, async_phone_list, async_send_message, phones
 from .properties import charger_properties, pv_properties
 from .properties.car_properties import DEFAULT_READY_BY, async_update_car
@@ -99,6 +103,12 @@ ATTR_WAY = "way"
 ATTR_READY_BY = "ready_by"
 ATTR_CAR_PERCENT = "car_percent"
 ATTR_CAR_KM = "car_km"
+# Issue #200: "Charge now" with the house battery -- the way and the SoC it
+# stops discharging at; set_car_battery changes them while it runs.
+SERVICE_SET_CAR_BATTERY = "set_car_battery"
+ATTR_BATTERY_WAY = "battery_way"
+ATTR_BATTERY_STOP_SOC = "battery_stop_soc"
+_STOP_SOC = vol.All(vol.Coerce(int), vol.Range(min=5, max=95))
 _CAR_STATE_FIELDS = {
     vol.Exclusive(ATTR_CAR_PERCENT, "car_state"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
     vol.Exclusive(ATTR_CAR_KM, "car_state"): vol.All(vol.Coerce(float), vol.Range(min=0, max=1500)),
@@ -117,6 +127,16 @@ _CHARGE_CAR_SCHEMA = vol.Schema(
         ),
         vol.Optional(ATTR_FULL, default=False): vol.Coerce(bool),
         vol.Optional(ATTR_WHEN, default=WHEN_NOW): vol.In([WHEN_NOW, WHEN_TONIGHT]),
+        vol.Inclusive(ATTR_BATTERY_WAY, "battery"): vol.In(car_battery.WAYS),
+        vol.Inclusive(ATTR_BATTERY_STOP_SOC, "battery"): _STOP_SOC,
+    }
+)
+
+_SET_CAR_BATTERY_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_CHARGER): vol.In(_CHARGER_IDS),
+        vol.Required(ATTR_BATTERY_WAY): vol.In([*car_battery.WAYS, car_battery.WAY_OFF]),
+        vol.Optional(ATTR_BATTERY_STOP_SOC): _STOP_SOC,
     }
 )
 
@@ -267,6 +287,44 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_state_missing")
         return way, data[ATTR_READY_BY]
 
+    def _check_battery(entry, stop_soc: int | None) -> None:
+        """Issue #200: refused while the battery can't charge a car, or has
+        nothing above the stop SoC."""
+        if not charger_properties.charger_control_on(hass, entry):
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_battery_no_control")
+        if battery_blocked(hass, entry) is not None:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_battery_not_now")
+        entity_id = pv_properties.battery_soc_entity_id(hass, entry)
+        soc = read_float_state(hass.states.get(entity_id)) if entity_id else None
+        lowest = pv_properties.battery_min_soc(hass, entry)
+        if stop_soc is None or soc is None or not lowest <= stop_soc < soc:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="car_battery_stop_soc",
+                translation_placeholders={"lowest": f"{lowest:g}", "soc": f"{soc or 0:g}"},
+            )
+
+    async def _set_car_battery(call: ServiceCall) -> None:
+        """Issue #200: change or stop the house battery's part of a running
+        (or waiting) "Charge now" -- the km go on counting."""
+        charger, way = call.data[ATTR_CHARGER], call.data[ATTR_BATTERY_WAY]
+        stop_soc = call.data.get(ATTR_BATTERY_STOP_SOC)
+        for entry in _check_charger(charger):
+            command_id = er.async_get(hass).async_get_entity_id(
+                "sensor", DOMAIN, f"{entry.entry_id}_{charger}_charger_command"
+            )
+            command = hass.states.get(command_id) if command_id else None
+            if command is None or not (
+                command.attributes.get("charge_now_full") or command.attributes.get("charge_now_km")
+            ):
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_battery_no_charge")
+            off = way == car_battery.WAY_OFF
+            if not off:
+                _check_battery(entry, stop_soc)
+            async_dispatcher_send(
+                hass, signal_change_car_battery(entry.entry_id), charger, None if off else way, None if off else stop_soc
+            )
+
     async def _charge_car(call: ServiceCall) -> None:
         """Issue #194: order a car charge -- km or full, now or tonight."""
         km = call.data.get(ATTR_KM)
@@ -276,7 +334,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 translation_domain=DOMAIN, translation_key="car_charge_km_missing"
             )
         charger, when = call.data[ATTR_CHARGER], call.data[ATTR_WHEN]
+        battery_way, stop_soc = call.data.get(ATTR_BATTERY_WAY), call.data.get(ATTR_BATTERY_STOP_SOC)
+        if battery_way is not None and when != WHEN_NOW:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="car_battery_now_only")
         for entry in _check_charger(charger):
+            if battery_way is not None:
+                _check_battery(entry, stop_soc)
             way, ready_by = WAY_MIDNIGHT, DEFAULT_READY_BY
             if when == WHEN_TONIGHT:
                 way, ready_by = _night_way(entry, charger, call.data)
@@ -284,7 +347,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             async_dispatcher_send(
                 hass,
                 signal_car_charge(entry.entry_id),
-                charger, when, None if full else km, full, False, way, ready_by,
+                charger, when, None if full else km, full, False, way, ready_by, battery_way, stop_soc,
             )
 
     async def _set_car_state(call: ServiceCall) -> None:
@@ -355,6 +418,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(
         DOMAIN, SERVICE_CHARGE_CAR, _charge_car, schema=_CHARGE_CAR_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_SET_CAR_BATTERY, _set_car_battery, schema=_SET_CAR_BATTERY_SCHEMA
     )
     hass.services.async_register(
         DOMAIN, SERVICE_SET_CAR_STATE, _set_car_state, schema=_SET_CAR_STATE_SCHEMA

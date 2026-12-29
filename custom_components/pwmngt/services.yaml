@@ -120,6 +120,45 @@ charge_car:
           step: 1
           mode: box
           unit_of_measurement: "km"
+    battery_way:
+      selector:
+        select:
+          options:
+            - "adapt"
+            - "max"
+    battery_stop_soc:
+      selector:
+        number:
+          min: 5
+          max: 95
+          step: 5
+          mode: slider
+          unit_of_measurement: "%"
+set_car_battery:
+  fields:
+    charger:
+      required: true
+      selector:
+        select:
+          options:
+            - "charger1"
+            - "charger2"
+    battery_way:
+      required: true
+      selector:
+        select:
+          options:
+            - "adapt"
+            - "max"
+            - "off"
+    battery_stop_soc:
+      selector:
+        number:
+          min: 5
+          max: 95
+          step: 5
+          mode: slider
+          unit_of_measurement: "%"
 set_car_state:
   fields:
     charger:

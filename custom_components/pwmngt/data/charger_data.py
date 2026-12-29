@@ -54,9 +54,11 @@ minute; the session's highest is the car's ceiling, kept until the car is
 unplugged.
 
 New -- what a session has cost (SessionCost, Claus 2026-12-23): the
-electricity bought for the car at the price in force while it charged; sun
-and the house battery count as 0. The EV card shows it once the car no
-longer charges.
+electricity bought for the car at the price in force while it charged, and
+(issue #200, Claus 2026-12-29) what the house battery gave it of grid energy
+at what that energy cost on average -- savings_data's pool price, so the
+battery's losses aren't in it. Sun counts as 0, also from the battery. The
+EV card shows it once the car no longer charges.
 """
 
 from __future__ import annotations
@@ -372,25 +374,75 @@ def grid_share(
     return min(1.0, max(0.0, grid_w - grid_to_battery) / car_w)
 
 
+def battery_share(
+    car_w: float | None, grid_w: float | None, battery_w: float | None, pv_w: float | None
+) -> float | None:
+    """Issue #200: how much of the car's power the house battery gives (0-1),
+    by grid_share()'s split: the house takes the sun first, then the battery,
+    and the car what is left of both. None when grid_share() is."""
+    bought = grid_share(car_w, grid_w, battery_w, pv_w)
+    if bought is None:
+        return None
+    house_w = max(0.0, pv_w + grid_w + battery_w - car_w)
+    house_from_battery_w = max(0.0, house_w - max(pv_w, 0.0))
+    return min(1.0 - bought, max(0.0, battery_w - house_from_battery_w) / car_w)
+
+
+@dataclass
+class BatteryMix:
+    """Issue #200: how much of what the battery gives now is grid energy
+    (0-1), as battery_data's ledger books it: from its running totals of
+    points discharged, and until they move, from what the battery holds."""
+
+    share: float | None = None
+    _grid: float | None = None
+    _total: float | None = None
+
+    def update(
+        self, grid_out: float | None, total_out: float | None, soc_grid: float | None, soc_pv: float | None
+    ) -> float:
+        if grid_out is not None and total_out is not None:
+            # A fall is the ledger starting over with an empty battery.
+            if self._total is not None and total_out > self._total and grid_out >= self._grid:
+                self.share = min(1.0, (grid_out - self._grid) / (total_out - self._total))
+            self._grid, self._total = grid_out, total_out
+        if self.share is not None:
+            return self.share
+        held = (soc_grid or 0.0) + (soc_pv or 0.0)
+        return (soc_grid or 0.0) / held if held > 0 else 0.0
+
+
 @dataclass
 class SessionCost:
     """What the session has cost (kr): every rise in its energy x the part
-    of the car's power that is bought x the price now. A rise that can't be
-    priced yet waits until it can."""
+    of the car's power that is bought x the price now, plus the battery's
+    part x what its energy cost (issue #200). A rise that can't be priced
+    yet waits until it can."""
 
     kr: float = 0.0
     booked_kwh: float = 0.0
     # False: the car had charged before the cost was counted.
     known: bool = True
     _share: float | None = None
+    _battery_share: float = 0.0
 
-    def update(self, kwh: float | None, share: float | None, price: float | None) -> None:
+    def update(
+        self,
+        kwh: float | None,
+        share: float | None,
+        price: float | None,
+        battery: float | None = None,
+        battery_price: float = 0.0,
+    ) -> None:
+        """battery: battery_share(); battery_price: what a kWh of it cost."""
         if share is not None:
             self._share = share
+            self._battery_share = battery or 0.0
         if kwh is None or not self.known:
             return
         if kwh > self.booked_kwh and self._share is not None and price is not None:
-            self.kr += (kwh - self.booked_kwh) * self._share * price
+            per_kwh = self._share * price + self._battery_share * battery_price
+            self.kr += (kwh - self.booked_kwh) * per_kwh
             self.booked_kwh = kwh
 
     def total(self, kwh: float | None) -> float | None:
@@ -559,6 +611,7 @@ class ChargerTracker:
         self._unsub_energy: CALLBACK_TYPE | None = None
         # This session so far, becoming data.last_session as the car leaves.
         self._current_session: LastSession | None = None
+        self._battery_mix = BatteryMix()  # issue #200
         self._unsub: CALLBACK_TYPE | None = None
 
     @callback
@@ -758,6 +811,7 @@ class ChargerTracker:
         data = self.data
         if data.state == STATE_NO_CAR:
             data.session_cost = SessionCost()
+            self._battery_mix = BatteryMix()
             return
         if data.session_kwh is None:
             return
@@ -768,13 +822,44 @@ class ChargerTracker:
         def watts(entity_id: str | None) -> float | None:
             return _power_w(hass.states.get(entity_id)) if entity_id else None
 
-        share = grid_share(
+        powers = (
             power_w,
             watts(pv_properties.grid_power_entity_id(hass, entry)),
             watts(pv_properties.battery_power_entity_id(hass, entry)),
             watts(pv_properties.pv_total_entity_id(hass, entry)),
         )
-        data.session_cost.update(data.session_kwh, share, hub_properties.electricity_price(hass, entry))
+        data.session_cost.update(
+            data.session_kwh,
+            grid_share(*powers),
+            hub_properties.electricity_price(hass, entry),
+            battery_share(*powers),
+            self._battery_price(),
+        )
+
+    def _battery_price(self) -> float:
+        """Issue #200: what a kWh from the house battery cost now (kr) --
+        its grid part at the average price of the battery's grid energy."""
+
+        def attributes(entity_id: str | None) -> dict:
+            state = self.hass.states.get(entity_id) if entity_id else None
+            return dict(state.attributes) if state is not None else {}
+
+        ledger = attributes(pv_properties.battery_data_entity_id(self.hass, self.entry))
+        grid_part = self._battery_mix.update(
+            *(
+                _float(ledger.get(key))
+                for key in ("grid_afladning_pct_cum", "total_afladning_pct_cum", "soc_grid", "soc_pv")
+            )
+        )
+        price = _float(
+            attributes(hub_properties.savings_data_entity_id(self.hass, self.entry)).get("grid_pool_price")
+        )
+        if price is None:
+            # The pool is booked once an hour: the ledger's own prices
+            # until then (0 = a point from the sun).
+            prices = [cell for cell in ledger.get("soc_cells") or [] if cell]
+            price = sum(prices) / len(prices) if prices else 0.0
+        return grid_part * price
 
     def _remember_session(self, power_w: float | None, now: datetime) -> None:
         """Keep what the car has charged for after it has left."""

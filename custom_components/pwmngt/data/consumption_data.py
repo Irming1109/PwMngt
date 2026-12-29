@@ -116,6 +116,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from statistics import median
 from typing import Any
 
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
@@ -664,6 +665,12 @@ _FACTOR_DAYS = 10
 _FACTOR_MIN_BATTERY_KW = 0.3
 _FACTOR_MAX_PV_KW = 0.05
 _FACTOR_MAX_EXPORT_KW = 0.1
+# Issue #200: kWh the cars took beyond the hour's grid and PV -- more came
+# from the battery.
+_FACTOR_MAX_CAR_KWH = 0.5
+# An hour a car took at least this (kWh): inverter_own_use() counts no more
+# than the day's normal own use.
+_CAR_HOUR_KWH = 1.0
 # Issue #186: battery_sale_factor is measured in those hours the other way
 # round -- the grid took more than _FACTOR_MAX_EXPORT_KW -- once there are
 # _SALE_FACTOR_MIN_HOURS of them selling _SALE_FACTOR_MIN_SHARE of the
@@ -685,6 +692,7 @@ class FactorHour:
     battery_kw: float  # positive = discharging
     pv_kw: float
     grid_charge: float  # the battery's grid-charge counter's change
+    cars: float = 0.0  # the chargers' counters' change
 
 
 def calculate_battery_factor(
@@ -717,7 +725,9 @@ def calculate_battery_factor(
 
 def _house_only_hours(hours: list[FactorHour]) -> list[FactorHour]:
     """Issues #129/#184: the hours only the battery covered the house --
-    discharging, little PV, no sale to the grid and no grid charge."""
+    discharging, little PV, no sale to the grid and no grid charge. Issue
+    #200: nor a car charged from the battery -- at that power the loss is
+    another than the house's."""
     return [
         hour
         for hour in hours
@@ -725,6 +735,7 @@ def _house_only_hours(hours: list[FactorHour]) -> list[FactorHour]:
         and hour.pv_kw <= _FACTOR_MAX_PV_KW
         and hour.grid >= -_FACTOR_MAX_EXPORT_KW
         and hour.grid_charge < _GRID_CHARGE_HOUR_KWH
+        and hour.cars - max(hour.grid, 0.0) - hour.pv_kw < _FACTOR_MAX_CAR_KWH
     ]
 
 
@@ -748,6 +759,8 @@ def calculate_battery_sale_factor(
         and hour.pv_kw <= _FACTOR_MAX_PV_KW
         and hour.grid < -_FACTOR_MAX_EXPORT_KW
         and hour.grid_charge < _GRID_CHARGE_HOUR_KWH
+        # Issue #200: a car charged in the same hour has its own loss.
+        and hour.cars < _FACTOR_MAX_CAR_KWH
     ]
     sold = sum(-hour.grid for hour in used)
     soc_kwh = sum(hour.soc_drop for hour in used) / 100 * battery_size
@@ -827,33 +840,55 @@ def inverter_own_use(
     own_entity_id: str,
     grid_charge_entity_id: str | None,
     hours: tuple[int, ...],
+    charger_entity_ids: list[str],
 ) -> float | None:
     """Issue #111: kWh the inverter used itself in the given hours of day,
     without the hours the battery charged from the grid (that loss is paid
     by the grid, not the battery) or the grid-charge counter has no value
     for. None if the own-use counter has no value for any of the hours --
-    e.g. days before it existed (issue #77)."""
+    e.g. days before it existed (issue #77).
+
+    Issue #200: the battery charging a car at full power is a loss of that
+    charge, not of a normal evening the plans expect -- an hour with a car
+    counts at most the day's median of the hours without one."""
     tz = dt_util.get_default_time_zone()
     own = series.get(own_entity_id, {})
     charge = series.get(grid_charge_entity_id, {}) if grid_charge_entity_id else None
+
+    def rise(counter: dict[int, float], hour: int) -> float | None:
+        start = int(datetime.combine(day, time(hour), tzinfo=tz).timestamp())
+        at_start, at_end = counter.get(start), counter.get(start + 3600)
+        return None if at_start is None or at_end is None else at_end - at_start
+
+    def own_rise(hour: int) -> float | None:
+        used = rise(own, hour)
+        return used if used is not None and used >= 0 else None
+
+    def grid_charged(hour: int) -> bool:
+        charged = rise(charge, hour) if charge is not None else 0.0
+        return charged is None or charged >= _GRID_CHARGE_HOUR_KWH
+
+    def has_car(hour: int) -> bool:
+        return sum(rise(series.get(cid, {}), hour) or 0.0 for cid in charger_entity_ids) >= _CAR_HOUR_KWH
+
     total = 0.0
     found = False
     for hour in hours:
-        start = int(datetime.combine(day, time(hour), tzinfo=tz).timestamp())
-        end = start + 3600
-        at_start, at_end = own.get(start), own.get(end)
-        if at_start is None or at_end is None or at_end < at_start:
+        used = own_rise(hour)
+        if used is None:
             continue
         found = True
-        if charge is not None:
-            charge_start, charge_end = charge.get(start), charge.get(end)
-            if (
-                charge_start is None
-                or charge_end is None
-                or charge_end - charge_start >= _GRID_CHARGE_HOUR_KWH
-            ):
-                continue
-        total += at_end - at_start
+        if grid_charged(hour):
+            continue
+        if has_car(hour):
+            others = [
+                value
+                for other in range(24)
+                if (value := own_rise(other)) is not None and not grid_charged(other) and not has_car(other)
+            ]
+            if others:
+                used = min(used, median(others))
+        total += used
     return round(total, 2) if found else None
 
 
@@ -905,7 +940,9 @@ def build_day(
             ("late_evening", _INVERTER_LATE_EVENING_HOURS),
             ("nighttime", _INVERTER_NIGHT_HOURS),
         ):
-            own_use = inverter_own_use(day, series, own_entity_id, grid_charge_entity_id, hours)
+            own_use = inverter_own_use(
+                day, series, own_entity_id, grid_charge_entity_id, hours, charger_entity_ids
+            )
             if own_use is not None:
                 values[name] = round(values[name] + own_use, 2)
             if name == "nighttime":
@@ -948,7 +985,7 @@ def build_day(
             series, charger_entity_ids, timestamps, ((hour, hour + 1),)
         )
         own_use = (
-            inverter_own_use(day, series, own_entity_id, grid_charge_entity_id, (hour,))
+            inverter_own_use(day, series, own_entity_id, grid_charge_entity_id, (hour,), charger_entity_ids)
             if own_entity_id
             else None
         )
@@ -1304,9 +1341,10 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
                 dt_util.as_local(size_changed).replace(minute=0, second=0, microsecond=0)
                 + timedelta(hours=1),
             )
+        charger_ids = self._charger_entity_ids()
         counters = [
             entity_id
-            for entity_id in (property_entity_id, own_entity_id, grid_charge_entity_id)
+            for entity_id in (property_entity_id, own_entity_id, grid_charge_entity_id, *charger_ids)
             if entity_id
         ]
         sums = await fetch_hourly_sums(
@@ -1352,6 +1390,10 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
                     battery_kw=battery_w / 1000,
                     pv_kw=pv_w / 1000,
                     grid_charge=charged,
+                    cars=sum(
+                        _difference(sums.get(charger_id), hour_start, hour_end) or 0.0
+                        for charger_id in charger_ids
+                    ),
                 )
             )
         self._store_factor(

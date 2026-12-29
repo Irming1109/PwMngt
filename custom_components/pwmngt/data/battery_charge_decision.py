@@ -383,6 +383,7 @@ from ..helpers.state_helper import read_float_state
 from ..properties import hub_properties, pv_properties
 from ..select import signal_set_battery_command
 from .battery_car_room import MIN_SHARE, average_price, pick_hours, share_of, shares_differ
+from .car_battery import signal_car_battery_ended
 from .power_budget import get_budget, signal_car_hours
 
 LOGGER = logging.getLogger(__name__)
@@ -2588,6 +2589,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self._pending_hourly_recheck: Any = None
         self._pending_price_change: Any = None
         self._pending_car_replan: Any = None
+        self._car_battery_used = False  # issue #200
         self._tomorrow_entity_id: str | None = None
         # Issue #158: the last run planned without tomorrow's sale prices.
         self._planned_without_sale_prices = False
@@ -2685,6 +2687,11 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass, signal_car_hours(self._entry.entry_id), self._handle_car_hours_changed
+            )
+        )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, signal_car_battery_ended(self._entry.entry_id), self._handle_car_battery_ended
             )
         )
         self.async_on_remove(self._cancel_car_replan)
@@ -3318,10 +3325,18 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         )
 
     @callback
+    def _handle_car_battery_ended(self) -> None:
+        """Issue #200: a car has charged from the battery -- the night starts
+        from a lower SoC than planned, so it is planned again."""
+        self._car_battery_used = True
+        self._handle_car_hours_changed()
+
+    @callback
     def _replan_for_cars(self, _now=None) -> None:
         """As _handle_price_difference_change(): today's own plan stays until
         14:00, and a running grid charge is waited out."""
         self._pending_car_replan = None
+        battery_used, self._car_battery_used = self._car_battery_used, False
         now = dt_util.now()
         if (now.hour, now.minute) >= _CAR_REPLAN_UNTIL:
             return
@@ -3332,9 +3347,11 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             for hour, share in (self._attr_extra_state_attributes.get("charge_hour_shares") or {}).items()
         }
         night = (now + timedelta(days=1)).date().isoformat()
-        if not shares_differ(planned, get_budget(self._entry.entry_id).car_shares(night)):
+        shares_changed = shares_differ(planned, get_budget(self._entry.entry_id).car_shares(night))
+        if not shares_changed and not battery_used:
             return
         if self._grid_charge_running():
+            self._car_battery_used = battery_used
             self._pending_car_replan = event.async_call_later(
                 self.hass, _PRICE_CHANGE_RETRY_SECONDS, self._replan_for_cars
             )
