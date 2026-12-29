@@ -6253,6 +6253,8 @@ const PWM_EV_TEXTS = {
     operatorNote: "Charging can't be controlled from Home Assistant while Enkel Energi runs the charger",
     chargeNow: "Charge now",
     maxAmpsTitle: "Max current",
+    maxAmpsAuto: "Auto",
+    maxAmpsAutoSub: "PwMngt sets the current to what the battery can deliver.",
     maxAmps: (a) => `max ${a} A`,
     amps: (a) => `${a} A`,
     // No car yet: the same order, which starts when a car is plugged in.
@@ -6502,6 +6504,8 @@ const PWM_EV_TEXTS = {
     operatorNote: "Ladningen kan ikke betjenes fra Home Assistant, mens Enkel Energi styrer laderen",
     chargeNow: "Lad nu",
     maxAmpsTitle: "Max ampere",
+    maxAmpsAuto: "Auto",
+    maxAmpsAutoSub: "PwMngt styrer ampere efter, hvad batteriet kan levere.",
     maxAmps: (a) => `max ${a} A`,
     amps: (a) => `${a} A`,
     chargeOnPlugIn: "Lad når bil tilsluttes",
@@ -6886,6 +6890,10 @@ const PWM_EV_CARD_STYLE = `
   .panel-title { font-weight:500; margin:4px 0 8px; }
   .panel .daily-note + .panel-title { margin-top:14px; }
   .panel .max-load { margin-top:12px; }
+  .max-load.locked .row, .max-load.locked .panel-title { opacity:.4; }
+  .max-load.locked button:disabled { opacity:1; }
+  .max-load.locked input { cursor:default; }
+  .max-load .daily-note { margin:6px 0 0; }
   .panel .daily-note:empty { display:none; }
   .panel .daily-note + .buttons { margin-top:12px; }
   .buttons { display:flex; gap:8px; }
@@ -7189,9 +7197,10 @@ class PwMEvCard extends HTMLElement {
     if (this._ordering()) {
       const maxLoad = this._maxLoadRow(t);
       if (maxLoad) {
+        maxLoad.setAuto(this._adapting() && this._commandAttr("mode") === "manual");
         const box = document.createElement("div");
         box.className = "panel";
-        box.appendChild(maxLoad);
+        box.appendChild(maxLoad.box);
         content.appendChild(box);
       }
     }
@@ -7595,6 +7604,13 @@ class PwMEvCard extends HTMLElement {
    * options (6-16 A). Saved at once -- when the slider is let go -- and
    * the charge follows at its next adjustment (data/charger_command.py).
    */
+  /** "Charge now" follows the house battery (#200). */
+  _adapting() {
+    return this._commandAttr("battery_way") === PWM_EV_BATTERY_ADAPT;
+  }
+
+  /** "Charger max load" as {box, setAuto}: setAuto(true) greys it out,
+   * because PwMngt sets the current itself (#200). */
   _maxLoadRow(t) {
     const select = this._state("maxLoad");
     const options = select && Array.isArray(select.attributes.options)
@@ -7614,10 +7630,11 @@ class PwMEvCard extends HTMLElement {
     slider.max = String(max);
     slider.step = "1";
     const shown = this._div("value", "");
+    let auto = false;
     const show = (next) => {
       value = Math.min(max, Math.max(min, Math.round(next)));
       slider.value = String(value);
-      shown.textContent = t.amps(value);
+      shown.textContent = auto ? t.maxAmpsAuto : t.amps(value);
     };
     // Letting go of the slider fires both pointerup and change: one call.
     let sent = value;
@@ -7630,15 +7647,20 @@ class PwMEvCard extends HTMLElement {
     slider.addEventListener("pointerdown", () => { this._draggingMaxLoad = true; });
     slider.addEventListener("input", () => show(Number(slider.value)));
     for (const name of ["change", "pointerup", "pointercancel"]) slider.addEventListener(name, save);
-    row.append(
-      this._button("−", () => { show(value - 1); save(); }),
-      slider,
-      this._button("+", () => { show(value + 1); save(); }),
-      shown
-    );
-    show(value);
-    wrap.append(this._div("panel-title", t.maxAmpsTitle), row);
-    return wrap;
+    const less = this._button("−", () => { show(value - 1); save(); });
+    const more = this._button("+", () => { show(value + 1); save(); });
+    row.append(less, slider, more, shown);
+    const note = this._div("daily-note", t.maxAmpsAutoSub);
+    const setAuto = (on) => {
+      auto = on;
+      for (const control of [less, slider, more]) control.disabled = on;
+      wrap.classList.toggle("locked", on);
+      note.hidden = !on;
+      show(value);
+    };
+    wrap.append(this._div("panel-title", t.maxAmpsTitle), row, note);
+    setAuto(false);
+    return { box: wrap, setAuto };
   }
 
   _orderFull(mode) {
@@ -7682,12 +7704,12 @@ class PwMEvCard extends HTMLElement {
     return `${times} · ${pwmNoBreak(t.approx(this._wholeKr(t, cost)))}`;
   }
 
-  _orderText(t, order) {
+  _orderText(t, order, adapting) {
     if (!order) return t.none;
     const text = order.full ? t.full : t.km(order.km);
     // A limited current shows on the order, without opening the panel.
     const maxLoad = this._maxLoad();
-    return Number.isFinite(maxLoad) && maxLoad < PWM_EV_MAX_A ? `${text} · ${t.maxAmps(maxLoad)}` : text;
+    return !adapting && Number.isFinite(maxLoad) && maxLoad < PWM_EV_MAX_A ? `${text} · ${t.maxAmps(maxLoad)}` : text;
   }
 
   /** Charger type "Other" (#89): only its meter's power is known. */
@@ -7736,7 +7758,7 @@ class PwMEvCard extends HTMLElement {
     // there, since "No demand" may only be the car's own limit.
     const carFull = this._carFull();
     const orderTile = (label, order, panel, extra = "") =>
-      tile(label, order || !carFull ? `${this._orderText(t, order)}${order ? extra : ""}` : t.carFullSub, panel, Boolean(order),
+      tile(label, order || !carFull ? `${this._orderText(t, order, panel === "now" && this._adapting())}${order ? extra : ""}` : t.carFullSub, panel, Boolean(order),
         carFull && !order, order ? this._orderColor(panel) : "");
     const solar = this._solarStatus(t);
     row.append(
@@ -8109,7 +8131,17 @@ class PwMEvCard extends HTMLElement {
     // The same "Charger max load" as under a running order, so the current
     // can be limited before the charge starts.
     const maxLoad = this._maxLoadRow(t);
-    if (maxLoad) panel.appendChild(maxLoad);
+    if (maxLoad) {
+      panel.appendChild(maxLoad.box);
+      if (battery) {
+        const changed = battery.onChange;
+        battery.onChange = () => {
+          changed();
+          maxLoad.setAuto(this._battery.on && this._battery.way === PWM_EV_BATTERY_ADAPT);
+        };
+        battery.onChange();
+      }
+    }
     panel.appendChild(buttons);
     return panel;
   }

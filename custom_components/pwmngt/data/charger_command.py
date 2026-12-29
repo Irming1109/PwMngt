@@ -942,7 +942,7 @@ def pair_currents(
     if p_ctl.mode in ORDER_MODES:
         # A charge the user ordered gets "Charger max load" (Node-RED's
         # "max ampere manuel ladning").
-        p_new = p.manual_max_a
+        p_new = order_max_a(p, p_ctl)
     elif shared.inverter_max_w is not None:
         # The inverter's headroom is for solar charging -- an ordered charge
         # may take the rest from the grid (Claus 2026-12-18).
@@ -955,7 +955,7 @@ def pair_currents(
         p_new = js_round(balance / (p_phases * VOLTAGE))
     p_new = _clamp_pair(p_new, prioritized=True)
     o_new: float = _clamp_pair(
-        o.manual_max_a
+        order_max_a(o, o_ctl)
         if o_ctl.mode in ORDER_MODES
         else js_round((balance - p_new * p_phases * VOLTAGE) / (o_phases * VOLTAGE)),
         prioritized=False,
@@ -1524,6 +1524,15 @@ def fuse_room(
     )
 
 
+def order_max_a(charger: ChargerInputs, control: ChargerControl) -> int:
+    """The most an ordered charge may take: "Charger max load" -- but not
+    while the charge follows the house battery (issue #200): PwMngt sets the
+    current then, and the EV card has the selector greyed out."""
+    if control.battery_way == car_battery.WAY_ADAPT and has_now_order(control):
+        return CHARGER_MAX_CURRENT_A
+    return charger.manual_max_a
+
+
 def order_request(charger: ChargerInputs, control: ChargerControl, shared: SharedInputs) -> int:
     """A charge the user ordered: "Charger max load", within the fuse --
     17 (3 phases) first when the car charges on 1 phase and the charger
@@ -1532,7 +1541,7 @@ def order_request(charger: ChargerInputs, control: ChargerControl, shared: Share
     if order_wants_phase_up(charger, control, shared.now):
         return CHARGER_MAX_CURRENT_A + 1
     limited = fuse_limit(
-        charger.manual_max_a, charger.current_a or 0, shared, house_phases=_budget_phases(charger, control, shared)
+        order_max_a(charger, control), charger.current_a or 0, shared, house_phases=_budget_phases(charger, control, shared)
     )
     return int(budget_limit(charger, control, limited, shared))
 
@@ -1670,7 +1679,7 @@ def run(
         if takeover:
             following = control.command == COMMAND_CHARGE
             running_a = control.current_a if following else int(charger.current_a or 0)
-            control.current_a = max(min(running_a, charger.manual_max_a), MIN_CURRENT_A)
+            control.current_a = max(min(running_a, order_max_a(charger, control)), MIN_CURRENT_A)
             control.phases = (control.phases if following else None) or calc_phases(charger, control)
         else:
             control.current_a = MIN_CURRENT_A
@@ -2070,7 +2079,7 @@ def run(
             else:
                 decision = request
             if decision != CHARGER_MAX_CURRENT_A + 1:
-                decision = max(MIN_CURRENT_A, min(decision, charger.manual_max_a))
+                decision = max(MIN_CURRENT_A, min(decision, order_max_a(charger, control)))
             reason = order_reason(control, now)
         else:
             decision, reason = after_request(request, charger, control, shared, share)
@@ -2827,10 +2836,11 @@ class ChargerCommandController:
                 current_a = estimated_draw_a(
                     charger.current_a, loads, shared.battery_grid_w, phases, house_phase
                 )
+            max_a = order_max_a(charger, control)
             cars.append(
                 CarWish(
                     charger_id=cid,
-                    want_a=charger.manual_max_a if combined_a is None else min(charger.manual_max_a, combined_a),
+                    want_a=max_a if combined_a is None else min(max_a, combined_a),
                     current_a=current_a,
                     phases=phases,
                     house_phase=house_phase,
