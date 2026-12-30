@@ -233,12 +233,20 @@ charge to 100 % (#218).
 New in PwMngt (issue #221, Claus 2026-12-26): "Charge 100" in an hour 0-5
 when the cheap hours are too few for a big charge -- the same file has the
 rules. Also in a night a car charges, but not in the car's hours.
+
+Deliberate difference from Node-RED (issue #236, Claus 2026-12-30): a battery at or
+above the target only ends the night's plan when the charge itself got it
+there, or when no planned hour is left (night_plan_done()). Node-RED ended
+it at the first SoC reading after midnight, so a battery at 38 % with a
+target of 38 % had no plan left at 03:00, when the house had taken it down
+to 26 %, and the dear evening hours got nothing.
 """
 
 from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -960,6 +968,13 @@ def battery_target_reached(
     )
 
 
+def night_plan_done(charging: bool, hour: int, cheap_hours: Collection[int]) -> bool:
+    """Whether a reached target ends the plan (see module docstring): the
+    charge reached it, or no planned hour is left -- the current one counts,
+    the battery may still fall below the target before it is over."""
+    return charging or not any(planned >= hour for planned in cheap_hours)
+
+
 def currently_charging(battery_command: str | None) -> bool:
     """Node-RED's "Lader vi ?" api-current-state halt_if check: true
     while battery_command is one of the charge_now_* options -- this is
@@ -1160,6 +1175,9 @@ class PwMngtBatteryChargeLevelController:
     def _handle_hourly_second_delay(self, _now) -> None:
         self._pending_hourly_run = None
         self._run_charge_level()
+        # The last planned hour may have ended with the battery still at the
+        # target (night_plan_done()) -- the SoC may not change for a while.
+        self._maybe_target_reached()
 
     @callback
     def _handle_fuse_trigger(self, state_event) -> None:
@@ -2234,6 +2252,12 @@ class PwMngtBatteryChargeLevelController:
             return
         if not battery_target_reached(
             self._read_soc(), battery_target, self._read_charge_status()
+        ):
+            return
+        if not night_plan_done(
+            currently_charging(self._read_battery_command()),
+            dt_util.now().hour,
+            self._read_cheap_hours(),
         ):
             return
         async_dispatcher_send(

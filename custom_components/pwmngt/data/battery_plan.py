@@ -17,6 +17,10 @@ the future:
   100 % and never under the hour's floor (or the SoC, when that is
   lower: the battery holds, the grid covers the house). Without the
   numbers (no battery size) it stays where it is, as before #167;
+- issue #237: a charge hour the SoC enters at or above its target doesn't
+  charge; the plan stands until its last hour is over, and a battery below
+  the target then is charged in the night's next hour (issue #22's
+  extension), as battery_charge_level does (night_plan_done());
 - the hour's price is Strømligning's for that hour (with the surcharge);
 - no car charges, nothing is blocked, the battery command is "internal"
   (a planned charge hour: charge_now_100);
@@ -63,6 +67,8 @@ _PLAN_HOURS = 2 * 24  # today 00:00 to tomorrow 24:00
 # The minute a planned hour is worked out for (battery_data rounds to the
 # quarter; mid-hour keeps the charge curve between its hourly points).
 _PLANNED_MINUTE = 30
+# A night charge is only extended before this hour (battery_charge_level).
+_NIGHT_END_HOUR = 6
 _COMMAND_INTERNAL = "internal"
 _COMMAND_CHARGE = "charge_now_100"
 # The commands a grid charge runs under -- its hour doesn't follow the
@@ -123,6 +129,9 @@ class DayChargePlan:
     # they charge to; None = no level known.
     charge_hours: list[int] = field(default_factory=list)
     charge_target: float | None = None
+    # Issue #75: charge_target is today_charge_pct on top of the SoC when the
+    # first hour starts, so the SoC can't already be at it.
+    target_follows_soc: bool = False
     # The charge hours after midnight that go on towards the same target --
     # tonight's hours (issue #159) only take their share of it.
     hours_after: int = 0
@@ -170,6 +179,7 @@ def day_charge_plans(
                 else:
                     pct = _float(attributes.get("today_charge_pct")) or 0.0
                     today_plan.charge_target = min(100.0, soc + pct)
+                    today_plan.target_follows_soc = True
     return today_plan, tomorrow_plan
 
 
@@ -192,6 +202,8 @@ def plan_battery_day(
     current = now.hour
     soc = inputs.battery_soc
     entries: list[dict[str, Any]] = []
+    # Tomorrow's plan is over: its target was reached (night_plan_done()).
+    night_charge_done = False
     for offset in range(_PLAN_HOURS):
         is_today = offset < 24
         hour = offset % 24
@@ -215,10 +227,22 @@ def plan_battery_day(
             continue
 
         plan = today_plan if is_today else tomorrow_plan
-        charging = hour in plan.charge_hours
+        at_target = (
+            plan.charge_target is not None
+            and not plan.target_follows_soc
+            and round(soc) >= plan.charge_target
+        )
+        charging = hour in plan.charge_hours and not at_target and not night_charge_done
+        if not is_today and plan.charge_hours and hour > max(plan.charge_hours):
+            if at_target:
+                night_charge_done = True
+            # The SoC fell below the target during the last planned hour.
+            charging = hour < _NIGHT_END_HOUR and plan.charge_target is not None and not night_charge_done
         if charging and plan.charge_target is not None and soc < plan.charge_target:
             left = sum(1 for h in plan.charge_hours if h >= hour) + plan.hours_after
             soc = soc + (plan.charge_target - soc) / max(left, 1)
+            if not is_today and round(soc) >= plan.charge_target:
+                night_charge_done = True
         hour_inputs = replace(
             inputs,
             now=start.replace(minute=_PLANNED_MINUTE),
