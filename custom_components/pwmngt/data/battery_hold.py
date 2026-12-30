@@ -199,9 +199,12 @@ the house's own price rule is battery_data's minimum SoC, so the tenants
 follow it: only above that. Enough for the house (tenants_spare_floor())
 is its expected use until the next planned grid charge plus
 _TENANTS_SPARE_HOURS hours, and a SoC the planned charge hours can still
-bring to the night's target. Without a planned grid charge the energy is
-left for the house. A cover that runs past 21:00 just goes on -- no
-EEPROM write.
+bring to the night's target. When the house alone leaves the battery at
+or above that target after the last planned hour, nothing is charged
+again, so what the tenants take is the house's (issue #238, Claus
+2026-12-30): then it keeps the target plus its use until 06:00. Without
+a planned grid charge the energy is left for the house. A cover that runs
+past 21:00 just goes on -- no EEPROM write.
 
 Near full (issue #219, Claus 2026-12-24): Node-RED always released at
 98 % (FULD_SOC), but after a charge to 100 % the limit itself is 98-100.
@@ -930,6 +933,7 @@ def tenants_spare_floor(
     battery_min_soc: float,
     battery_size: float,
     battery_factor: float,
+    soc: float | None = None,
 ) -> float | None:
     """Issue #232: the SoC (%) the battery keeps for the house alone 21-06
     outside the hours today's plan covers -- the higher of
@@ -939,20 +943,33 @@ def tenants_spare_floor(
     - tomorrow: the SoC from which charge_room (the points the planned
       charge hours give) still reaches charge_target, after the house's use
       until the charge.
+    - issue #238, when soc is so high that the house alone doesn't bring it
+      below charge_target by the end of the last planned hour (no charge
+      then, so nothing the tenants take is filled up again): charge_target
+      plus the house's use until 06:00.
     charge_hours: the planned hours after this one, in time order. None
     without any (the energy is the house's), or without a battery size."""
     if battery_size <= 0 or not charge_hours:
         return None
     this_hour = house_hourly.get(hour, 0.0)
-    kwh = this_hour * (1 - minute / 60)
-    current = (hour + 1) % 24
-    while current != charge_hours[0]:
-        kwh += house_hourly.get(current, 0.0)
-        current = (current + 1) % 24
+
+    def house_until(end: int) -> float:
+        """The house's kWh from now until the hour `end` starts."""
+        kwh = this_hour * (1 - minute / 60)
+        current = (hour + 1) % 24
+        while current != end:
+            kwh += house_hourly.get(current, 0.0)
+            current = (current + 1) % 24
+        return kwh
+
+    kwh = house_until(charge_hours[0])
     to_points = battery_factor / battery_size * 100
     tonight = battery_min_soc + (kwh + _TENANTS_SPARE_HOURS * this_hour) * to_points
     tomorrow = charge_target - charge_room + kwh * to_points
-    return float(math.ceil(max(tonight, tomorrow)))
+    floor = max(tonight, tomorrow)
+    if soc is not None and soc - house_until((charge_hours[-1] + 1) % 24) * to_points >= charge_target:
+        floor = max(floor, charge_target + house_until(_TENANTS_SPARE_UNTIL) * to_points)
+    return float(math.ceil(floor))
 
 
 def _tenants_target(st: BatteryHoldState, inputs: BatteryHoldInputs, starting: bool) -> float:
@@ -1659,6 +1676,7 @@ class PwMngtBatteryHoldSensor(RestoreEntity, SensorEntity):
             pv_properties.battery_min_soc(self.hass, self._entry),
             battery_size,
             pv_properties.battery_factor(self.hass, self._entry),
+            self._read(self._soc_entity_id),
         )
 
     def _house_hourly_kwh(self) -> dict[int, float] | None:

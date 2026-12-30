@@ -489,6 +489,8 @@ class BatteryInputs:
     # Issue #155 (and Claus 2026-12-14): the charge decision's charge_target while it is
     # "yes_today" -- protected until 17:00 (night_charge_target()).
     night_charge_target: float | None = None
+    # Issue #238: the last planned charge hour of that plan.
+    night_charge_last_hour: int | None = None
     # Issue #71: prices and needs for plan_pv_release(); None = not known.
     pv_release: "PvReleaseInputs | None" = None
     # Issue #181 (Claus 2026-12-14), for refit_day_floor(): today's evening
@@ -578,6 +580,8 @@ class BatteryLedger:
     # ceiling (high_charge_target(), effective_target()/min_soc_ceiling()).
     high_charge_date: str | None = None
     high_charge_target: float | None = None
+    # Issue #238: the last planned charge hour of the same plan.
+    night_charge_last_hour: int | None = None
     # The sale hour whose sale has reached its floor -- it doesn't start
     # again that hour when the battery hold lifts the SoC a point (Claus
     # 2026-11-10: 08:08 floor reached, 08:40 a 26 s sale again).
@@ -632,6 +636,7 @@ class BatteryLedger:
             "sale_target": self.sale_target,
             "high_charge_date": self.high_charge_date,
             "high_charge_target": self.high_charge_target,
+            "night_charge_last_hour": self.night_charge_last_hour,
             "sale_done_hour": self.sale_done_hour,
             "sale_kwh": dict(self.sale_kwh),
             "pv_release_date": self.pv_release_date,
@@ -677,6 +682,7 @@ class BatteryLedger:
             sale_target=restored.get("sale_target"),
             high_charge_date=restored.get("high_charge_date"),
             high_charge_target=restored.get("high_charge_target"),
+            night_charge_last_hour=restored.get("night_charge_last_hour"),
             sale_done_hour=restored.get("sale_done_hour"),
             sale_kwh={str(k): float(v) for k, v in (restored.get("sale_kwh") or {}).items()},
             pv_release_date=restored.get("pv_release_date"),
@@ -1455,10 +1461,12 @@ def calculate_battery_data(
     # (the ledger field keeps its old name, so a restart keeps it).
     high_charge_date = previous.high_charge_date
     high_charge_target_value = previous.high_charge_target
+    night_charge_last_hour = previous.night_charge_last_hour
     if high_charge_date != today:
-        high_charge_date, high_charge_target_value = None, None
+        high_charge_date, high_charge_target_value, night_charge_last_hour = None, None, None
     if inputs.night_charge_target is not None:
         high_charge_date, high_charge_target_value = today, float(inputs.night_charge_target)
+        night_charge_last_hour = inputs.night_charge_last_hour
     day_ledger = BatteryLedger(
         sale_date=sale_date,
         sale_hours=sale_hours,
@@ -1717,6 +1725,24 @@ def calculate_battery_data(
             rule = MinSocRule(RULE_TARGET_PROTECTION)
         min_soc = max(min_soc, target_floor)
 
+    # ---- The night's target after its last charge hour (issue #238) ------
+    # A battery above the target through every planned hour was never
+    # charged, so nothing above protects it, and nothing charges it again:
+    # below the target the house would use the dear evening's energy in the
+    # cheap hours before 06:00. In winter 06 too -- the winter hold only
+    # starts at 07. Never above the SoC, so it can't make the battery buy.
+    night_target_kept = (
+        night_target is not None
+        and night_charge_last_hour is not None
+        and night_charge_last_hour < hour
+        and (hour < 6 or (vinter and hour == 6))
+    )
+    if night_target_kept:
+        night_floor = min(night_target, ceiling, soc)
+        if night_floor > min_soc:
+            rule = MinSocRule(RULE_TARGET_PROTECTION)
+        min_soc = max(min_soc, night_floor)
+
     # ---- Night price protection (21:00-05:59) ----------------------------
     # Only the grid cells priced above price_floor are protected. Can only
     # raise min_soc, and never above the current SoC (so this can never
@@ -1944,6 +1970,13 @@ def calculate_battery_data(
         hold_lock = (
             previous.hold_lock if previous.hold_lock is not None else float(min_soc_rounded)
         )
+    elif night_target_kept and not released and not charging:
+        # Issue #238: 32 is held as 32, not as the step 30 -- and follows a
+        # dip down for good, so the SoC going 31/32 isn't written each time.
+        hold_lock = min(
+            previous.hold_lock if previous.hold_lock is not None else night_target,
+            float(_js_round(soc)),
+        )
 
     # ---- Locks follow the SoC down in winter (issue #100) -----------------
     # Torsten 2026-11-18: hold and charge lock at 21, the SoC dipped to 20 --
@@ -1998,6 +2031,7 @@ def calculate_battery_data(
         sale_target=sale_target,
         high_charge_date=high_charge_date,
         high_charge_target=high_charge_target_value,
+        night_charge_last_hour=night_charge_last_hour,
         sale_done_hour=sale_done_hour,
         sale_kwh=sale_kwh,
         pv_release_date=pv_release_date,
@@ -2449,6 +2483,7 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
             **self._read_day_refit(),
             **self._read_sale_plan(),
             night_charge_target=self._read_night_charge_target(),
+            night_charge_last_hour=self._read_night_charge_last_hour(),
             pv_release=pv_release_inputs,
         )
 
@@ -2746,6 +2781,14 @@ class PwMngtBatteryDataSensor(restore_state.RestoreEntity, SensorEntity):
         if state is None or state.state != _CHARGE_STATUS_YES_TODAY:
             return None
         return _float_or_none(state.attributes.get("charge_target"))
+
+    def _read_night_charge_last_hour(self) -> int | None:
+        """Issue #238: the last planned charge hour of the same plan."""
+        entity_id = pv_properties.battery_charge_status_entity_id(self.hass, self._entry)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if state is None or state.state != _CHARGE_STATUS_YES_TODAY:
+            return None
+        return max((h for h in range(24) if state.attributes.get(f"hour_{h}") is True), default=None)
 
     def _read_sale_plan(self) -> dict[str, Any]:
         """Issue #64: sale_hours/sale_floors for BatteryInputs, from Battery
