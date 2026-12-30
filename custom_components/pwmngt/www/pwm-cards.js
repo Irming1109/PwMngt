@@ -1184,6 +1184,9 @@ const PWM_BATTERY_TEXTS = {
       `Tomorrow's PV at ${hours} (about ${kwh}) is sold straight to the grid - it sells for at least ${price} kr, more than the night charge costs`,
     pvRelease: (hours, floor) => `Today the battery uses solar power at ${hours} - down to ${floor}%`,
     pvReleaseNote: (kwh, instead) => `About ${kwh} that would otherwise be used at ${instead}`,
+    gridRelease: (hours, floor) => `Today the battery uses its spare energy at ${hours} - down to ${floor}%`,
+    gridKept: (kwh) =>
+      `The battery has about ${kwh} to spare, kept for later - today's remaining hours aren't dearer`,
     pvKept: (kwh) =>
       `Solar power above the evening reserve (about ${kwh}) is kept for later - today's remaining hours aren't dearer`,
     pvNight: (hours) => `${hours} tonight`,
@@ -1328,6 +1331,9 @@ const PWM_BATTERY_TEXTS = {
       `Solen i morgen kl. ${hours} (ca. ${kwh}) sælges direkte til nettet - den sælges for mindst ${price} kr, mere end nattens ladning koster`,
     pvRelease: (hours, floor) => `I dag bruger batteriet solstrøm kl. ${hours} - ned til ${floor} %`,
     pvReleaseNote: (kwh, instead) => `Ca. ${kwh}, der ellers skulle bruges kl. ${instead}`,
+    gridRelease: (hours, floor) => `I dag bruger batteriet strøm, det har til overs, kl. ${hours} - ned til ${floor} %`,
+    gridKept: (kwh) =>
+      `Batteriet har ca. ${kwh} til overs, som gemmes til senere - dagens resterende timer er ikke dyrere`,
     pvKept: (kwh) =>
       `Solstrøm over aftenreserven (ca. ${kwh}) gemmes til senere - dagens resterende timer er ikke dyrere`,
     pvNight: (hours) => `${hours} i nat`,
@@ -1855,6 +1861,8 @@ class PwMBatteryCard extends HTMLElement {
             data.attributes.pv_release_hours,
             data.attributes.pv_release_floor,
             data.attributes.pv_release_extra_kwh,
+            data.attributes.pv_release_grid_extra_kwh,
+            data.attributes.pv_release_grid_kwh,
             data.attributes.pv_release_with_tomorrow,
           ])
         : "-"
@@ -2786,7 +2794,7 @@ class PwMBatteryCard extends HTMLElement {
 
   /**
    * Issue #71: battery_data's plan for the PV energy above the evening
-   * reserve, as banner/notes -- empty when there is nothing to say.
+   * reserve -- issue #239: and the grid energy above its own reserve -- as banner/notes -- empty when there is nothing to say.
    */
   _pvReleaseToday(t) {
     const data = this._state("data");
@@ -2807,12 +2815,14 @@ class PwMBatteryCard extends HTMLElement {
       nodes.push(
         this._banner(
           "ok",
-          t.pvRelease(pwmHourRanges(hours), Math.round(Number(a.pv_release_floor))),
+          (Number(a.pv_release_grid_kwh) > 0 ? t.gridRelease : t.pvRelease)(pwmHourRanges(hours), Math.round(Number(a.pv_release_floor))),
           t.pvReleaseNote(t.kwh(Number(a.pv_release_kwh) || 0), parts.join(t.and))
         )
       );
     } else if (Number(a.pv_release_extra_kwh) >= 1) {
       nodes.push(this._note(t.pvKept(t.kwh(Number(a.pv_release_extra_kwh)))));
+    } else if (!hours.length && Number(a.pv_release_grid_extra_kwh) >= 1) {
+      nodes.push(this._note(t.gridKept(t.kwh(Number(a.pv_release_grid_extra_kwh)))));
     } else {
       return [];
     }
@@ -5382,7 +5392,7 @@ const PWM_PLAN_TEXTS = {
       target_protection: ["The night charge is kept", "Energy from the night's grid charge isn't used before the target end time, so it lasts into the dear hours."],
       night_protection: ["Kept – too cheap to use now", "Grid energy in the battery is only used when the hour's price is at least 0.30 kr. above what it cost. Otherwise it is kept for a dearer hour."],
       day_plan: ["Day plan – dear hour", "Last night's charge also covers this dear hour, so the battery may be used now. The rest is kept for the evening."],
-      pv_release: ["PV energy used in a dear hour", "Solar energy above the evening reserve is used in today's dearest hours instead of after 21:00."],
+      pv_release: ["Spare energy used in a dear hour", "Energy above the evening reserve is used in today's dearest hours instead of after 21:00."],
       sale: ["Selling from the battery", "The battery sells to the grid in a dear hour, down to the hour's floor - slower near the floor. Once it is reached, the battery covers the house for the rest of the hour."],
       grid_charge: ["Grid charge", "The battery charges from the grid in a cheap hour, up to tonight's charge level."],
       car_battery: ["Car charges from the battery", "You let Charge now use the house battery, down to the stop level you chose. The other rules wait meanwhile."],
@@ -5429,7 +5439,7 @@ const PWM_PLAN_TEXTS = {
       target_protection: ["Natladningen holdes", "Strøm fra nattens netladning bruges ikke før target-sluttid, så den rækker til de dyre timer."],
       night_protection: ["Gemmes – for billig til at bruge nu", "Netstrøm i batteriet bruges kun, når timeprisen er mindst 0,30 kr. højere, end strømmen kostede. Ellers gemmes den til en dyrere time."],
       day_plan: ["Dagplan – dyr time", "Nattens ladning dækker også denne dyre time, så batteriet må bruges nu. Resten gemmes til aftenen."],
-      pv_release: ["PV-strøm bruges i en dyr time", "Solstrøm over aftenreserven bruges i dagens dyreste timer i stedet for efter kl. 21."],
+      pv_release: ["Strøm til overs bruges i en dyr time", "Strøm over aftenreserven bruges i dagens dyreste timer i stedet for efter kl. 21."],
       sale: ["Salg fra batteriet", "Batteriet sælger til nettet i en dyr time ned til timens gulv - langsommere tæt på gulvet. Når det er nået, dækker batteriet huset resten af timen."],
       grid_charge: ["Netladning", "Batteriet lades fra nettet i en billig time op til nattens ladeprocent."],
       car_battery: ["Bilen lader fra batteriet", "Du har ladet Lad nu bruge husbatteriet ned til det stop-niveau, du valgte. De andre regler venter imens."],
