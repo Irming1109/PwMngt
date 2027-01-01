@@ -96,15 +96,20 @@ Deliberate differences from Node-RED (Claus, 2026-11-03):
   figures), as the evening needn't follow the day (it didn't, then).
   The measured values (without _adjusted) stay as measured.
 - battery_sale_factor (issue #186): kWh of SoC per kWh sold to the grid,
-  measured in the hours the battery sold (grid below -0.1 kW, little PV,
-  no grid charge): (SoC drop - the house's share at battery_factor) / kWh
+  measured in the hours the battery sold (battery_command on
+  discharge_now_* for at least half the hour, grid below -0.1 kW, little
+  PV, no grid charge): (SoC drop - the house's share at battery_factor) / kWh
   sold. The house's share is its counter plus the inverter's normal own
   use per hour -- the extra own use while selling at full power is the
   sale's own loss (0.5.85 took the hour's own use off: 0.908 instead of
   ~1.0). battery_factor is a calibration for the house's consumption and
   doesn't fit energy sent to the grid (Claus 2026-12-08: a sale cost ~1.04
-  kWh of SoC per kWh sold, the plan counted 0.936). Needs at least
-  _SALE_FACTOR_MIN_HOURS hours and a quarter of the battery sold; until
+  kWh of SoC per kWh sold, the plan counted 0.936). The command, not the
+  export, tells a sale (issue #245): covering the tenants (#187) exports
+  through the inverter's own meter too, any number of kW, and 64 such
+  hours of ~0.5 kW gave 0.744 on Claus's install. Needs at least
+  _SALE_FACTOR_MIN_HOURS hours, a quarter of the battery sold and more sold
+  than the house used in them; until
   then the sale uses battery_factor (pv_properties.battery_sale_factor()).
 - charge_losses (issue #222): the inverter's loss while it charges from the
   grid at "Charge 50", "Charge 75" and "Charge 100", measured from the 5-minute
@@ -674,9 +679,14 @@ _CAR_HOUR_KWH = 1.0
 # Issue #186: battery_sale_factor is measured in those hours the other way
 # round -- the grid took more than _FACTOR_MAX_EXPORT_KW -- once there are
 # _SALE_FACTOR_MIN_HOURS of them selling _SALE_FACTOR_MIN_SHARE of the
-# battery's size in all.
+# battery's size in all. Issue #245: and only hours battery_command was on
+# _SALE_COMMAND_PREFIX for at least _SALE_MIN_COMMAND_SHARE of.
+_SALE_COMMAND_PREFIX = "discharge_now_"
+_SALE_MIN_COMMAND_SHARE = 0.5
 _SALE_FACTOR_MIN_HOURS = 3
 _SALE_FACTOR_MIN_SHARE = 0.25
+# Stored with a battery_sale_factor measured that way.
+_SALE_FACTOR_BY_COMMAND = "battery_sale_factor_by_command"
 _FACTOR_MIN_HOURS = 12
 
 
@@ -693,6 +703,7 @@ class FactorHour:
     pv_kw: float
     grid_charge: float  # the battery's grid-charge counter's change
     cars: float = 0.0  # the chargers' counters' change
+    sale_share: float = 0.0  # the part of it battery_command sold (0-1)
 
 
 def calculate_battery_factor(
@@ -743,8 +754,9 @@ def calculate_battery_sale_factor(
     hours: list[FactorHour], battery_size: float, battery_factor: float
 ) -> tuple[float, int] | None:
     """Issue #186: (battery_sale_factor, hours measured) -- the SoC energy
-    a kWh sold to the grid costs, in the hours the battery sold (no PV, no
-    grid charge). The house's share of the SoC drop (its counter plus the
+    a kWh sold to the grid costs, in the hours battery_command sold (no PV,
+    no grid charge) -- not the export alone, which the tenants can be (issue
+    #245). The house's share of the SoC drop (its counter plus the
     normal own use per hour) is taken off at battery_factor -- the plans count a sale hour the same way: the kWh
     sold times this factor plus the house's kWh times battery_factor. So
     the factor holds the losses of selling at full power, which the
@@ -758,6 +770,7 @@ def calculate_battery_sale_factor(
         if hour.battery_kw >= _FACTOR_MIN_BATTERY_KW
         and hour.pv_kw <= _FACTOR_MAX_PV_KW
         and hour.grid < -_FACTOR_MAX_EXPORT_KW
+        and hour.sale_share >= _SALE_MIN_COMMAND_SHARE
         and hour.grid_charge < _GRID_CHARGE_HOUR_KWH
         # Issue #200: a car charged in the same hour has its own loss.
         and hour.cars < _FACTOR_MAX_CAR_KWH
@@ -776,6 +789,10 @@ def calculate_battery_sale_factor(
     house_kwh = sum(hour.consumption + min(hour.own_use, normal_own) for hour in used)
     if len(used) < _SALE_FACTOR_MIN_HOURS or sold < battery_size * _SALE_FACTOR_MIN_SHARE:
         return None
+    if sold < house_kwh:
+        # Issue #245: a small error in the house's share would land on the
+        # few kWh sold.
+        return None
     factor = round((soc_kwh - house_kwh * battery_factor) / sold, 3)
     if not BATTERY_FACTOR_MIN <= factor <= BATTERY_FACTOR_MAX:
         LOGGER.warning(
@@ -786,6 +803,27 @@ def calculate_battery_sale_factor(
         )
         return None
     return factor, len(used)
+
+
+def sale_shares(changes: list[State], hour_ends: list[int]) -> dict[int, float]:
+    """Issue #245: the part (0-1) of each hour, keyed by its end, that
+    battery_command was on a discharge_now_* -- a sale, from PwMngt's plan or
+    by hand."""
+    periods = [
+        (
+            state.last_changed.timestamp(),
+            changes[index + 1].last_changed.timestamp() if index + 1 < len(changes) else math.inf,
+        )
+        for index, state in enumerate(changes)
+        if state.state.startswith(_SALE_COMMAND_PREFIX)
+    ]
+    return {
+        hour_end: sum(
+            max(0.0, min(end, hour_end) - max(start, hour_end - 3600)) for start, end in periods
+        )
+        / 3600
+        for hour_end in hour_ends
+    }
 
 
 def soc_at_hours(changes: list[State], hour_ends: list[int]) -> dict[int, float]:
@@ -1038,11 +1076,13 @@ class PwMngtConsumptionDataStoredData(restore_state.ExtraStoredData):
             "battery_factor_hours": self.battery_factor_hours,
             "battery_sale_factor": self.battery_sale_factor,
             "battery_sale_factor_hours": self.battery_sale_factor_hours,
+            _SALE_FACTOR_BY_COMMAND: True,
             "charge_losses": self.charge_losses,
         }
 
     @classmethod
     def from_dict(cls, restored: dict[str, Any]) -> "PwMngtConsumptionDataStoredData":
+        by_command = bool(restored.get(_SALE_FACTOR_BY_COMMAND))
         return cls(
             daytime_history=list(restored.get("daytime_history") or []),
             evening_history=list(restored.get("evening_history") or []),
@@ -1050,8 +1090,11 @@ class PwMngtConsumptionDataStoredData(restore_state.ExtraStoredData):
             source_signature=restored.get("source_signature"),
             battery_factor=restored.get("battery_factor"),
             battery_factor_hours=restored.get("battery_factor_hours"),
-            battery_sale_factor=restored.get("battery_sale_factor"),
-            battery_sale_factor_hours=restored.get("battery_sale_factor_hours"),
+            # Issue #245: one from before may be measured on the tenants.
+            battery_sale_factor=restored.get("battery_sale_factor") if by_command else None,
+            battery_sale_factor_hours=(
+                restored.get("battery_sale_factor_hours") if by_command else None
+            ),
             charge_losses=restored.get("charge_losses"),
         )
 
@@ -1365,6 +1408,15 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
                 self._store_factor(key, None, size_changed)
             return
         soc = soc_at_hours(soc_changes, list(consumption))
+        command_id = pv_properties.battery_command_entity_id(self.hass, self._entry)
+        command_changes = (
+            await fetch_state_changes_since(
+                self.hass, command_id, dt_util.as_utc(start), dt_util.as_utc(end)
+            )
+            if command_id
+            else None
+        )
+        selling = sale_shares(command_changes or [], list(consumption))
         samples: list[FactorHour] = []
         for hour_end in consumption:
             hour_start = hour_end - 3600
@@ -1394,6 +1446,7 @@ class PwMngtConsumptionDataSensor(restore_state.RestoreEntity, SensorEntity):
                         _difference(sums.get(charger_id), hour_start, hour_end) or 0.0
                         for charger_id in charger_ids
                     ),
+                    sale_share=selling[hour_end],
                 )
             )
         self._store_factor(
