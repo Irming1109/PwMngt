@@ -3576,8 +3576,11 @@ class PwMBatteryRingCard extends HTMLElement {
     clearInterval(this._staleTimer);
   }
 
-  /** Issue #145: the battery's power, when it stands still. */
+  /** Issue #145: the battery's power, when it stands still. Not while the
+   * card shows the battery as idle: it then draws only the inverter's few
+   * watts, which can read the same for a long time (Claus 2027-01-01). */
   _staleLines() {
+    if (this._idle(this._shownPower())) return [];
     return pwmStaleLinesFor(this._hass, [this._ids.power], pwmStaleMinutes(this._config));
   }
 
@@ -3857,6 +3860,11 @@ class PwMBatteryRingCard extends HTMLElement {
     this._values = { soc, minSoc, target, size, empty };
     // A rebuild (new states) keeps an open explanation open.
     if (this._tipKey) this._showTip(this._tipKey, this._tipPinned, this._tipIndex);
+  }
+
+  /** Whether the card shows this power (W) as idle. */
+  _idle(power) {
+    return Math.abs(power) <= PWM_RING_IDLE_W;
   }
 
   /**
