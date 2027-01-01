@@ -10,6 +10,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from ..const import DOMAIN
+
 
 def find_entity_by_name(hass: HomeAssistant, platform: str, name: str) -> str | None:
     """The single entity_id from `platform` whose entity registry
@@ -57,6 +59,18 @@ def entity_platform(hass: HomeAssistant, entity_id: str | None) -> str | None:
         return None
     entry = er.async_get(hass).async_get(entity_id)
     return entry.platform if entry is not None else None
+
+
+def is_own_entity(hass: HomeAssistant, entity_id: str | None) -> bool:
+    """Whether PwMngt made the entity itself."""
+    return entity_platform(hass, entity_id) == DOMAIN
+
+
+def own_entity_ids(hass: HomeAssistant) -> list[str]:
+    """Every entity PwMngt made itself."""
+    return sorted(
+        entry.entity_id for entry in er.async_get(hass).entities.values() if entry.platform == DOMAIN
+    )
 
 
 def registry_entry_names(entry, device_registry) -> set[str]:

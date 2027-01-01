@@ -21,20 +21,29 @@ report its battery itself has charged this night and then stops: the
 figure entered for it was most likely wrong (Claus 2026-12-27). A pause
 PwMngt makes itself (fuse, plan) never sets charge_failure.
 
+A car that reports its battery itself, but not since it stopped, is asked
+first: on 2027-01-01 a car at 100 % was told to miss 5.5 kWh, worked out
+from a figure it had measured 36 minutes before, and its 100 % came 12
+minutes later. The user is told when the car's own figure shows that
+charge is missing, or when none has come within DATA_WAIT
+(ChargerControl.alert_wait).
+
 Once per car and night, also over a restart (ChargerControl.alert). The
-Repair goes when the car charges again or is unplugged. Its title and
+Repair goes when the car charges again, is unplugged or reports that it is
+charged. Its title and
 description are also the push message's, in Home Assistant's language.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.translation import async_get_translations
+from homeassistant.util import dt as dt_util
 
 from ..const import CAR_GUEST, DOMAIN
 from ..helpers.phone_helper import async_message_text, async_send_message, picked_phones
@@ -58,6 +67,13 @@ MISSING_MIN_KWH = 1.0
 EARLY_SHARE = 0.15
 # From this much delivered by the plan, the car has charged this night.
 CHARGED_MIN_KWH = 0.5
+# How long a stopped car's own figure is waited for.
+DATA_WAIT = timedelta(minutes=45)
+
+# What ChargerControl.alert_wait leads to.
+WAIT_ON = "wait"
+WAIT_TELL = "tell"
+WAIT_DROP = "drop"
 
 _ISSUE_KEYS = {
     FAILURE_NOT_STARTING: "car_not_starting",
@@ -86,10 +102,18 @@ def missing_kwh(
     left = remaining_kwh(plan, charger, control, car, car_state)
     if left is None or plan.full:
         return left
-    if car is not None and car.battery_kwh and car_state.known and car_state.soc is not None:
-        room = max(0.0, car.charge_limit - car_state.soc) / 100 * car.battery_kwh / CHARGE_EFFICIENCY
+    room = room_kwh(car, car_state)
+    if room is not None:
         return min(left, room)
     return None if plan.mode == MODE_DAILY else left
+
+
+def room_kwh(car: Car | None, car_state: CarState) -> float | None:
+    """What the car can still take (kWh from the charger) -- None when its
+    battery isn't known."""
+    if car is None or not car.battery_kwh or not car_state.known or car_state.soc is None:
+        return None
+    return max(0.0, car.charge_limit - car_state.soc) / 100 * car.battery_kwh / CHARGE_EFFICIENCY
 
 
 def may_be_full(
@@ -112,6 +136,49 @@ def should_tell(failure: str | None, missing: float | None, planned: float | Non
     if failure is None or missing is None or missing < MISSING_MIN_KWH:
         return False
     return failure == FAILURE_NOT_STARTING or missing > EARLY_SHARE * (planned or 0.0)
+
+
+def start_wait(
+    failure: str, missing: float, plan: NightPlan, car: Car | None, car_state: CarState, now: datetime
+) -> dict | None:
+    """Wait for the car's own figure when what is missing is worked out from
+    an older one -- None when the user is to be told at once."""
+    if failure != FAILURE_STOPPED_EARLY or car is None or not car.intelligent or not car_state.estimated:
+        return None
+    return {
+        "since": now.isoformat(),
+        "night": plan.night,
+        "car": car.car_id,
+        "full": plan.full,
+        "planned": plan.kwh,
+        "kwh": missing,
+        "asked": False,
+    }
+
+
+def wait_result(
+    wait: dict, charger: ChargerInputs, car: Car | None, car_state: CarState, now: datetime
+) -> tuple[str, float]:
+    """What to do about a waiting alert, and the kWh missing."""
+    missing = wait["kwh"]
+    if is_charging(charger) or charger.state == STATE_NO_CAR or car is None or car.car_id != wait["car"]:
+        return WAIT_DROP, missing
+    room = room_kwh(car, car_state)
+    if room is not None:
+        # "Full" misses what there is room for, a number of km no more than it did.
+        missing = room if wait["full"] else min(missing, room)
+        if not should_tell(FAILURE_STOPPED_EARLY, missing, wait["planned"]):
+            return WAIT_DROP, missing
+    since = dt_util.parse_datetime(wait["since"])
+    # Nothing worked out: measured about when the car stopped, or later.
+    fresh = room is not None and not car_state.estimated
+    return WAIT_TELL if fresh or now - since >= DATA_WAIT else WAIT_ON, missing
+
+
+def is_charged(alert: dict, car: Car | None, car_state: CarState) -> bool:
+    """The car the user was told about turns out to be charged."""
+    room = room_kwh(car, car_state)
+    return room is not None and car.car_id == alert["car"] and room < MISSING_MIN_KWH
 
 
 def shown_alert(control: ChargerControl) -> dict | None:
@@ -150,34 +217,45 @@ class CarChargeAlerts:
         car: Car | None,
         plan: NightPlan | None,
         missing: float | None,
+        car_state: CarState,
         now: datetime,
     ) -> str | None:
         """After a run; missing is from before it, as the run removes a
         finished order. Returns a logbook line when the user is told."""
         control = controls[charger_id]
         failure, control.charge_failure = control.charge_failure, None
-        if control.alert and control.alert["open"] and (is_charging(charger) or charger.state == STATE_NO_CAR):
+        if control.alert and control.alert["open"] and (
+            is_charging(charger) or charger.state == STATE_NO_CAR or is_charged(control.alert, car, car_state)
+        ):
             control.alert["open"] = False
-        if plan is not None and should_tell(failure, missing, plan.kwh):
-            # A guest car has no id: it is the one at this charger.
-            car_key = car.car_id if car is not None else f"{CAR_GUEST}_{charger_id}"
-            if not any(
-                other.alert and (other.alert["night"], other.alert["car"]) == (plan.night, car_key)
-                for other in controls.values()
-            ):
-                control.alert = {
-                    "night": plan.night,
-                    "car": car_key,
-                    "open": True,
-                    "key": _ISSUE_KEYS[failure],
-                    "car_name": car.name if car is not None else None,
-                    "charger": name,
-                    "kwh": round(missing, 1),
-                    "at": now.isoformat(),
-                }
-                self._shown.add(charger_id)
-                self._hass.async_create_task(self._async_tell(charger_id, dict(control.alert), push=True))
-                return f"told the user: {failure}, {missing:.1f} kWh missing"
+        # A guest car has no id: it is the one at this charger.
+        car_key = car.car_id if car is not None else f"{CAR_GUEST}_{charger_id}"
+        night = plan.night if plan is not None else None
+        tell = plan is not None and should_tell(failure, missing, plan.kwh)
+        if tell and self._is_told(controls, night, car_key):
+            tell = False
+        elif tell and control.alert_wait is None:
+            control.alert_wait = start_wait(failure, missing, plan, car, car_state, now)
+        if wait := control.alert_wait:
+            # The plan may be the next night's by now.
+            result, missing = wait_result(wait, charger, car, car_state, now)
+            failure, night, tell = FAILURE_STOPPED_EARLY, wait["night"], result == WAIT_TELL
+            if result != WAIT_ON:
+                control.alert_wait = None
+        if tell:
+            control.alert = {
+                "night": night,
+                "car": car_key,
+                "open": True,
+                "key": _ISSUE_KEYS[failure],
+                "car_name": car.name if car is not None else None,
+                "charger": name,
+                "kwh": round(missing, 1),
+                "at": now.isoformat(),
+            }
+            self._shown.add(charger_id)
+            self._hass.async_create_task(self._async_tell(charger_id, dict(control.alert), push=True))
+            return f"told the user: {failure}, {missing:.1f} kWh missing"
         is_open = bool(control.alert and control.alert["open"])
         if is_open and charger_id not in self._shown:
             self._shown.add(charger_id)
@@ -186,6 +264,13 @@ class CarChargeAlerts:
             self._shown.discard(charger_id)
             ir.async_delete_issue(self._hass, DOMAIN, _issue_id(charger_id))
         return None
+
+    @staticmethod
+    def _is_told(controls: dict[str, ChargerControl], night: str | None, car_key: str) -> bool:
+        return any(
+            control.alert and (control.alert["night"], control.alert["car"]) == (night, car_key)
+            for control in controls.values()
+        )
 
     async def _async_tell(self, charger_id: str, alert: dict, push: bool) -> None:
         language = self._hass.config.language

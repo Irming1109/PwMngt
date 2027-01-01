@@ -21,8 +21,8 @@ Rules (Claus 2026-12-18):
   to the car the first one had before, else a car at no charger, else
   "Guest car" (resolve_shared_cars()).
 - The car's battery percent or range counts when it is from after the car
-  was plugged in; what the charger has delivered since is added, so the
-  car needn't be asked again. Anything older is "not known" -- the car is
+  was plugged in; what the charger has delivered since the car measured it
+  is added, so the car needn't be asked again. Anything older is "not known" -- the car is
   then treated like one PwMngt can't read.
 - A car with "Request new data" is asked when it is plugged in, and again
   before the night when the answer is missing: at most every 15 minutes
@@ -40,7 +40,7 @@ Rules (Claus 2026-12-18):
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timedelta
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
@@ -53,6 +53,7 @@ from homeassistant.util import dt as dt_util
 
 from ..const import CAR_GUEST, CAR_KM_PER_KWH, CAR_STATE_UNIT, CAR_UNIT_KM, CAR_UNIT_PERCENT, DOMAIN
 from ..devices import car_device_info
+from ..helpers.entity_registry_helper import is_own_entity
 from ..helpers.state_helper import read_float_state
 from ..properties.car_properties import (
     Car,
@@ -74,6 +75,10 @@ NIGHT_REQUEST_TO_HOUR = 6
 DATA_TIME_MARGIN = timedelta(minutes=1)
 # The part of the charger's kWh that ends in the car's battery.
 CHARGE_EFFICIENCY = 0.9
+# A car's data can arrive long after the car measured it (Kia: up to half an
+# hour), so the session's kWh are kept in these steps for this long.
+_KWH_LOG_STEP = 0.25
+_KWH_LOG_FOR = timedelta(hours=2)
 # From here the card says the figures are worked out, not the car's own.
 ESTIMATED_MIN_KWH = 0.5
 KM_PER_MILE = 1.609344
@@ -104,7 +109,7 @@ class CarSession:
     pick: str | None = None
     connected_since: datetime | None = None
     # The time of the car's newest data from this session, and the
-    # session's kWh when it came.
+    # session's kWh when the car measured it.
     data_at: datetime | None = None
     base_kwh: float = 0.0
     # The figure it gave (percent, else km).
@@ -117,6 +122,8 @@ class CarSession:
     stated_at: datetime | None = None
     # It is from before the car was unplugged, kept with its order (#217).
     stated_carried: bool = False
+    # The session's kWh lately, as [timestamp, kWh], oldest first.
+    kwh_log: list[list[float]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -167,6 +174,32 @@ def session_from_dict(data: dict | None) -> CarSession:
     return session
 
 
+def log_kwh(session: CarSession, session_kwh: float | None, now: datetime) -> None:
+    """Remember what the charger has delivered by now, for kwh_at()."""
+    if session_kwh is None:
+        return
+    log = session.kwh_log
+    if log and session_kwh < log[-1][1]:
+        # The charger counts from the start again.
+        log.clear()
+    if not log or session_kwh - log[-1][1] >= _KWH_LOG_STEP:
+        log.append([now.timestamp(), session_kwh])
+    oldest = (now - _KWH_LOG_FOR).timestamp()
+    # The last one before the window still tells what it was at its start.
+    while len(log) > 1 and log[1][0] <= oldest:
+        log.pop(0)
+
+
+def kwh_at(session: CarSession, when: datetime) -> float | None:
+    """What the charger had delivered at a time -- the oldest known for a
+    time before the log. None without a log."""
+    log = session.kwh_log
+    if not log:
+        return None
+    before = [kwh for at, kwh in log if at <= when.timestamp()]
+    return before[-1] if before else log[0][1]
+
+
 def update_session(
     session: CarSession, connected: bool | None, reading: CarReading, session_kwh: float | None, now: datetime
 ) -> None:
@@ -178,9 +211,11 @@ def update_session(
             # Unplugged: back to the standard car.
             change_car(session, None)
             session.connected_since = None
+            session.kwh_log = []
         return
     if session.connected_since is None:
         session.connected_since = now
+    log_kwh(session, session_kwh, now)
     if (
         reading.updated_at is not None
         and reading.updated_at >= session.connected_since - DATA_TIME_MARGIN
@@ -191,7 +226,9 @@ def update_session(
         same = not reading.own_time and session.data_at is not None and reading.figure == session.data_figure
         session.data_at = reading.updated_at
         if not same:
-            session.base_kwh = session_kwh or 0.0
+            # Only the car's own time says when it was measured.
+            measured = kwh_at(session, reading.updated_at) if reading.own_time else None
+            session.base_kwh = (session_kwh or 0.0) if measured is None else measured
             session.data_figure = reading.figure
 
 
@@ -283,16 +320,21 @@ def car_state(car: Car, session: CarSession, reading: CarReading, session_kwh: f
     )
 
 
+def may_request(car: Car, session: CarSession, now: datetime) -> bool:
+    """Whether the car's limits allow asking it now."""
+    if car.refresh_entity is None or not car.intelligent or session.connected_since is None:
+        return False
+    if session.requests >= REQUESTS_MAX:
+        return False
+    return session.last_request_at is None or now - session.last_request_at >= REQUEST_EVERY
+
+
 def should_request(car: Car, session: CarSession, known: bool, now: datetime) -> bool:
     """Whether to ask the car for new data now. now is local time."""
-    if car.refresh_entity is None or not car.intelligent or known:
-        return False
-    if session.connected_since is None or session.requests >= REQUESTS_MAX:
+    if known or not may_request(car, session, now):
         return False
     if session.last_request_at is None:
         return True
-    if now - session.last_request_at < REQUEST_EVERY:
-        return False
     return (now.hour, now.minute) >= NIGHT_REQUEST_FROM or now.hour < NIGHT_REQUEST_TO_HOUR
 
 
@@ -305,9 +347,12 @@ def read_car(hass: HomeAssistant, car: Car) -> CarReading:
     """The car's own entities. Percent wins over range when both are
     picked. Without "Last updated", the time Home Assistant last got the
     figure is used -- less certain: a car integration may report an old
-    figure again."""
-    soc_state = hass.states.get(car.soc_entity) if car.soc_entity else None
-    range_state = hass.states.get(car.range_entity) if car.range_entity else None
+    figure again. One of PwMngt's own sensors is never read: the charged
+    kWh would be added to its own result again and again."""
+    soc_state, range_state = (
+        hass.states.get(entity_id) if entity_id and not is_own_entity(hass, entity_id) else None
+        for entity_id in (car.soc_entity, car.range_entity)
+    )
     soc = read_float_state(soc_state)
     if soc is not None and not 0 <= soc <= 100:
         soc = None

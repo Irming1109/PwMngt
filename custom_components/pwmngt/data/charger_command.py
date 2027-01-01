@@ -162,6 +162,7 @@ from .car_data import (
     async_request_data,
     get_car_sessions,
     learned_range_km_per_kwh,
+    may_request,
     session_from_dict,
     session_to_dict,
     signal_cars,
@@ -657,6 +658,9 @@ class ChargerControl:
     charge_failure: str | None = None
     stalled_since: datetime | None = None
     alert: dict | None = None
+    # The car stopped early by what PwMngt has worked out: waiting for its
+    # own figure before the user is told.
+    alert_wait: dict | None = None
     # Issue #200: "Charge now" uses the house battery (car_battery.WAY_*) down
     # to this SoC. taken: another car has got it since. note: why it ended
     # (REASON_BATTERY_*), for the card until a new order or an unplugging.
@@ -2568,6 +2572,7 @@ class ChargerCommandController:
         for event in result.events:
             self._log(event)
         self._check_alerts(chargers, missing, shared.now)
+        await self._async_ask_stopped_cars(shared.now)
         for charger_id, control in self.controls.items():
             # Issue #194: the charger's State reads "Active - manual" while
             # an ordered or outside charge runs.
@@ -2612,12 +2617,26 @@ class ChargerCommandController:
                     self.cars.current_car(self.entry, charger_id),
                     self.planner.plans.get(charger_id),
                     missing.get(charger_id),
+                    self.cars.states.get(charger_id) or CarState(),
                     now,
                 )
                 if told:
                     self._log(Event_(charger_id, told))
         except Exception:  # noqa: BLE001
             self._alert_error()
+
+    async def _async_ask_stopped_cars(self, now: datetime) -> None:
+        """Ask a car that stopped early for its own figure, once, before the
+        user is told."""
+        for charger_id, control in self.controls.items():
+            wait = control.alert_wait
+            car = self.cars.current_car(self.entry, charger_id)
+            session = self.cars.session(charger_id)
+            if not wait or wait["asked"] or car is None or not may_request(car, session, now):
+                continue
+            if await async_request_data(self.hass, car, session, now):
+                wait["asked"] = True
+                self._log(Event_(charger_id, f"{car.name} stopped early: asked it for new data"))
 
     def _alert_error(self) -> None:
         if not self._alerts_failed:

@@ -54,6 +54,7 @@ from .helpers.car_detect_helper import (
     car_devices,
     find_car_fields,
 )
+from .helpers.entity_registry_helper import is_own_entity, own_entity_ids
 from .helpers.state_helper import read_float_state
 
 _OPTIONAL_ENTITIES = (
@@ -87,8 +88,10 @@ def _choice(options: list[str], translation_key: str) -> selector.SelectSelector
     )
 
 
-def _entity(*domains: str) -> selector.EntitySelector:
-    return selector.EntitySelector(selector.EntitySelectorConfig(domain=list(domains)))
+def _entity(own: list[str], *domains: str) -> selector.EntitySelector:
+    """Without PwMngt's own entities (own): a car's sensors here are worked
+    out from these fields, so reading one back would be circular."""
+    return selector.EntitySelector(selector.EntitySelectorConfig(domain=list(domains), exclude_entities=own))
 
 
 def _device_field(devices: dict[str, str]) -> dict:
@@ -105,17 +108,19 @@ def car_schema(
     charger_options: list[selector.SelectOptionDict],
     km_from_car: bool = False,
     devices: dict[str, str] | None = None,
+    own: list[str] | None = None,
 ) -> vol.Schema:
     """The dialog. The entity fields have no defaults: an emptied one must
     stay empty. Issue #211: the efficiency sensor comes right above km/kWh,
     which isn't shown while a sensor gives it (km_from_car) -- it can't be
     set by hand then. devices: the cars the empty fields can be filled in
-    from, when a car is changed."""
+    from, when a car is changed. own: PwMngt's own entities, not offered."""
+    own = own or []
     fields: dict = {
         vol.Required(CAR_NAME): selector.TextSelector(),
         vol.Required(CAR_BATTERY_KWH): _number(5, 250, 0.1, "kWh"),
         vol.Required(CAR_CHARGE_LIMIT, default=DEFAULT_CHARGE_LIMIT): _number(CHARGE_LIMIT_MIN, CHARGE_LIMIT_MAX, 1, "%"),
-        vol.Optional(CAR_EFFICIENCY_ENTITY): _entity("sensor"),
+        vol.Optional(CAR_EFFICIENCY_ENTITY): _entity(own, "sensor"),
     }
     if not km_from_car:
         fields[vol.Required(CAR_KM_PER_KWH, default=DEFAULT_KM_PER_KWH)] = _number(2, 12, 0.1, "km/kWh")
@@ -133,10 +138,10 @@ def car_schema(
                 selector.SelectSelectorConfig(options=charger_options, mode=selector.SelectSelectorMode.DROPDOWN)
             ),
             **(_device_field(devices) if devices else {}),
-            vol.Optional(CAR_SOC_ENTITY): _entity("sensor"),
-            vol.Optional(CAR_RANGE_ENTITY): _entity("sensor"),
-            vol.Optional(CAR_DATA_UPDATED_ENTITY): _entity("sensor"),
-            vol.Optional(CAR_REFRESH_ENTITY): _entity("button", "input_button", "script"),
+            vol.Optional(CAR_SOC_ENTITY): _entity(own, "sensor"),
+            vol.Optional(CAR_RANGE_ENTITY): _entity(own, "sensor"),
+            vol.Optional(CAR_DATA_UPDATED_ENTITY): _entity(own, "sensor"),
+            vol.Optional(CAR_REFRESH_ENTITY): _entity(own, "button", "input_button", "script"),
         }
     )
 
@@ -179,9 +184,10 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
             selector.SelectOptionDict(value=charger["id"], label=charger["name"])
             for charger in installed_chargers(self._entry_of_flow)
         ]
+        schema = car_schema(options, km_from_car, devices, own_entity_ids(self.hass))
         return self.async_show_form(
             step_id=step_id,
-            data_schema=self.add_suggested_values_to_schema(car_schema(options, km_from_car, devices), values),
+            data_schema=self.add_suggested_values_to_schema(schema, values),
             errors=errors,
         )
 
@@ -278,6 +284,11 @@ class PwMngtCarSubentryFlow(ConfigSubentryFlow):
             CAR_NAME: subentry.title,
             CAR_PHASES: str(subentry.data.get(CAR_PHASES) or CAR_PHASES_AUTO),
         }
+        # Chosen before they were left out of the list: shown empty, so the
+        # right one can be picked or filled in from the car's device.
+        for key in _OPTIONAL_ENTITIES:
+            if is_own_entity(self.hass, saved.get(key)):
+                saved[key] = None
         standard = subentry.data.get(CAR_STANDARD_CHARGERS) or []
         saved.pop(CAR_STANDARD_CHARGERS, None)
         if standard:
