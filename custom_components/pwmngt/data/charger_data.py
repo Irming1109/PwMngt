@@ -566,6 +566,9 @@ class ChargerData:
     # The charger's own session energy (session_kwh is it plus the power
     # since its last report -- SessionEnergy).
     reported_session_kwh: float | None = None
+    # The last session's energy, while the charger still reports it
+    # (session_kwh()'s ended_kwh).
+    ended_kwh: float | None = None
     # Charged before the charger last started its count over, with the same
     # car plugged in (SessionEnergy.earlier_kwh).
     earlier_session_kwh: float = 0.0
@@ -603,7 +606,7 @@ class ChargerTracker:
         self._listeners: list[Callable[[], None]] = []
         self._hold_since: datetime | None = None
         # The session energy left over from the last session -- see
-        # session_kwh(). Not kept over a restart.
+        # session_kwh(). Kept over a restart (restore_ended_energy()).
         self._ended_kwh: float | None = None
         # Kept over a restart (restore_session_energy()).
         self._session_energy = SessionEnergy()
@@ -658,6 +661,14 @@ class ChargerTracker:
     ) -> None:
         """km charged from before a restart (SessionEnergy.restore())."""
         self._session_energy.restore(reported_kwh, shown_kwh, earlier_kwh, before_fall)
+
+    @callback
+    def restore_ended_energy(self, ended_kwh: float | None) -> None:
+        """The last session's energy from before a restart. Without it a car
+        plugged in but not charged yet got the last charge as its own, and
+        the 4 km stayed on top of the next one (Claus 2027-01-01)."""
+        if self._ended_kwh is None:
+            self._ended_kwh = ended_kwh
 
     @callback
     def restore_sessions(self, current: LastSession | None, last: LastSession | None) -> None:
@@ -723,11 +734,13 @@ class ChargerTracker:
         if energy is not None and readable:
             if status in _STATUS_NO_SESSION:
                 self._ended_kwh = energy
-            elif energy != self._ended_kwh:
-                # The new session's own energy has arrived.
+            elif energy > 0 and energy != self._ended_kwh:
+                # The new session's own energy has arrived. A 0 is not it:
+                # an Easee can report 0 and then the last session's again.
                 self._ended_kwh = None
         reported = session_kwh(status, energy, self._ended_kwh) if readable else None
         data.reported_session_kwh = reported
+        data.ended_kwh = self._ended_kwh
         data.session_kwh = charged_kwh(
             charger_type, self._session_energy, reported, power_w, now, status not in _STATUS_NO_CAR
         )
@@ -1018,6 +1031,8 @@ PwM_CHARGER_DATA_SENSORS: list[ChargerDataSensorDescription] = [
         attributes_fn=lambda data: {
             "session_energy_kwh": None if data.session_kwh is None else round(data.session_kwh, 3),
             "reported_session_energy_kwh": data.reported_session_kwh,
+            # Not rounded: compared with the charger's own report.
+            "ended_session_energy_kwh": data.ended_kwh,
             "earlier_session_energy_kwh": round(data.earlier_session_kwh, 3),
             "energy_before_fall": list(data.before_fall) if data.before_fall else None,
             "session_end": data.session_end.isoformat() if data.session_end else None,
@@ -1091,6 +1106,7 @@ class PwMngtChargerDataSensor(RestoreEntity, SensorEntity):
                     _before_fall(last_state.attributes.get("energy_before_fall")),
                 )
                 attributes = last_state.attributes
+                self._tracker.restore_ended_energy(_float(attributes.get("ended_session_energy_kwh")))
                 self._tracker.restore_sessions(
                     _session(
                         attributes.get("session_energy_kwh"),
