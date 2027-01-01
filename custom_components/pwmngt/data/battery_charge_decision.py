@@ -374,6 +374,7 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     CONF_ENTITY_MAP,
     DEFAULT_BATTERY_FACTOR,
+    DEFAULT_PRICE_DIFFERENCE,
     DEPENDENCY_STROMLIGNING,
     DOMAIN,
     ENTITY_KEY_PV_FORECAST_TOMORROW,
@@ -563,7 +564,7 @@ PwM_BATTERY_CHARGE_DECISION_SENSORS: list[SensorEntityDescription] = [
 _NUM_MOST_EXPENSIVE_HOURS = 5
 _BATTERY_MAX_CHARGE_FALLBACK = 3000.0  # W
 _CHARGE_POWER_UTILIZATION = 0.75
-_PRICE_DIFFERENCE_FALLBACK = 1.2
+_PRICE_DIFFERENCE_FALLBACK = float(DEFAULT_PRICE_DIFFERENCE)
 _CHARGETIME_SAFETY_MARGIN = 1.10
 # Issue #166: the hours planned on top of what the expected SoC at
 # midnight needs -- an evening that uses more than its average.
@@ -582,7 +583,7 @@ _REST_OF_NIGHT_HOURS = _NIGHT_HOURS - len(_EVENING_HOURS)
 
 # Billing method (select.py, hub "billing_method") that means a fixed
 # price -- no spot-price spread to exploit. Old: "Fastpris".
-_BILLING_METHOD_FIXED_PRICE = "Fixed price"
+BILLING_METHOD_FIXED_PRICE = "Fixed price"
 # battery_charge_status meaning "deferred" (Old: "Nej (udskudt)") -- see
 # the module docstring's note on the initial_state check fix.
 _STATUS_DEFERRED = "no_deferred"
@@ -1919,7 +1920,7 @@ def calculate_battery_charge_decision(
     # filled is charged from the grid below. Only while selling is on
     # (Claus 2026-12-03): with it off, no grid energy is bought to sell PV.
     direct_price = None
-    if inputs.billing_method != _BILLING_METHOD_FIXED_PRICE and inputs.sale_price_difference > 0:
+    if inputs.billing_method != BILLING_METHOD_FIXED_PRICE and inputs.sale_price_difference > 0:
         direct_margin = inputs.sale_price_difference
         direct_charge_hours = max(hours_needed(_SALE_CHARGE_CEILING), 1)
         direct_price = round(
@@ -1942,7 +1943,7 @@ def calculate_battery_charge_decision(
             inputs.always_charge_price,
             with_share(cheapest_for(hours_needed(full_soc))),
         )
-        if full_soc is not None and not manual and inputs.billing_method != _BILLING_METHOD_FIXED_PRICE
+        if full_soc is not None and not manual and inputs.billing_method != BILLING_METHOD_FIXED_PRICE
         else None
     )
 
@@ -2299,7 +2300,7 @@ def calculate_battery_charge_decision(
         if status == _STATUS_MANUAL_NO:
             for hour in range(24):
                 attributes[f"hour_{hour}"] = False
-    elif inputs.billing_method == _BILLING_METHOD_FIXED_PRICE:
+    elif inputs.billing_method == BILLING_METHOD_FIXED_PRICE:
         status = "no_price"
     elif inputs.previous_status == _STATUS_DEFERRED:
         status = _STATUS_DEFERRED

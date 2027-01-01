@@ -45,6 +45,7 @@ set_night_charge_target:
           mode: slider
           unit_of_measurement: "%"
 reset_night_charge_target:
+ignore_price_difference_advice:
 charge_now:
   fields:
     power:

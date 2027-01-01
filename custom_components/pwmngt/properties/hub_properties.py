@@ -37,6 +37,17 @@ def savings_data_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | Non
     return _hub_entity_id(hass, entry, "sensor", "savings_data")
 
 
+def electricity_price_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Entity id of the hub's "Electricity price (incl. VAT)" -- its
+    statistics are the past hours' electricity_price()."""
+    return _hub_entity_id(hass, entry, "sensor", "spot_electricity_price")
+
+
+def sale_price_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Entity id of the hub's "Sale price" (excl. VAT)."""
+    return _hub_entity_id(hass, entry, "sensor", "sale_price")
+
+
 def billing_method_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
     """Entity id of select.<hub>_billing_method (see PwM_CONFIG_SELECTS in
     select.py) -- fixed-price vs. variable (spot) billing."""

@@ -1013,6 +1013,10 @@
         }
       }
     },
+    "ignore_price_difference_advice": {
+      "name": "Ignorér anbefalet prisforskel",
+      "description": "Skjuler batterikortets besked om en bedre prisforskel, indtil prisforskellen ændres."
+    },
     "reset_night_charge_target": {
       "name": "Nulstil nattens ladeprocent",
       "description": "Går tilbage til automatikkens egen plan for natladningen."

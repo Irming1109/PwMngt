@@ -35,7 +35,9 @@ from .const import (
     CAR_PERIOD_WEEKDAYS,
     CAR_PERIODS,
     CHARGER_OPTION_TYPE,
+    DEFAULT_PRICE_DIFFERENCE,
     DOMAIN,
+    PRICE_DIFFERENCE_OPTIONS,
 )
 from .data.car_data import change_car, get_car_sessions, signal_cars
 from .data.charger_command import signal_charger_setting
@@ -374,12 +376,8 @@ PwM_PV_CONFIG_SELECTS: list[PwMngtSelectEntityDescription] = [
         name="PV battery price difference",
         icon="mdi:currency-usd",
         entity_category=EntityCategory.CONFIG,
-        options=["0.20", "0.30", "0.40", "0.50", "0.60", "0.70", "0.80", "0.90",
-                 "1.00", "1.10", "1.20", "1.30", "1.40", "1.50", "1.60", "1.70",
-                 "1.80", "1.90", "2.00"],
-        # Issue #83 (Claus 2026-11-16): 0.30 charged far too much from the
-        # grid on a new installation -- the same 1.20 the code falls back to.
-        default_option="1.20",
+        options=PRICE_DIFFERENCE_OPTIONS,
+        default_option=DEFAULT_PRICE_DIFFERENCE,
     ),
     # New (issue #64, Claus 2026-11-09) -- no Node-RED counterpart: how much
     # (kr/kWh) an hour's sale price (spot without VAT) must lie above

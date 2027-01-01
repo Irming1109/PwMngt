@@ -1050,6 +1050,10 @@
         }
       }
     },
+    "ignore_price_difference_advice": {
+      "name": "Ignore recommended price difference",
+      "description": "Hides the battery card's message about a better PV battery price difference until the price difference is changed."
+    },
     "reset_night_charge_target": {
       "name": "Reset night charge target",
       "description": "Goes back to the automation's own night charge plan."

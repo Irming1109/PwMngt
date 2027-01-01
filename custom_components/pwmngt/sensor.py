@@ -92,6 +92,7 @@ from .data.savings_data import (
     PwMngtSavingsPeriodSensor,
 )
 from .data.grid_purchase_cost import grid_purchase_cost_entities
+from .data.price_difference_advice import PwMngtPriceDifferenceAdviceSensor
 from .data.tenants_profile import PwMngtTenantsProfileSensor
 from .data.inverter_derived_data import (
     PwMngtBatteryPvChargedDerivedSensor,
@@ -210,6 +211,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         entity = sensor_class(description, entry, source_key)
         LOGGER.info("Added PV daily energy-integration sensor with entity_id '%s'", entity.entity_id)
         sensors.append(entity)
+
+    # Issue #242: which price difference suits this installation.
+    sensors.append(PwMngtPriceDifferenceAdviceSensor(entry))
 
     for description, entity_map_key in PwM_HUB_MIRROR_SENSORS:
         entity = PwMngtHubMirrorSensor(description, entry, entity_map_key)

@@ -32,6 +32,7 @@ from .helpers.phone_helper import async_message_text, async_phone_list, async_se
 from .properties import charger_properties, pv_properties
 from .properties.car_properties import DEFAULT_READY_BY, async_update_car
 from .select import signal_start_manual_charge
+from .data.price_difference_advice import signal_ignore_price_advice
 from .data.savings_data import (
     ADJUSTABLE_SAVINGS_PERIODS,
     ADJUSTABLE_SAVINGS_TOTALS,
@@ -41,6 +42,7 @@ from .data.savings_data import (
 LOGGER = logging.getLogger(__name__)
 
 SERVICE_ADJUST_SAVINGS = "adjust_savings"
+SERVICE_IGNORE_PRICE_ADVICE = "ignore_price_difference_advice"
 ATTR_TOTAL = "total"
 ATTR_AMOUNT = "amount"
 
@@ -220,6 +222,16 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(
         DOMAIN, SERVICE_RESET_NIGHT_CHARGE_TARGET, _reset_night_charge_target
+    )
+
+    async def _ignore_price_advice(_call: ServiceCall) -> None:
+        """Issue #242: hide the battery card's message until the price
+        difference is changed."""
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+            async_dispatcher_send(hass, signal_ignore_price_advice(entry.entry_id))
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_IGNORE_PRICE_ADVICE, _ignore_price_advice, schema=vol.Schema({})
     )
 
     async def _charge_now(call: ServiceCall) -> None:

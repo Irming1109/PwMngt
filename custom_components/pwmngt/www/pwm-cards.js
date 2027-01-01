@@ -105,6 +105,47 @@ const PWM_CARD_STYLE = `
     color: var(--error-color);
     font-size: 13px;
   }
+  /* Issue #242: the recommended price difference under its setting. */
+  .pwm-advice {
+    padding: 0 0 10px;
+    border-bottom: 1px solid var(--divider-color);
+    font-size: 13px;
+    color: var(--secondary-text-color);
+  }
+  .pwm-advice.pwm-hidden {
+    display: none;
+  }
+  .pwm-row.pwm-has-advice {
+    border-bottom: none;
+  }
+  .pwm-advice summary {
+    cursor: pointer;
+  }
+  .pwm-advice summary.change {
+    color: var(--primary-color);
+    font-weight: 500;
+  }
+  .pwm-advice table {
+    width: 100%;
+    margin-top: 8px;
+    border-collapse: collapse;
+  }
+  .pwm-advice th,
+  .pwm-advice td {
+    padding: 4px;
+    text-align: right;
+    font-weight: normal;
+  }
+  .pwm-advice th:first-child,
+  .pwm-advice td:first-child {
+    text-align: left;
+  }
+  .pwm-advice tr.good td {
+    color: var(--primary-text-color);
+  }
+  .pwm-advice tr.now td {
+    font-weight: 600;
+  }
   .pwm-settings-link {
     display: flex;
     justify-content: flex-end;
@@ -131,8 +172,34 @@ const PWM_CARD_STYLE = `
  * translations, so card sentences live here.
  */
 const PWM_CONFIG_CARD_TEXTS = {
-  en: { allSettings: "All settings" },
-  da: { allSettings: "Alle indstillinger" },
+  en: {
+    allSettings: "All settings",
+    decimal: ".",
+    adviceOk: (value) => `${value} kr suits your installation`,
+    adviceChange: (value) => `Recommended: ${value} kr`,
+    adviceCollecting: (days) => `Recommendation in ${days} ${days === 1 ? "day" : "days"}`,
+    adviceNote: (days) =>
+      `Per month against your current value, calculated from your own last ${days} days. Selling from the battery isn't counted.`,
+    adviceValue: "Value",
+    adviceSaved: "Savings",
+    adviceKwh: "Through battery",
+    adviceCycles: "Full charges",
+    adviceNow: "now",
+  },
+  da: {
+    allSettings: "Alle indstillinger",
+    decimal: ",",
+    adviceOk: (value) => `${value} kr passer til dit anlæg`,
+    adviceChange: (value) => `Anbefalet: ${value} kr`,
+    adviceCollecting: (days) => `Anbefaling om ${days} døgn`,
+    adviceNote: (days) =>
+      `Pr. måned i forhold til din nuværende værdi, regnet på dine egne seneste ${days} døgn. Salg fra batteriet er ikke med.`,
+    adviceValue: "Værdi",
+    adviceSaved: "Besparelse",
+    adviceKwh: "Gennem batteriet",
+    adviceCycles: "Fulde opladninger",
+    adviceNow: "nu",
+  },
 };
 
 /**
@@ -619,6 +686,11 @@ class PwMngtBaseCard extends HTMLElement {
     for (const field of this.fields || []) {
       const row = this._buildRow(field);
       content.appendChild(row.rowEl);
+      if (field.advice) {
+        row.adviceEl = document.createElement("div");
+        row.adviceEl.className = "pwm-advice pwm-hidden";
+        content.appendChild(row.adviceEl);
+      }
       this._rows.push(row);
     }
 
@@ -629,11 +701,87 @@ class PwMngtBaseCard extends HTMLElement {
     this.shadowRoot.append(style, card);
   }
 
-  _buildSettingsLink() {
+  _configTexts() {
     const language = String(
       (this._hass.locale && this._hass.locale.language) || this._hass.language || "en"
     ).split("-")[0];
-    const texts = PWM_CONFIG_CARD_TEXTS[language] || PWM_CONFIG_CARD_TEXTS.en;
+    return PWM_CONFIG_CARD_TEXTS[language] || PWM_CONFIG_CARD_TEXTS.en;
+  }
+
+  /**
+   * Issue #242: the line under "PV battery price difference" -- what
+   * data/price_difference_advice.py advises; tapping it shows what each
+   * value gives a month against the current one.
+   */
+  _updateAdvice(row) {
+    const entityId = pwmFindEntityId(this._hass, "pv", "sensor", "price_difference_advice");
+    const state = entityId ? this._hass.states[entityId] : undefined;
+    if (state === row.adviceState) return;
+    row.adviceState = state;
+    const t = this._configTexts();
+    const a = state ? state.attributes : {};
+    const table = a.table || [];
+    const number = (value, digits) => Number(value).toFixed(digits).replace(".", t.decimal);
+    const missing = Number(a.days_needed) - Number(a.days);
+    let text = null;
+    if (a.status === "ok") text = t.adviceOk(number(a.current, 2));
+    else if (a.status === "change") text = t.adviceChange(number(a.recommended, 2));
+    // Before the first calculation the number of days isn't known.
+    else if (a.status === "collecting" && Number(a.days) > 0 && missing > 0) text = t.adviceCollecting(missing);
+    row.adviceEl.classList.toggle("pwm-hidden", !text);
+    row.rowEl.classList.toggle("pwm-has-advice", !!text);
+    const wasOpen = !!row.adviceEl.querySelector("details[open]");
+    row.adviceEl.textContent = "";
+    if (!text) return;
+    if (a.status === "collecting" || !table.length) {
+      row.adviceEl.textContent = text;
+      return;
+    }
+
+    const details = document.createElement("details");
+    details.open = wasOpen;
+    const summary = document.createElement("summary");
+    summary.className = a.status;
+    summary.textContent = text;
+    const now = table.reduce((best, item) =>
+      Math.abs(item.value - a.current) < Math.abs(best.value - a.current) ? item : best
+    );
+    const signed = (value, digits, unit) =>
+      `${value > 0 ? "+" : ""}${number(value, digits).replace(/^-(0([.,]0+)?)$/, "$1")}${unit}`;
+    const tableEl = document.createElement("table");
+    const addRow = (tag, cells, className) => {
+      const tr = document.createElement("tr");
+      tr.className = className;
+      for (const cell of cells) {
+        const el = document.createElement(tag);
+        el.textContent = cell;
+        tr.appendChild(el);
+      }
+      tableEl.appendChild(tr);
+    };
+    addRow("th", [t.adviceValue, t.adviceSaved, t.adviceKwh, t.adviceCycles], "");
+    for (const item of table) {
+      const isNow = item === now;
+      const good = item.value >= a.good_from && item.value <= a.good_to;
+      addRow(
+        "td",
+        [
+          isNow ? `${number(item.value, 2)} (${t.adviceNow})` : number(item.value, 2),
+          signed(item.saved - now.saved, 0, " kr"),
+          signed(item.kwh - now.kwh, 0, " kWh"),
+          signed(item.cycles - now.cycles, 1, ""),
+        ],
+        `${good ? "good" : ""} ${isNow ? "now" : ""}`
+      );
+    }
+    const note = document.createElement("div");
+    note.textContent = t.adviceNote(a.days);
+    details.append(summary, tableEl, note);
+    row.adviceEl.appendChild(details);
+  }
+
+  _buildSettingsLink() {
+    const texts = this._configTexts();
 
     // Hidden until _resolveEntityIds() has found the device.
     this._settingsLinkEl = document.createElement("div");
@@ -773,6 +921,7 @@ class PwMngtBaseCard extends HTMLElement {
         visible = !!gate && gate.state === field.hideUnless.equals;
       }
       row.rowEl.classList.toggle("pwm-hidden", !visible);
+      if (row.adviceEl) this._updateAdvice(row);
 
       const state = row.entityId ? this._hass.states[row.entityId] : undefined;
       if (!state) {
@@ -1073,6 +1222,7 @@ class PwMPvCard extends PwMngtBaseCard {
       },
       {
         device: "pv", key: "pv_battery_price_difference",
+        advice: true,
         label: "PV battery price difference",
         icon: "mdi:currency-usd",
         type: "select",
@@ -1198,6 +1348,19 @@ const PWM_BATTERY_TEXTS = {
       `Not charged higher - only hours priced above ${price} kr/kWh (charge price + price difference) are worth charging for`,
     // The words in notHigher that open the "PV battery price difference" setting.
     priceDifferenceLink: "price difference",
+    // Issue #242: a better price difference.
+    adviceSaveTitle: "You can save more with the battery",
+    adviceSpareTitle: "You can spare the battery",
+    adviceSet: (value, current) => `Set the price difference to ${value} kr instead of ${current} kr.`,
+    adviceSaves: (kr) => `It would have given about ${kr} kr more a month.`,
+    adviceMoreKwh: (kwh, cycles) =>
+      `About ${kwh} kWh more goes through the battery a month - equal to ${cycles} extra full charges.`,
+    adviceLessKwh: (kwh, cycles) =>
+      `About ${kwh} kWh less goes through the battery a month - equal to ${cycles} fewer full charges.`,
+    adviceCosts: (kr) => `It costs about ${kr} kr a month.`,
+    adviceCostsNothing: "It costs nothing in savings.",
+    adviceChange: "Change price difference",
+    adviceIgnore: "Ignore",
     surplusCoversWorth: (hours, kwh) =>
       `Tomorrow's PV surplus (${kwh}, cautious estimate) covers ${hours}, the hours tonight's charge would cover`,
     manualTitle: "Manual battery control",
@@ -1344,6 +1507,18 @@ const PWM_BATTERY_TEXTS = {
     notHigher: (price) =>
       `Lades ikke højere - kun timer med pris over ${price} kr/kWh (ladepris + prisforskel) er værd at lade til`,
     priceDifferenceLink: "prisforskel",
+    adviceSaveTitle: "Du kan spare mere med batteriet",
+    adviceSpareTitle: "Du kan skåne batteriet",
+    adviceSet: (value, current) => `Sæt prisforskellen til ${value} kr i stedet for ${current} kr.`,
+    adviceSaves: (kr) => `Det havde givet ca. ${kr} kr mere om måneden.`,
+    adviceMoreKwh: (kwh, cycles) =>
+      `Der kommer ca. ${kwh} kWh mere gennem batteriet om måneden - svarende til ${cycles} ekstra fulde opladninger.`,
+    adviceLessKwh: (kwh, cycles) =>
+      `Der kommer ca. ${kwh} kWh mindre gennem batteriet om måneden - svarende til ${cycles} færre fulde opladninger.`,
+    adviceCosts: (kr) => `Det koster ca. ${kr} kr om måneden.`,
+    adviceCostsNothing: "Det koster ikke noget i besparelse.",
+    adviceChange: "Ret prisforskel",
+    adviceIgnore: "Ignorér",
     surplusCoversWorth: (hours, kwh) =>
       `Forventet sol-overskud i morgen (${kwh}, forsigtigt skøn) dækker kl. ${hours}, de timer natladningen skulle dække`,
     manualTitle: "Manuel betjening af batteri",
@@ -1511,6 +1686,22 @@ const PWM_BATTERY_CARD_STYLE = `
     color: var(--secondary-text-color);
     margin: -2px 0 8px;
     text-align: center;
+  }
+  /* Issue #242: another price difference suits the installation better. */
+  .pwm-advice-box {
+    border: 1px solid var(--info-color, #039be5);
+    border-radius: 8px;
+    padding: 12px;
+    font-size: 14px;
+    color: var(--primary-text-color);
+  }
+  .pwm-advice-title {
+    font-size: 16px;
+    font-weight: 500;
+    margin-bottom: 4px;
+  }
+  .pwm-advice-box .pwm-buttons {
+    margin-top: 10px;
   }
   /* Issue #160: what a manual target gives up must be seen. */
   .pwm-note.pwm-note-warn {
@@ -1818,6 +2009,8 @@ class PwMBatteryCard extends HTMLElement {
       // The price difference the night charge is weighed with -- opened
       // from the "not charged higher" line.
       priceDifference: pwmFindEntityId(this._hass, "pv", "select", "pv_battery_price_difference"),
+      // Issue #242: what the price difference is advised to be.
+      advice: pwmFindEntityId(this._hass, "pv", "sensor", "price_difference_advice"),
     };
     this._signature = undefined;
   }
@@ -1864,6 +2057,19 @@ class PwMBatteryCard extends HTMLElement {
             data.attributes.pv_release_grid_extra_kwh,
             data.attributes.pv_release_grid_kwh,
             data.attributes.pv_release_with_tomorrow,
+          ])
+        : "-"
+    );
+    const advice = this._state("advice");
+    parts.push(
+      advice
+        ? JSON.stringify([
+            advice.attributes.status,
+            advice.attributes.ignored,
+            advice.attributes.current,
+            advice.attributes.recommended,
+            advice.attributes.extra_saved_month,
+            advice.attributes.extra_kwh_month,
           ])
         : "-"
     );
@@ -2001,6 +2207,8 @@ class PwMBatteryCard extends HTMLElement {
         statusGroup.appendChild(this._nightEditor(t, status, manual));
       }
     }
+    const advice = this._priceAdvice(t);
+    if (advice) statusGroup.appendChild(advice);
 
     if (manualPct !== null) {
       if (chargingPct === null) {
@@ -2888,6 +3096,54 @@ class PwMBatteryCard extends HTMLElement {
    * more-info dialog (where the setting is changed) -- nothing when the
    * entity isn't found or the phrase isn't there.
    */
+  /**
+   * Issue #242: the message that another price difference suits the
+   * installation better. "Ignore" is kept by PwMngt, so it is gone on every
+   * device until the price difference is changed. Null when there is none.
+   */
+  _priceAdvice(t) {
+    const state = this._state("advice");
+    const a = state ? state.attributes : {};
+    if (a.status !== "change" || a.ignored) return null;
+    const price = (value) => Number(value).toFixed(2).replace(".", t.decimal);
+    const saved = Math.round(Number(a.extra_saved_month));
+    const kwh = Math.round(Math.abs(Number(a.extra_kwh_month)));
+    const cycles = Math.abs(Number(a.extra_cycles_month)).toFixed(1).replace(".", t.decimal);
+    const more = Number(a.extra_kwh_month) > 0;
+    const lines = [t.adviceSet(price(a.recommended), price(a.current))];
+    if (more) {
+      lines.push(t.adviceSaves(saved), t.adviceMoreKwh(kwh, cycles));
+    } else {
+      lines.push(t.adviceLessKwh(kwh, cycles));
+      lines.push(saved < 0 ? t.adviceCosts(-saved) : t.adviceCostsNothing);
+    }
+    const box = document.createElement("div");
+    box.className = "pwm-advice-box";
+    const title = document.createElement("div");
+    title.className = "pwm-advice-title";
+    title.textContent = more ? t.adviceSaveTitle : t.adviceSpareTitle;
+    const text = document.createElement("div");
+    text.textContent = lines.join(" ");
+    const buttons = document.createElement("div");
+    buttons.className = "pwm-buttons";
+    buttons.append(
+      this._button(t.adviceChange, () =>
+        this.dispatchEvent(
+          new CustomEvent("hass-more-info", {
+            detail: { entityId: this._ids.priceDifference },
+            bubbles: true,
+            composed: true,
+          })
+        )
+      ),
+      this._button(t.adviceIgnore, () =>
+        this._hass.callService("pwmngt", "ignore_price_difference_advice", {})
+      )
+    );
+    box.append(title, text, buttons);
+    return box;
+  }
+
   _linkText(el, phrase, entityId) {
     pwmLinkText(this, el, phrase, entityId, "pwm-text-link");
   }

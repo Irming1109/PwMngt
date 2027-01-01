@@ -219,6 +219,7 @@ from ..const import (
     CONF_ENTITY_MAP,
     DEFAULT_BATTERY_FACTOR,
     DEFAULT_BATTERY_MIN_SOC,
+    DEFAULT_PRICE_DIFFERENCE,
     DOMAIN,
     ENTITY_KEY_BATTERY_GRID_CHARGED_DAY,
     ENTITY_KEY_BATTERY_POWER,
@@ -308,7 +309,7 @@ _DEFAULT_TARGET_END_TIME = "16:45"
 _DEFAULT_PRICE = 1.5
 # Issue #61: fallback_day_plan() -- the price difference while its select
 # has no value (the charge decision's own fallback), and the hours it plans.
-_DEFAULT_PRICE_DIFFERENCE = 1.2
+_DEFAULT_PRICE_DIFFERENCE = float(DEFAULT_PRICE_DIFFERENCE)
 _DAY_PLAN_FIRST_HOUR = 6
 _DAY_PLAN_END_HOUR = 17  # 06-16.
 _DAY_PLAN_EVENING_HOURS = range(17, 21)

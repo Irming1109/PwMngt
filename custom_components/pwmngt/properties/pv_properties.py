@@ -401,6 +401,12 @@ def battery_price_difference_entity_id(hass: HomeAssistant, entry: ConfigEntry) 
     return _pv_entity_id(hass, entry, "select", "pv_battery_price_difference")
 
 
+def energy_counter_entity_id(hass: HomeAssistant, entry: ConfigEntry, key: str) -> str | None:
+    """Entity id of one of PwM PV's energy totals (kWh, PwM_PV_INTEGRAL_SENSORS
+    in sensor.py), e.g. "energy_import"."""
+    return _pv_entity_id(hass, entry, "sensor", key)
+
+
 def battery_sell_price_difference_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
     """Entity id of select.<pv>_pv_battery_sell_price_difference -- issue
     #64's sale threshold (kr/kWh, 0 = off)."""

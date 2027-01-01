@@ -651,6 +651,14 @@ DEFAULT_BATTERY_MIN_SOC = 5.0
 # hours (#184) Claus's Growatt measured 0.93 and Rene's Kostal 0.868
 # (2026-12-08).
 DEFAULT_BATTERY_FACTOR = 1.07
+
+# select "PV battery price difference" (kr/kWh): its options, all of them
+# tried by data/price_difference_advice.py, and the default -- also
+# what the plans use while the select has no value. Issue #242 (Claus
+# 2027-01-01): 0.60 was among the good values on five installations, 1.20
+# (#83) lost savings on all of them.
+PRICE_DIFFERENCE_OPTIONS = [f"{tenths / 10:.2f}" for tenths in range(2, 21)]
+DEFAULT_PRICE_DIFFERENCE = "0.60"
 BATTERY_FACTOR_MIN = 0.75
 BATTERY_FACTOR_MAX = 1.25
 
