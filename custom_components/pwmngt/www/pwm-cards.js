@@ -6475,6 +6475,8 @@ const PWM_EV_TEXTS = {
       waiting_for_cheap_hours: "Waiting for cheaper hours",
       waking_car: "The car doesn't start – trying again",
       car_not_starting: "The car doesn't charge – the charger is ready",
+      battery_first: "Waiting – the sun goes to the house battery first",
+      sun_sold: "Waiting – the sun is sold this hour",
       battery_waits: "Waiting – another car is charging, so the house battery is held",
     },
     // Issue #200: "Charge now" with the house battery.
@@ -6726,6 +6728,8 @@ const PWM_EV_TEXTS = {
       waiting_for_cheap_hours: "Venter på billigere timer",
       waking_car: "Bilen starter ikke – prøver igen",
       car_not_starting: "Bilen lader ikke – laderen er klar",
+      battery_first: "Venter – solen går til husbatteriet først",
+      sun_sold: "Venter – solen sælges i denne time",
       battery_waits: "Venter – en anden bil lader, så husbatteriet holdes",
     },
     // Issue #200: "Charge now" with the house battery.
@@ -7008,8 +7012,9 @@ const PWM_EV_STATUS_TONES = {
     "battery_adapt", "battery_max"],
   wait: ["waiting_for_surplus", "waiting_for_priority", "stopped_recently", "ordered_tonight",
     "charger_offline_hold", "deferred", "fuse_limit", "fuse_paused", "combined_limit",
-    "waiting_for_cheap_hours", "waking_car", "car_not_starting", "battery_waits"],
-  stop: ["price_above_max", "battery_below_buffer", "pv_share_too_low", "charger_offline", "external_stopped"],
+    "waiting_for_cheap_hours", "waking_car", "car_not_starting", "battery_waits",
+    "battery_first"],
+  stop: ["price_above_max", "sun_sold", "battery_below_buffer", "pv_share_too_low", "charger_offline", "external_stopped"],
   idle: ["no_car", "no_demand", "car_full", "km_reached", "order_reset", "not_installed",
     "battery_stop_soc", "battery_grid_charge", "battery_taken", "battery_unavailable"],
 };
@@ -8064,7 +8069,8 @@ class PwMEvCard extends HTMLElement {
     const until = this._commandAttr("deferred_until");
     if (defer && defer.state === "Until tomorrow") return { text: t.pausedMidnight, active: true };
     if (defer && defer.state !== "Inactive" && until) return { text: t.pausedUntil(this._time(until)), active: true };
-    if (this._commandAttr("reason") === "price_above_max") {
+    // Issue #197: also with "No limit".
+    if (this._commandAttr("reason") === "price_above_max" || this._commandAttr("sun_sold")) {
       return { text: t.stoppedPrice(this._kr(t, this._commandAttr("sale_price"))), active: true };
     }
     const max = this._state("maxPrice");
@@ -8602,7 +8608,7 @@ class PwMEvCard extends HTMLElement {
       const saleKnown = this._commandAttr("sale_price") !== null && this._commandAttr("sale_price") !== undefined && Number.isFinite(sale);
       const limit = Number(max.state);
       if (saleKnown) {
-        const ok = !Number.isFinite(limit) || sale <= limit;
+        const ok = !this._commandAttr("sun_sold") && (!Number.isFinite(limit) || sale <= limit);
         panel.appendChild(this._div("daily-note", t.salePriceNow(this._kr(t, sale), ok)));
       } else if (Number.isFinite(limit)) {
         panel.appendChild(this._div("daily-note", t.salePriceMissing));

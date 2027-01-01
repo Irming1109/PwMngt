@@ -819,6 +819,8 @@
               "waiting_for_cheap_hours": "Waiting for cheaper hours",
               "waking_car": "Waking the car",
               "car_not_starting": "The car doesn't charge",
+              "battery_first": "The house battery gets the sun first",
+              "sun_sold": "The sun is sold this hour",
               "battery_adapt": "Charging from the house battery",
               "battery_max": "Charging at full power, the house battery helps",
               "battery_waits": "Waiting - another car is charging",

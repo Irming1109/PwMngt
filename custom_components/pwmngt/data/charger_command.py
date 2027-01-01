@@ -80,7 +80,20 @@ Differences from Node-RED (#40, #193):
 - Issue #202: what a charger run by its operator draws counts in "Chargers
   max load (Combined)" -- the other charger gets the rest, and is paused
   when that is below 6 A.
-- Only Node-RED's "Auto" battery share (no "Ladebokse PV styring").
+- Only Node-RED's "Auto" battery share (no "Ladebokse PV styring"), and
+  since issue #197 (Claus 2027-01-01) it follows how far the battery is from
+  Battery nightly target instead of fixed SoC steps -- battery_reserve_w().
+  It is kept at a solar charge's start and with both chargers running too,
+  and rises when the battery would else miss what the house uses 17-21
+  (battery_data's evening_reserve) at 17 -- not the whole target: on a big
+  battery that left the car almost no sun, and the rest of the night is
+  cheap. At 6 A a charge goes on below the reserve, but below "Buffer
+  minimum SoC" (which comes first) it goes down to 1 phase, then stops, once
+  the battery has got too little for the evening for EVENING_SHORT_FOR.
+- Issue #197: while "Prioritize tenants" is on, the surplus and the solar
+  share are measured at the main meter, so the tenants get the sun first.
+  No solar charge in the hours the battery's plan sells the sun straight to
+  the grid (today_direct_hours, #174) -- also with "Charge always".
 - Issue #202 (Claus 2026-12-18): while the charger's operator (Enkel
   Energi) runs it, PwMngt only watches -- reason "operator_control", no
   decisions, orders dropped, and charger/control.py writes nothing. A
@@ -149,6 +162,7 @@ from ..const import (
     ENTITY_KEY_MAIN_FUSE_LOAD_L1,
     ENTITY_KEY_MAIN_FUSE_LOAD_L2,
     ENTITY_KEY_MAIN_FUSE_LOAD_L3,
+    ENTITY_KEY_MAIN_METER_POWER,
     ENTITY_KEY_PV_DIRECT_CONSUMPTION,
 )
 from ..devices import charger_device_info, installed_chargers
@@ -266,6 +280,10 @@ REASON_COMBINED = "combined_limit"
 REASON_CHEAPER_LATER = "waiting_for_cheap_hours"
 REASON_WAKING = "waking_car"
 REASON_NOT_STARTING = "car_not_starting"
+# Issue #197: the house battery needs the sun first, and the battery's plan
+# sells the sun this hour.
+REASON_BATTERY_FIRST = "battery_first"
+REASON_SUN_SOLD = "sun_sold"
 # Issue #200: "Charge now" with the house battery -- running, waiting for it,
 # and why it ended (also ChargerControl.battery_note).
 REASON_BATTERY_ADAPT = "battery_adapt"
@@ -315,6 +333,8 @@ REASONS = [
     REASON_CHEAPER_LATER,
     REASON_WAKING,
     REASON_NOT_STARTING,
+    REASON_BATTERY_FIRST,
+    REASON_SUN_SOLD,
     REASON_BATTERY_ADAPT,
     REASON_BATTERY_MAX,
     REASON_BATTERY_WAITS,
@@ -409,9 +429,19 @@ FUSE_RESUME_AFTER = timedelta(minutes=5)
 # Two chargers above the combined maximum: the prioritized and the other
 # charger's current (A) per maximum.
 COMBINED_SPLIT = {16: (10, 6), 20: (14, 6), 25: (16, 9), 30: (16, 14)}
-# Node-RED's "Auto" battery share while the battery charges: (lowest SoC,
-# highest SoC, W kept for the battery).
-BATTERY_SHARE = ((2, 50, 1500.0), (50, 80, 1000.0), (80, 98, 500.0))
+# Issue #197 (Claus 2027-01-01): the W of sun kept for the house battery while
+# it misses more than so many points to Battery nightly target. The last is
+# also kept above the target, while the battery charges.
+BATTERY_SHARE = ((30, 2000.0), (20, 1500.0), (10, 1000.0), (0, 500.0))
+# The evening's consumption (17-21) is to be in the battery by this hour; the
+# share rises when it must.
+BATTERY_EVENING_HOUR = 17
+# The last minutes count as this much time, so a point or two missing doesn't
+# ask for the battery's full charge power.
+BATTERY_EVENING_MIN_TIME = timedelta(minutes=30)
+# How long the battery may get too little for the evening with a solar charge
+# at 6 A before the charge gives way.
+EVENING_SHORT_FOR = timedelta(minutes=10)
 # Charging/discharging thresholds on the battery power (W, + = discharge).
 BATTERY_CHARGING_W = -50.0
 BATTERY_DISCHARGING_W = 1.0
@@ -459,6 +489,7 @@ def signal_charger_setting(entry_id: str) -> str:
     return f"{DOMAIN}_{entry_id}_charger_setting"
 
 
+_COMMAND_BLOCK_CHARGING = "block_charging"
 _DEFER_INACTIVE = "Inactive"
 _DEFER_4_HOURS = "4 hours"
 _DEFER_TOMORROW = "Until tomorrow"
@@ -560,6 +591,18 @@ class SharedInputs:
     grid_average_w: float | None = None
     battery_blocked: str | None = None
     battery_splits_cars: bool = False
+    # Issue #197: Battery nightly target (%), the battery's size and max
+    # charge power, whether it can take the sun now (not blocked, not run by
+    # a charge or a sale), the surplus over 5 minutes, and whether the
+    # battery's plan sells the sun this hour.
+    battery_target: float | None = None
+    # The SoC (%) that covers the house 17-21 (battery_data).
+    evening_reserve: float | None = None
+    battery_size_kwh: float | None = None
+    battery_max_charge_w: float | None = None
+    battery_takes_sun: bool = True
+    balance_5_min: float | None = None
+    sun_sold: bool = False
 
 
 @dataclass
@@ -676,6 +719,8 @@ class ChargerControl:
     battery_cap_until: datetime | None = None
     battery_short_since: datetime | None = None
     battery_one_phase: bool = False
+    # Issue #197: since when the battery has got too little for the evening.
+    evening_short_since: datetime | None = None
 
 
 _DATE_FIELDS = ("tonight_night", "daily_done_night")
@@ -810,14 +855,58 @@ def price_ok(charger: ChargerInputs, shared: SharedInputs) -> bool:
     return shared.sale_price <= charger.pv_max_price
 
 
-def battery_reserve_w(soc: float) -> float | None:
-    """Node-RED's "Auto" share for the battery while it charges."""
-    first_low = BATTERY_SHARE[0][0]
-    for low, high, reserve in BATTERY_SHARE:
-        above_low = soc >= low if low == first_low else soc > low
-        if above_low and soc <= high:
-            return reserve
-    return None
+def solar_blocked(charger: ChargerInputs, shared: SharedInputs) -> str | None:
+    """Why the sun isn't for the car this hour (REASON_*), or None."""
+    if shared.sun_sold:
+        return REASON_SUN_SOLD
+    return None if price_ok(charger, shared) else REASON_PRICE
+
+
+def battery_evening_need_w(shared: SharedInputs) -> float:
+    """Issue #197: the W the battery must get from now on to hold what the
+    house uses 17-21 by BATTERY_EVENING_HOUR -- never more than Battery nightly
+    target, at most what it can take; 0 when it is there, after that hour
+    and when something is unknown."""
+    if (
+        not shared.battery_takes_sun
+        or shared.battery_soc is None
+        or shared.battery_target is None
+        or shared.evening_reserve is None
+        or not shared.battery_size_kwh
+        or shared.now.hour >= BATTERY_EVENING_HOUR
+    ):
+        return 0.0
+    missing = min(shared.evening_reserve, shared.battery_target) - shared.battery_soc
+    if missing <= 0:
+        return 0.0
+    end = shared.now.replace(hour=BATTERY_EVENING_HOUR, minute=0, second=0, microsecond=0)
+    hours = max(end - shared.now, BATTERY_EVENING_MIN_TIME) / timedelta(hours=1)
+    need = missing / 100 * shared.battery_size_kwh * 1000 / hours
+    return need if shared.battery_max_charge_w is None else min(need, shared.battery_max_charge_w)
+
+
+def battery_reserve_w(shared: SharedInputs) -> float:
+    """Issue #197: the W of sun kept for the house battery -- BATTERY_SHARE by
+    the points missing to its target, more when that is too little for the
+    evening. Above the target (or with no target known) the last step,
+    while the battery charges."""
+    if not shared.battery_takes_sun or shared.battery_soc is None:
+        return 0.0
+    missing = shared.battery_target - shared.battery_soc if shared.battery_target is not None else 0.0
+    for above, share in BATTERY_SHARE:
+        if missing > above:
+            return max(share, battery_evening_need_w(shared))
+    return BATTERY_SHARE[-1][1] if (shared.battery_power_w or 0) < BATTERY_CHARGING_W else 0.0
+
+
+def evening_short(shared: SharedInputs) -> bool:
+    """Issue #197: whether what is left of the sun after the cars is too
+    little for the battery to cover the evening. Never at "Buffer minimum SoC"
+    or above -- the user's choice comes first (Claus 2027-01-01)."""
+    if buffer_ok(shared):
+        return False
+    left = shared.balance_5_min if shared.balance_5_min is not None else shared.balance_30_sec or 0
+    return left < battery_evening_need_w(shared)
 
 
 def outside_charge_on_surplus(
@@ -838,13 +927,13 @@ def outside_charge_on_surplus(
 def sun_takes_over(charger: ChargerInputs, control: ChargerControl, shared: SharedInputs) -> bool:
     """Whether an ordered charge that ends goes on as a solar charge: the
     surplus without it is enough to start one now."""
-    if charger.state not in _ACTIVE_STATES or not price_ok(charger, shared):
+    if charger.state not in _ACTIVE_STATES or solar_blocked(charger, shared) is not None:
         return False
     if charger.deferred_until is not None and shared.now < charger.deferred_until:
         return False
     surplus = (shared.balance_30_sec or 0) + (charger.power_w or 0)
     # The sun too, see outside_charge_on_surplus().
-    return min(surplus, shared.pv_power_w) >= start_threshold_w(charger, control)
+    return min(surplus, shared.pv_power_w) >= start_threshold_w(charger, control) + battery_reserve_w(shared)
 
 
 def pv_share_ok(balance_30_sec: float, charging_w: float, min_share: float) -> bool:
@@ -898,14 +987,13 @@ def single_current(
     share_ok = pv_share_ok(balance30, charging_w, shared.min_pv_share)
 
     battery = shared.battery_power_w or 0
-    soc = shared.battery_soc or 0
-    if battery < BATTERY_CHARGING_W:
-        reserve = battery_reserve_w(soc)
-        if reserve is not None:
-            if set_a != MIN_CURRENT_A or balance30 >= reserve:
-                balance -= reserve
-            elif 0 <= balance30 < reserve:
-                balance = charging_w
+    reserve = battery_reserve_w(shared)
+    # Also while the battery idles: the car may be taking all of its sun.
+    if reserve > 0 and battery < BATTERY_DISCHARGING_W:
+        if set_a != MIN_CURRENT_A or balance30 >= reserve:
+            balance -= reserve
+        elif 0 <= balance30 < reserve:
+            balance = charging_w
     elif battery >= BATTERY_DISCHARGING_W:
         balance -= shared.grid_import_w
         minimum = minimum_power_w(charger, control)
@@ -942,28 +1030,39 @@ def pair_currents(
     computed = p_set * p_phases * VOLTAGE + o_set * o_phases * VOLTAGE
     share_ok = pv_share_ok(balance30, computed, shared.min_pv_share)
 
-    p_new: float = js_round((balance - minimum_power_w(o, o_ctl)) / (p_phases * VOLTAGE))
-    if p_ctl.mode in ORDER_MODES:
-        # A charge the user ordered gets "Charger max load" (Node-RED's
-        # "max ampere manuel ladning").
-        p_new = order_max_a(p, p_ctl)
-    elif shared.inverter_max_w is not None:
-        # The inverter's headroom is for solar charging -- an ordered charge
-        # may take the rest from the grid (Claus 2026-12-18).
-        headroom = shared.inverter_max_w - shared.pv_direct_w
-        if headroom < HEADROOM_HOLD_W and p_new > p_set:
-            p_new = p_set
-        if headroom < HEADROOM_LOWER_W and p_new >= MIN_CURRENT_A + 1:
-            p_new -= 1
-    if p_new < MIN_CURRENT_A and balance / (p_phases * VOLTAGE) >= MIN_CURRENT_A:
-        p_new = js_round(balance / (p_phases * VOLTAGE))
-    p_new = _clamp_pair(p_new, prioritized=True)
-    o_new: float = _clamp_pair(
-        order_max_a(o, o_ctl)
-        if o_ctl.mode in ORDER_MODES
-        else js_round((balance - p_new * p_phases * VOLTAGE) / (o_phases * VOLTAGE)),
-        prioritized=False,
-    )
+    def split(available: float) -> tuple[int, int]:
+        p_new: float = js_round((available - minimum_power_w(o, o_ctl)) / (p_phases * VOLTAGE))
+        if p_ctl.mode in ORDER_MODES:
+            # A charge the user ordered gets "Charger max load" (Node-RED's
+            # "max ampere manuel ladning").
+            p_new = order_max_a(p, p_ctl)
+        elif shared.inverter_max_w is not None:
+            # The inverter's headroom is for solar charging -- an ordered
+            # charge may take the rest from the grid (Claus 2026-12-18).
+            headroom = shared.inverter_max_w - shared.pv_direct_w
+            if headroom < HEADROOM_HOLD_W and p_new > p_set:
+                p_new = p_set
+            if headroom < HEADROOM_LOWER_W and p_new >= MIN_CURRENT_A + 1:
+                p_new -= 1
+        if p_new < MIN_CURRENT_A and available / (p_phases * VOLTAGE) >= MIN_CURRENT_A:
+            p_new = js_round(available / (p_phases * VOLTAGE))
+        p_new = _clamp_pair(p_new, prioritized=True)
+        o_new = _clamp_pair(
+            order_max_a(o, o_ctl)
+            if o_ctl.mode in ORDER_MODES
+            else js_round((available - p_new * p_phases * VOLTAGE) / (o_phases * VOLTAGE)),
+            prioritized=False,
+        )
+        return p_new, o_new
+
+    # Issue #197: the battery's share first. It only lowers a charge to 6 A;
+    # below that is for the sun (here) and the evening (evening_short()).
+    p_all, o_all = split(balance)
+    p_new, o_new = split(balance - battery_reserve_w(shared))
+    if p_new < MIN_CURRENT_A <= p_all:
+        p_new = MIN_CURRENT_A
+    if o_new < MIN_CURRENT_A <= o_all:
+        o_new = MIN_CURRENT_A
 
     if p_new >= MIN_CURRENT_A and o_new >= MIN_CURRENT_A and p_new + o_new > shared.max_combined_a:
         split = COMBINED_SPLIT.get(shared.max_combined_a)
@@ -1039,9 +1138,10 @@ def start_reason(
     """REASON_START_* when the charger may start a solar charge, else
     None -- with control.priority_repeats counted up while the priority
     keeps it waiting (set reason via waiting_reason())."""
-    if not price_ok(charger, shared):
+    if solar_blocked(charger, shared) is not None:
         return None
-    threshold = start_threshold_w(charger, control)
+    reserve = battery_reserve_w(shared)
+    threshold = start_threshold_w(charger, control) + reserve
     balance15 = shared.balance_15_min or 0
     with_chargers = shared.balance_15_min_with_chargers or 0
     prioritized = shared.priority == charger.charger_id
@@ -1086,7 +1186,7 @@ def start_reason(
                 if (
                     o_ctl.command == COMMAND_CHARGE
                     and o_ctl.stage == STAGE_RUNNING
-                    and surplus > minimum + minimum_power_w(o, o_ctl)
+                    and surplus > minimum + minimum_power_w(o, o_ctl) + reserve
                 ):
                     return REASON_START_SURPLUS
     return None
@@ -2000,8 +2100,9 @@ def run(
             control.mode = MODE_PV
             control.reason = REASON_SURPLUS
             charging = True
-        if charging and not price_ok(charger, shared):
-            stop(cid, REASON_PRICE)
+        blocked = solar_blocked(charger, shared)
+        if charging and blocked is not None:
+            stop(cid, blocked)
             continue
         if charging:
             _check_phase_attempts(cid, charger, control, now, log)
@@ -2066,6 +2167,7 @@ def run(
             adapted_a = adapt_request(chargers[cid], control, shared, other_cars_grid_w(cid, chargers, ctl))
             requests[cid] = (min(wanted_a, adapted_a), True)
 
+    evening_gives_way = _evening_gives_way(running, chargers, ctl, shared)
     for cid in adjustable:
         if cid not in requests:
             continue
@@ -2087,6 +2189,12 @@ def run(
             reason = order_reason(control, now)
         else:
             decision, reason = after_request(request, charger, control, shared, share)
+            if evening_gives_way == cid and decision in (0, MIN_CURRENT_A):
+                # Issue #197: 1 phase leaves the battery more; then stop.
+                one_phase = can_switch_phases(charger) and (control.phases or calc_phases(charger, control)) != 1
+                decision = MIN_CURRENT_A - 1 if one_phase else 0
+                reason = REASON_BATTERY_FIRST
+                control.evening_short_since = None
         control.last_adjust = now
         if decision == 0:
             stop(cid, reason)
@@ -2155,10 +2263,13 @@ def run(
             elif has_tonight_order(control) or charger.night_hold:
                 if control.wake_off_until is None:
                     control.reason = _tonight_reason(charger)
-            elif not price_ok(charger, shared):
-                control.reason = REASON_PRICE
+            elif (blocked := solar_blocked(charger, shared)) is not None:
+                control.reason = blocked
             elif control.priority_repeats:
                 control.reason = REASON_WAITING_PRIORITY
+            elif (shared.balance_15_min or 0) >= start_threshold_w(charger, control):
+                # Issue #197: enough for the car, but not for both.
+                control.reason = REASON_BATTERY_FIRST
             else:
                 control.reason = REASON_WAITING
             continue
@@ -2277,6 +2388,42 @@ def _fuse_pause_due(
     return due
 
 
+def _evening_gives_way(
+    running: list[str],
+    chargers: dict[str, ChargerInputs],
+    ctl: dict[str, ChargerControl],
+    shared: SharedInputs,
+) -> str | None:
+    """Issue #197: the solar charge that gives way to the battery's evening --
+    it has been at 6 A for EVENING_SHORT_FOR while the battery got too little;
+    the charger without priority first. A charge starting up is let be."""
+    solar = [cid for cid in running if ctl[cid].mode == MODE_PV]
+    short = evening_short(shared)
+    due = []
+    for cid, control in ctl.items():
+        switching = control.phase_switch_until is not None and shared.now < control.phase_switch_until
+        if (
+            cid not in solar
+            or not short
+            or switching
+            or control.stage == STAGE_STARTUP
+            or control.current_a > MIN_CURRENT_A
+        ):
+            control.evening_short_since = None
+        elif control.evening_short_since is None:
+            control.evening_short_since = shared.now
+        elif shared.now - control.evening_short_since >= EVENING_SHORT_FOR:
+            due.append(cid)
+    if not due:
+        return None
+    first = next((cid for cid in due if cid != shared.priority), due[0])
+    for cid in due:
+        if cid != first:
+            # The other one's charge ends now -- look again after that.
+            ctl[cid].evening_short_since = shared.now
+    return first
+
+
 def _order_phases(
     cid: str,
     control: ChargerControl,
@@ -2390,6 +2537,10 @@ class ChargerCommandController:
         self._known_phases: dict[str, list] = {}
         # Issue #200: the grid's latest readings (W, + = import).
         self._grid_samples: deque[float] = deque(maxlen=_GRID_SAMPLES)
+        # Issue #197, shown on the sensor: the sun kept for the battery (W)
+        # and whether the battery's plan sells the sun this hour.
+        self.battery_reserve = 0
+        self.sun_sold = False
 
     @callback
     def async_register(self, charger_id: str, name: str, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -2537,6 +2688,8 @@ class ChargerCommandController:
         from .car_orders import follow_cars, needs_stated, remember_daily_done
 
         shared = self._shared_inputs()
+        self.battery_reserve = round(battery_reserve_w(shared))
+        self.sun_sold = shared.sun_sold
         self._update_deferrals(shared.now)
         await self._async_update_cars(shared.now)
         chargers = {c["id"]: self._charger_inputs(c["id"]) for c in self._chargers}
@@ -2937,10 +3090,15 @@ class ChargerCommandController:
 
         hass, entry = self.hass, self.entry
         balance = self._balance_attributes()
+        # Issue #197: the main meter's balance is unknown (None), not the
+        # grid's, while that meter can't be read -- no solar charge starts.
+        tenants_first = pv_properties.tenants_first(hass, entry)
+        meter = MAIN_METER_PREFIX if tenants_first else ""
         entity_map = entry.options.get(CONF_ENTITY_MAP, {})
         fuse = _float(self._state(hub_properties.tariff_fuse_size_entity_id(hass, entry)))
         inverter_kw = _float(self._state(pv_properties.inverter_max_ac_kw_entity_id(hass, entry)))
         grid = self._map_power(ENTITY_KEY_GRID_POWER)
+        bought = self._map_power(ENTITY_KEY_MAIN_METER_POWER) if tenants_first else grid
         if grid is None:
             self._grid_samples.clear()
         else:
@@ -2949,12 +3107,13 @@ class ChargerCommandController:
         now = dt_util.now()
         return SharedInputs(
             now=now,
-            balance_30_sec=_float(balance.get("balance_30_sec")),
-            balance_15_min=_float(balance.get("balance_15_min_corrected")),
-            balance_15_min_with_chargers=_float(balance.get("balance_15_min_corrected_with_chargers")),
+            balance_30_sec=_float(balance.get(f"{meter}balance_30_sec")),
+            balance_15_min=_float(balance.get(f"{meter}balance_15_min_corrected")),
+            balance_15_min_with_chargers=_float(balance.get(f"{meter}balance_15_min_corrected_with_chargers")),
             battery_soc=_float(self._state(pv_properties.battery_soc_entity_id(hass, entry))),
             battery_power_w=self._map_power(ENTITY_KEY_BATTERY_POWER),
-            grid_import_w=max(grid or 0.0, 0.0),
+            balance_5_min=_float(balance.get(f"{meter}balance_5_min")),
+            grid_import_w=max(bought or 0.0, 0.0),
             battery_min_soc=_float(self._state(pv_properties.battery_data_entity_id(hass, entry))) or 0.0,
             pv_big_shifts=_float(self._state(pv_properties.pv_big_shifts_entity_id(hass, entry))) or 0.0,
             inverter_max_w=inverter_kw * 1000 if inverter_kw is not None else None,
@@ -2976,7 +3135,27 @@ class ChargerCommandController:
             grid_average_w=sum(self._grid_samples) / len(self._grid_samples) if self._grid_samples else None,
             battery_blocked=battery_blocked(hass, entry),
             battery_splits_cars=battery_hold_supported(hass),
+            battery_target=_float(self._state(pv_properties.battery_nightly_target_entity_id(hass, entry))),
+            evening_reserve=pv_properties.evening_reserve(hass, entry),
+            battery_size_kwh=_float(self._state(pv_properties.battery_size_entity_id(hass, entry))),
+            battery_max_charge_w=_float(
+                self._state(pv_properties.battery_max_charge_effect_entity_id(hass, entry))
+            ),
+            battery_takes_sun=self._battery_takes_sun(tenants_first and battery_hold_supported(hass)),
+            sun_sold=pv_properties.sun_sold_now(hass, entry, now),
         )
+
+    def _battery_takes_sun(self, block_charges: bool) -> bool:
+        """Issue #197: whether sun left over goes into the battery: not while
+        a command charges it from the grid, sells from it or blocks its
+        charging -- but with block_charges the block lets what the tenants
+        don't use into it (#171)."""
+        if pv_properties.is_off_grid(self.hass):
+            return False
+        command = self._state(pv_properties.battery_command_entity_id(self.hass, self.entry))
+        if command == _COMMAND_BLOCK_CHARGING:
+            return block_charges
+        return command is None or not command.startswith(("charge_now_", "discharge_now_"))
 
     def _balance_attributes(self) -> dict:
         entity_id = er.async_get(self.hass).async_get_entity_id(
@@ -3199,6 +3378,8 @@ class PwMngtChargerCommandSensor(RestoreEntity, SensorEntity):
             or None,
             # For the card: what the charger's max sale price is held against.
             "sale_price": hub_properties.sale_price_now(self.hass, now)[0],
+            "battery_reserve": self._controller.battery_reserve,
+            "sun_sold": self._controller.sun_sold,
             # For the card: the car's "Charge period" includes the coming night.
             "daily_tonight": (
                 daily_tonight(now, car.charge_period == CAR_PERIOD_EVERY_DAY) if car else None

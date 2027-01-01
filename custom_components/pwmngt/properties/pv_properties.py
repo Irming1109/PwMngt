@@ -1,5 +1,7 @@
 """Read-only property accessors for the PwM PV device."""
 
+from datetime import datetime
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -130,6 +132,15 @@ def inverter_own_consumption_today_entity_id(
     return _pv_entity_id(hass, entry, "sensor", "inverter_own_consumption_today")
 
 
+def evening_reserve(hass: HomeAssistant, entry: ConfigEntry) -> float | None:
+    """The SoC (%) that covers the house 17-21 (battery_data's
+    evening_reserve, issue #73), or None while unknown."""
+    entity_id = battery_data_entity_id(hass, entry)
+    state = hass.states.get(entity_id) if entity_id else None
+    value = state.attributes.get("evening_reserve") if state is not None else None
+    return float(value) if isinstance(value, (int, float)) else None
+
+
 def battery_soc_entity_id(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
     """Entity id of sensor.<pv>_battery_soc (sensor.py)."""
     return _pv_entity_id(hass, entry, "sensor", "battery_soc")
@@ -230,6 +241,24 @@ def sell_override_on(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entity_id = entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_SELL_FORCE_OVERRIDE)
     state = hass.states.get(entity_id) if entity_id else None
     return state is not None and state.state == "on"
+
+
+def tenants_first(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Issue #197: the tenants get the sun before a car -- "Prioritize
+    tenants" is on and Main meter power is picked."""
+    return bool(entry.options.get(CONF_ENTITY_MAP, {}).get(ENTITY_KEY_MAIN_METER_POWER)) and sell_override_on(
+        hass, entry
+    )
+
+
+def sun_sold_now(hass: HomeAssistant, entry: ConfigEntry, now: datetime) -> bool:
+    """Issue #197: whether the battery's plan for today sells the sun
+    straight to the grid this hour (battery_charge_status, #174)."""
+    entity_id = battery_charge_status_entity_id(hass, entry)
+    state = hass.states.get(entity_id) if entity_id else None
+    if state is None or state.attributes.get("today_direct_date") != now.date().isoformat():
+        return False
+    return now.hour in (state.attributes.get("today_direct_hours") or [])
 
 
 def is_forced_charging(hass: HomeAssistant, entry: ConfigEntry) -> bool:

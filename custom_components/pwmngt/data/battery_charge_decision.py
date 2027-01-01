@@ -423,6 +423,11 @@ PwM_BATTERY_CHARGE_DECISION_ATTRIBUTES: list[str] = [
     "today_covered_date",
     "today_covered_hours",
     "today_day_hours",
+    # Issue #197: the hours today the last plan before midnight sells the sun
+    # straight to the grid in (pv_direct_hours, #174) -- no solar charging of
+    # a car then. Kept like the above.
+    "today_direct_date",
+    "today_direct_hours",
     # Issue #187: the tenants' share of tonight's charge for the battery
     # card (_tenants_attributes()) -- listed here so a restart keeps them.
     "tenants_source",
@@ -603,7 +608,13 @@ _STATUS_YES_TOMORROW = "yes_tomorrow"
 # the next plan is made, on "manual" and on a postpone (Claus 2026-12-14:
 # a short auto -> manual -> auto at a restart cleared them, and the
 # tenants weren't covered that evening).
-_TODAY_COVERED_KEYS = ("today_covered_date", "today_covered_hours", "today_day_hours")
+_TODAY_COVERED_KEYS = (
+    "today_covered_date",
+    "today_covered_hours",
+    "today_day_hours",
+    "today_direct_date",
+    "today_direct_hours",
+)
 # Issue #105: a manual target can still change the night that is running
 # until this hour; the night's charge hours are 0-5.
 _NIGHT_END_HOUR = 6
@@ -1849,6 +1860,15 @@ def carry_to_today(status: str, attributes: dict[str, Any]) -> tuple[str, dict[s
     return status, dict(attributes)
 
 
+def sun_sale_hours(status: str | None, attributes: dict[str, Any]) -> list[int]:
+    """Issue #197: the hours tomorrow the plan sells the sun straight to the
+    grid (#174), also when it needs no grid charge. A "yes_today" still
+    standing is the day that ends now, not tomorrow."""
+    if status == _STATUS_YES_TODAY or not attributes.get("pv_direct_kwh"):
+        return []
+    return list(attributes.get("pv_direct_hours") or [])
+
+
 def auto_sale(attributes: dict[str, Any]) -> dict[str, Any]:
     """Issue #160: the automation's sale (auto_sale_* attributes) from its
     plan's attributes -- a plan that is itself manual carries them on."""
@@ -2982,6 +3002,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         target carries over with the hours (carry_to_today()).
         """
         self._prune_manual()
+        direct_hours = sun_sale_hours(self._attr_native_value, self._attr_extra_state_attributes)
         status, attributes = carry_to_today(
             self._attr_native_value or _STATUS_NOT_CALCULATED, self._attr_extra_state_attributes
         )
@@ -2990,7 +3011,10 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             attributes["today_covered_date"] = dt_util.now().date().isoformat()
             attributes["today_covered_hours"] = list(attributes.get("covered_hours") or [])
             attributes["today_day_hours"] = list(attributes.get("day_hours") or [])
-        if status != self._attr_native_value:
+        if direct_hours:
+            attributes["today_direct_date"] = dt_util.now().date().isoformat()
+            attributes["today_direct_hours"] = direct_hours
+        if status != self._attr_native_value or direct_hours:
             self._attr_native_value = status
             self._attr_extra_state_attributes = attributes
             self.async_write_ha_state()
@@ -3668,7 +3692,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
                 }
             )
         previous = self._attr_extra_state_attributes
-        if previous.get("today_covered_date") == inputs.today:
+        if inputs.today in (previous.get("today_covered_date"), previous.get("today_direct_date")):
             # Issue #187: today's covered hours outlive tomorrow's plan.
             attributes.update({key: previous.get(key) for key in _TODAY_COVERED_KEYS})
         if previous.get("today_charge_date") == attributes.get("today_charge_date") is not None:

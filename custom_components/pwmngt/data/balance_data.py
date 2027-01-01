@@ -8,7 +8,7 @@ and writes out what it returns.
 
 import logging
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -29,6 +29,7 @@ from ..const import (
     DOMAIN,
     ENTITY_KEY_BATTERY_POWER,
     ENTITY_KEY_GRID_POWER,
+    ENTITY_KEY_MAIN_METER_POWER,
     RESTORE_MAX_AGE,
 )
 from ..devices import hub_device_info, installed_chargers
@@ -79,6 +80,13 @@ PwM_BALANCE_DATA_ATTRIBUTES: list[str] = [
     "balance_30_min",
 ]
 
+# Issue #197: the same values measured at the main meter, i.e. after the
+# tenants' consumption -- only with "Main meter power" picked. Used for solar
+# charging while "Prioritize tenants" is on.
+MAIN_METER_PREFIX = "main_meter_"
+# Samples from before a gap this long don't count any more.
+_MAIN_METER_MAX_GAP = timedelta(minutes=5)
+
 PwM_BALANCE_DATA_SENSORS: list[SensorEntityDescription] = [
     SensorEntityDescription(
         key="balance_data",
@@ -117,12 +125,14 @@ class PwMngtBalanceStoredData(ExtraStoredData):
     samples: list[float]
     charger_samples: list[float]
     last_sample_time: str | None
+    main_meter_samples: list[float] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "samples": self.samples,
             "charger_samples": self.charger_samples,
             "last_sample_time": self.last_sample_time,
+            "main_meter_samples": self.main_meter_samples,
         }
 
     @classmethod
@@ -131,6 +141,7 @@ class PwMngtBalanceStoredData(ExtraStoredData):
             samples=list(restored.get("samples") or []),
             charger_samples=list(restored.get("charger_samples") or []),
             last_sample_time=restored.get("last_sample_time"),
+            main_meter_samples=list(restored.get("main_meter_samples") or []),
         )
 
 
@@ -213,6 +224,8 @@ class PwMngtBalanceDataSensor(RestoreEntity, SensorEntity):
         self._samples: deque[float] = deque(maxlen=180)
         self._charger_samples: deque[float] = deque(maxlen=180)
         self._last_sample_time: datetime | None = None
+        self._main_meter_samples: deque[float] = deque(maxlen=180)
+        self._main_meter_time: datetime | None = None
         # PwM Charger1/2's own Power sensors, resolved by unique_id (see
         # _read_charger_power_total) since they're not entity_map fields
         # either. Missing/not-yet-live chargers contribute 0.
@@ -227,6 +240,7 @@ class PwMngtBalanceDataSensor(RestoreEntity, SensorEntity):
         entity_map = entry.options.get(CONF_ENTITY_MAP, {})
         self._grid_entity_id = entity_map.get(ENTITY_KEY_GRID_POWER) or None
         self._battery_entity_id = entity_map.get(ENTITY_KEY_BATTERY_POWER) or None
+        self._main_meter_entity_id = entity_map.get(ENTITY_KEY_MAIN_METER_POWER) or None
 
         if not self._grid_entity_id or not self._battery_entity_id:
             LOGGER.warning(
@@ -248,6 +262,7 @@ class PwMngtBalanceDataSensor(RestoreEntity, SensorEntity):
                 if self._last_sample_time
                 else None
             ),
+            main_meter_samples=list(self._main_meter_samples),
         )
 
     async def async_added_to_hass(self) -> None:
@@ -296,6 +311,8 @@ class PwMngtBalanceDataSensor(RestoreEntity, SensorEntity):
         self._samples.extend(data.samples[-180:])
         self._charger_samples.extend(data.charger_samples[-180:])
         self._last_sample_time = last_sample_time
+        self._main_meter_samples.extend(data.main_meter_samples[-180:])
+        self._main_meter_time = last_sample_time
         LOGGER.info(
             "PwMngt: restored %d balance sample(s) from before restart (%s old)",
             len(self._samples),
@@ -316,19 +333,34 @@ class PwMngtBalanceDataSensor(RestoreEntity, SensorEntity):
         # option); battery_power_w() is positive = discharging already.
         grid_power *= pv_properties.power_sign(self._entry, ENTITY_KEY_GRID_POWER)
 
-        status = grid_power
-        if not self._battery_charging_on_command():
-            status += battery_power
-        self._samples.append(status)
+        battery_part = 0.0 if self._battery_charging_on_command() else battery_power
+        self._samples.append(grid_power + battery_part)
         self._charger_samples.append(self._read_charger_power_total())
         self._last_sample_time = dt_util.utcnow()
 
         values = calculate_balance(list(self._samples), list(self._charger_samples))
+        if self._main_meter_entity_id:
+            values |= self._main_meter_values(battery_part)
 
         self._attr_native_value = values["balance_30_sec"]
         self._attr_extra_state_attributes = values
         self._attr_available = True
         self.async_write_ha_state()
+
+    def _main_meter_values(self, battery_part: float) -> dict[str, float | None]:
+        """Issue #197: the balance at the main meter (MAIN_METER_PREFIX) --
+        None while the meter can't be read."""
+        now = dt_util.utcnow()
+        power = read_float_state(self.hass.states.get(self._main_meter_entity_id))
+        if power is None:
+            return {f"{MAIN_METER_PREFIX}{key}": None for key in PwM_BALANCE_DATA_ATTRIBUTES}
+        if self._main_meter_time is not None and now - self._main_meter_time > _MAIN_METER_MAX_GAP:
+            self._main_meter_samples.clear()
+        self._main_meter_time = now
+        power *= pv_properties.power_sign(self._entry, ENTITY_KEY_MAIN_METER_POWER)
+        self._main_meter_samples.append(power + battery_part)
+        values = calculate_balance(list(self._main_meter_samples), list(self._charger_samples))
+        return {f"{MAIN_METER_PREFIX}{key}": value for key, value in values.items()}
 
     def _battery_charging_on_command(self) -> bool:
         """Whether the battery is being charged on purpose, so its charge
