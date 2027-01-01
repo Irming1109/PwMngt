@@ -344,6 +344,13 @@ Deliberate differences from Node-RED (each marked "DIFF" below):
   changed or dropped after the plan was made re-plans it until midnight
   (_handle_car_hours_changed()) -- a target the user chose keeps its
   percent. Without a planned car every plan is as before.
+- NEW (issue #243, Claus 2027-01-01 -- no Node-RED counterpart): a single
+  daytime hour left out between two hours the plan covers is covered too
+  when its price is at most _LONE_HOUR_MARGIN below the break-even price
+  (lone_hours()): it is worth next to nothing either way, and locking the
+  battery for that one hour costs the inverter two writes (a Growatt's
+  hold on and off, a Kostal's min SoC up and down). Only with room for the
+  whole hour below the ceiling, on top of everything already planned.
 Node-RED inputs not carried over because PwMngt doesn't have an
 abstracted equivalent yet, or because they're honestly unused:
 (none -- every input this function's result actually depends on now has
@@ -629,6 +636,9 @@ _STROMLIGNING_TOMORROW_TRANSLATION_KEY = "tomorrow_available_vat"
 # min_soc ceiling).
 _DAY_HOURS = range(6, 17)
 _DAY_CHARGE_CEILING = 95
+# Issue #243: a lone hour between two covered hours is covered too when its
+# price is at most this much (kr/kWh) below the break-even price.
+_LONE_HOUR_MARGIN = 0.05
 # DIFF (Claus 2026-11-20): when tomorrow's PV forecast 08-16 is at most
 # this share of the average daytime consumption 08-16 (a dark day), the
 # night charge may go all the way to 100 % -- the PV won't fill it anyway.
@@ -1128,6 +1138,30 @@ def worth_day_hours(
             hours.append(hour)
             total += need
     return hours, total
+
+
+def lone_hours(
+    day_hours: list[int],
+    covered_hours: list[int],
+    prices_tomorrow: list[float],
+    break_even: float,
+    day_needs: dict[int, float],
+) -> list[int]:
+    """Issue #243: the daytime hours left out of the plan between two hours
+    it covers (17 counts as the hour after 16) and at most
+    _LONE_HOUR_MARGIN too cheap, dearest first -- see the module docstring.
+    Two such hours in a row aren't lone."""
+    covered = set(day_hours) | set(covered_hours)
+    lone = [
+        hour
+        for hour in _DAY_HOURS
+        if hour not in covered
+        and hour - 1 in covered
+        and hour + 1 in covered
+        and day_needs.get(hour, 0.0) > 0
+        and round(break_even - prices_tomorrow[hour], 4) <= _LONE_HOUR_MARGIN
+    ]
+    return sorted(lone, key=lambda hour: (-prices_tomorrow[hour], hour))
 
 
 @dataclass
@@ -1989,12 +2023,13 @@ def calculate_battery_charge_decision(
         covered_kwh = sum(evening_hourly[hour] for hour in covered_hours)
     # Issue #104/#181: only what the battery holds up to the ceiling, in the
     # dearest of the daytime and evening hours -- see the module docstring.
+    day_needs = day_hour_needs(inputs.day_hourly_consumption, inputs.pv_hourly_tomorrow)
     if day_hours or covered_hours:
         fitted = fit_battery_hours(
             day_hours,
             covered_hours,
             inputs.prices_tomorrow,
-            day_hour_needs(inputs.day_hourly_consumption, inputs.pv_hourly_tomorrow),
+            day_needs,
             evening_hourly,
             max(ceiling - inputs.battery_min_soc, 0.0) / 100 * inputs.battery_size / inputs.battery_factor,
             avg_charge_price * inputs.battery_factor,
@@ -2010,7 +2045,11 @@ def calculate_battery_charge_decision(
         inputs.battery_target,
         inputs.battery_min_soc + math.ceil(covered_kwh * inputs.battery_factor / inputs.battery_size * 100),
     )
-    day_pct = math.ceil(day_kwh * inputs.battery_factor / inputs.battery_size * 100) if day_kwh > 0 else 0
+
+    def day_points(kwh: float) -> int:
+        return math.ceil(kwh * inputs.battery_factor / inputs.battery_size * 100) if kwh > 0 else 0
+
+    day_pct = day_points(day_kwh)
     # Issue #214: one evening hour more, for an evening above the average.
     evening_extra = evening_extra_soc(
         inputs.prices_tomorrow,
@@ -2022,6 +2061,14 @@ def calculate_battery_charge_decision(
         min(ceiling - day_pct, inputs.battery_target) - evening_reserve,
     )
     evening_reserve += evening_extra
+    # Issue #243: last, so a lone hour only gets room nothing else uses.
+    for hour in lone_hours(
+        day_hours, covered_hours, inputs.prices_tomorrow, break_even, day_needs
+    ):
+        with_hour = day_kwh + day_needs[hour]
+        if evening_reserve + day_points(with_hour) <= ceiling:
+            day_hours = sorted([*day_hours, hour])
+            day_kwh, day_pct = with_hour, day_points(with_hour)
     worth_target = min(max(ceiling, evening_reserve), evening_reserve + day_pct)
     charge_target = partial_charge_target(
         worth_target, inputs.battery_size, kept_surplus, inputs.battery_min_soc
