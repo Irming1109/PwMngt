@@ -455,6 +455,12 @@ _ACCUMULATE_DELAY_SECONDS = 75
 # A counter that drops below this fraction of its last value was reset
 # (new meter/firmware); a smaller drop is noise, see read_counter_delta().
 _COUNTER_RESET_FRACTION = 0.5
+# Issue #241: the most the battery may have charged in an hour, as a share of
+# its discharge, for the hour to count as a discharge only.
+_MAX_CHARGED_SHARE = 0.1
+# Issue #241: the discharge counters' own step -- how far one may be ahead of
+# the battery's power in an hour.
+_COUNTER_STEP_KWH = 0.1
 
 # The four running totals pwmngt.adjust_savings may correct (issue #46) --
 # service field value -> (ledger part, attribute).
@@ -525,6 +531,8 @@ class BatteryGridBalanceState:
     # Issue #76: last hour had neither grid-share discharge nor grid cells
     # left -- the rest gets one such hour, then it is dropped.
     grid_discharge_rest_idle: bool = False
+    # Issue #241: battery_data's total_afladning_pct_cum at the last run.
+    total_discharge_pct_prev: float | None = None
     # Issue #55: battery_data's grid_opladning_pct_cum at the last run.
     grid_charge_pct_prev: float | None = None
     # Issue #56: this run's booked grid charge and grid-share discharge
@@ -595,6 +603,9 @@ class HourlyCountersState:
     # Issue #187: PwM PV's Tenants energy and Main meter energy import.
     tenants: HourlyCounterState = field(default_factory=HourlyCounterState)
     main_meter_import: HourlyCounterState = field(default_factory=HourlyCounterState)
+    # Issue #241: PwM PV's Battery energy charged and discharged.
+    battery_energy_charged: HourlyCounterState = field(default_factory=HourlyCounterState)
+    battery_energy_discharged: HourlyCounterState = field(default_factory=HourlyCounterState)
 
 
 @dataclass
@@ -900,6 +911,63 @@ def grid_bought_for_battery(
     return max(grid_import - household_consumption, 0.0)
 
 
+@dataclass
+class DischargeHour:
+    """Issue #241: what measured_grid_discharge() needs about the hour
+    besides the discharge counter. None = not readable."""
+
+    # battery_data's total_afladning_pct_cum, and what its ledger holds.
+    total_discharge_pct_cum: float | None
+    soc_grid: float | None
+    soc_pv: float | None
+    # The hour's rise (kWh) in PwM PV's Battery energy charged/discharged.
+    charged_kwh: float | None
+    discharged_kwh: float | None
+
+
+def measured_grid_discharge(
+    hour: DischargeHour,
+    total_pct_prev: float | None,
+    grid_pct_this_hour: float,
+    battery_discharge: float,
+) -> float | None:
+    """Issue #241 (Claus 2027-01-01): the hour's grid-share discharge (kWh)
+    from the measured discharge -- the SoC only tells how much of it was
+    grid energy. None when the hour can't be measured: the caller then uses
+    the SoC points x battery size, as Node-RED.
+
+    The points alone booked too little, never too much: a point holds more
+    than battery size / 100 on some batteries, and a Kostal's SoC stands
+    still for an hour and then drops 10 points at once -- nothing was booked
+    in the first hour, and the drop was cut off at the second's discharge.
+
+    Only an hour the battery did nothing but discharge: in an hour it also
+    charged, the discharge is partly that same energy on its way out again.
+    Never more than the battery's own power measured (Claus's Growatt
+    counter stood still one evening and rose 8.5 kWh in one hour the next
+    morning, with the battery at rest). Pure."""
+    if (
+        total_pct_prev is None
+        or hour.total_discharge_pct_cum is None
+        or hour.charged_kwh is None
+        or hour.discharged_kwh is None
+        or hour.charged_kwh > hour.discharged_kwh * _MAX_CHARGED_SHARE
+    ):
+        return None
+    points = hour.total_discharge_pct_cum - total_pct_prev
+    if points > 0:
+        share = min(grid_pct_this_hour / points, 1.0)
+    elif points == 0:
+        # The SoC stood still: what the battery holds.
+        held = (hour.soc_grid or 0.0) + (hour.soc_pv or 0.0)
+        if held <= 0:
+            return None
+        share = (hour.soc_grid or 0.0) / held
+    else:
+        return None
+    return min(battery_discharge, hour.discharged_kwh + _COUNTER_STEP_KWH) * share
+
+
 def calculate_battery_grid_balance(
     state: BatteryGridBalanceState,
     last_hour_real_price: float,
@@ -911,6 +979,7 @@ def calculate_battery_grid_balance(
     sold_kwh: float = 0.0,
     sale_price: float | None = None,
     battery_holds_grid: bool | None = None,
+    discharge_hour: DischargeHour | None = None,
 ) -> BatteryGridBalanceState:
     """One run of Node-RED's "Beregn balance på ladning af batteri fra
     grid". Pure -- testable on its own.
@@ -945,7 +1014,12 @@ def calculate_battery_grid_balance(
     the AC discharge (conversion loss), not grid power the house used. It
     used to wait for the battery's next discharge of any kind -- on
     2026-11-13 ~1 kWh of PV discharge at 11-13 was booked as grid energy
-    (1.39 kr). None (unknown): as before."""
+    (1.39 kr). None (unknown): as before.
+
+    DIFF (issue #241, Claus 2027-01-01): in an hour the battery only
+    discharged, the measured discharge is booked instead of SoC points x
+    battery size -- see measured_grid_discharge(). The rest is then only
+    what a lagging discharge counter still owes (#62)."""
     if (
         grid_charge_pct_cum is not None
         and state.grid_charge_pct_prev is not None
@@ -973,8 +1047,25 @@ def calculate_battery_grid_balance(
         grid_discharge_pct_this_hour * kwh_per_percent_point + rest_in
     )
     battery_discharge_from_grid = min(potential_discharge_from_grid, battery_discharge)
+    measured = (
+        measured_grid_discharge(
+            discharge_hour,
+            state.total_discharge_pct_prev,
+            grid_discharge_pct_this_hour,
+            battery_discharge,
+        )
+        if discharge_hour is not None and not idle
+        else None
+    )
+    if measured is not None:
+        # Never less than the points give: the power counter misses what
+        # happens while Home Assistant restarts.
+        battery_discharge_from_grid = max(measured, battery_discharge_from_grid)
+        # The earlier rest is in the measured discharge already.
+        potential_discharge_from_grid = grid_discharge_pct_this_hour * kwh_per_percent_point
     grid_discharge_rest_kwh = min(
-        potential_discharge_from_grid - battery_discharge_from_grid, kwh_per_percent_point
+        max(potential_discharge_from_grid - battery_discharge_from_grid, 0.0),
+        kwh_per_percent_point,
     )
 
     battery_grid_charge_sum = round(
@@ -1012,6 +1103,9 @@ def calculate_battery_grid_balance(
         grid_discharge_pct_prev=grid_discharge_pct_cum,
         grid_discharge_rest_kwh=grid_discharge_rest_kwh,
         grid_discharge_rest_idle=idle,
+        total_discharge_pct_prev=(
+            discharge_hour.total_discharge_pct_cum if discharge_hour is not None else None
+        ),
         grid_charge_pct_prev=grid_charge_pct_cum,
         hour_grid_charge_kwh=battery_grid_charge,
         hour_discharge_from_grid_kwh=house_from_grid,
@@ -1204,6 +1298,7 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                 "grid_discharge_pct_prev": battery.grid_discharge_pct_prev,
                 "grid_discharge_rest_kwh": battery.grid_discharge_rest_kwh,
                 "grid_discharge_rest_idle": battery.grid_discharge_rest_idle,
+                "total_discharge_pct_prev": battery.total_discharge_pct_prev,
                 "grid_charge_pct_prev": battery.grid_charge_pct_prev,
                 "battery_sale_kwh": battery.battery_sale_kwh,
                 "battery_sale_revenue": battery.battery_sale_revenue,
@@ -1225,6 +1320,8 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                 "grid_export": vars(counters.grid_export),
                 "tenants": vars(counters.tenants),
                 "main_meter_import": vars(counters.main_meter_import),
+                "battery_energy_charged": vars(counters.battery_energy_charged),
+                "battery_energy_discharged": vars(counters.battery_energy_discharged),
             },
             "last_hour_price": self.ledger.last_hour_price,
             "this_hour_price": self.ledger.this_hour_price,
@@ -1262,6 +1359,7 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                     grid_discharge_pct_prev=battery_raw.get("grid_discharge_pct_prev"),
                     grid_discharge_rest_kwh=battery_raw.get("grid_discharge_rest_kwh", 0.0),
                     grid_discharge_rest_idle=bool(battery_raw.get("grid_discharge_rest_idle")),
+                    total_discharge_pct_prev=battery_raw.get("total_discharge_pct_prev"),
                     grid_charge_pct_prev=battery_raw.get("grid_charge_pct_prev"),
                     battery_sale_kwh=float(battery_raw.get("battery_sale_kwh") or 0.0),
                     battery_sale_revenue=float(battery_raw.get("battery_sale_revenue") or 0.0),
@@ -1301,6 +1399,12 @@ class PwMngtSavingsStoredData(ExtraStoredData):
                     grid_export=_counter_from_restored(counters_raw.get("grid_export")),
                     tenants=_counter_from_restored(counters_raw.get("tenants")),
                     main_meter_import=_counter_from_restored(counters_raw.get("main_meter_import")),
+                    battery_energy_charged=_counter_from_restored(
+                        counters_raw.get("battery_energy_charged")
+                    ),
+                    battery_energy_discharged=_counter_from_restored(
+                        counters_raw.get("battery_energy_discharged")
+                    ),
                 ),
                 last_hour_price=_price_from_restored(last_hour_raw),
                 this_hour_price=_price_from_restored(this_hour_raw),
@@ -1688,7 +1792,7 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
         if battery_ready:
             counters.battery_grid_charge = battery_grid_charge_state
             counters.battery_discharge = battery_discharge_state
-        grid_discharge_pct_cum, _total_discharge_pct_cum = self._read_discharge_pct_cum()
+        grid_discharge_pct_cum = self._read_battery_data("grid_afladning_pct_cum") or 0.0
         battery_size = self._read_battery_size()
 
         # Issue #56: the battery first -- the purchase run takes the house's
@@ -1696,6 +1800,7 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
         battery_hour = (0.0, 0.0)
         sold_from_grid = 0.0
         if battery_ready:
+            discharge_hour = self._read_discharge_hour()
             self._ledger.battery = calculate_battery_grid_balance(
                 self._ledger.battery,
                 last_hour_real_price,
@@ -1710,6 +1815,7 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
                 self._read_grid_charge_pct_cum(),
                 *self._read_last_hour_sale(),
                 battery_holds_grid=self._read_battery_holds_grid(),
+                discharge_hour=discharge_hour,
             )
             battery_hour = (
                 self._ledger.battery.hour_grid_charge_kwh,
@@ -1867,14 +1973,37 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
         raw_value = read_float_state(self.hass.states.get(entity_id)) if entity_id else None
         return read_counter_delta(state, entity_id, raw_value)
 
-    def _read_discharge_pct_cum(self) -> tuple[float, float]:
+    def _read_battery_data(self, attribute: str) -> float | None:
+        """One number from battery_data's attributes -- None while it isn't
+        there."""
         entity_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
         state = self.hass.states.get(entity_id) if entity_id else None
-        if state is None:
-            return 0.0, 0.0
-        grid = _read_float_attribute(state, "grid_afladning_pct_cum") or 0.0
-        total = _read_float_attribute(state, "total_afladning_pct_cum") or 0.0
-        return grid, total
+        return _read_float_attribute(state, attribute) if state else None
+
+    def _read_discharge_hour(self) -> DischargeHour:
+        """Issue #241: the hour's DischargeHour. Moves the two energy
+        counters' baselines. A counter's new baseline (first run) isn't the
+        hour's 0 kWh -- None."""
+        registry = er.async_get(self.hass)
+        counters = self._ledger.counters
+
+        def rise(key: str) -> float | None:
+            entity_id = registry.async_get_entity_id(
+                "sensor", DOMAIN, f"{self._entry.entry_id}_pv_{key}"
+            )
+            previous: HourlyCounterState = getattr(counters, key)
+            kwh, new_state = self._read_counter(entity_id, previous)
+            setattr(counters, key, new_state)
+            fresh = previous.last_raw_value is None or previous.last_entity_id != entity_id
+            return None if fresh else kwh
+
+        return DischargeHour(
+            total_discharge_pct_cum=self._read_battery_data("total_afladning_pct_cum"),
+            soc_grid=self._read_battery_data("soc_grid"),
+            soc_pv=self._read_battery_data("soc_pv"),
+            charged_kwh=rise("battery_energy_charged"),
+            discharged_kwh=rise("battery_energy_discharged"),
+        )
 
     def _read_last_hour_sale(self) -> tuple[float, float | None]:
         """Issue #64: (kWh sold, sale price) for the hour just ended --
@@ -1901,18 +2030,13 @@ class PwMngtSavingsDataSensor(RestoreEntity, SensorEntity):
         return kwh, price
 
     def _read_grid_charge_pct_cum(self) -> float | None:
-        """Issue #55: battery_data's grid_opladning_pct_cum -- None while
-        it isn't there."""
-        entity_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
-        state = self.hass.states.get(entity_id) if entity_id else None
-        return _read_float_attribute(state, "grid_opladning_pct_cum") if state else None
+        """Issue #55: battery_data's grid_opladning_pct_cum."""
+        return self._read_battery_data("grid_opladning_pct_cum")
 
     def _read_battery_holds_grid(self) -> bool | None:
         """Issue #76: whether battery_data's ledger still holds grid energy
         (soc_grid > 0) -- None while it isn't there."""
-        entity_id = pv_properties.battery_data_entity_id(self.hass, self._entry)
-        state = self.hass.states.get(entity_id) if entity_id else None
-        value = _read_float_attribute(state, "soc_grid") if state else None
+        value = self._read_battery_data("soc_grid")
         return None if value is None else value > 0
 
     def _read_battery_size(self) -> float:
