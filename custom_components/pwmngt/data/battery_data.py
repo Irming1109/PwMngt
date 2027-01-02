@@ -1048,19 +1048,35 @@ def grid_release_reserve(
     day_plan_hours: list[int],
     tenants_hourly: dict[int, float],
     data: PvReleaseInputs,
+    day_plan_reserve: float | None = None,
 ) -> float:
     """Issue #239 (Claus 2026-12-30): the SoC (%) grid energy is used above
     in the daytime -- the evening reserve plus one average evening hour (an
     evening above the average must not run out before 21:00), what the
     house uses in the day plan's hours left (without PV, on the safe side)
-    and the tenants' share of the hours the plan covers them in."""
+    and the tenants' share of the hours the plan covers them in.
+
+    While the day plan has hours left, never less than it needs itself: it
+    keeps day_plan_reserve for all the evening hours it covers (often to
+    24:00, not only 17-21) and holds the battery when that runs short. On
+    2027-01-01 the release let 13 (1.26 kr) go down to 60 % while the plan
+    needed 64 % at 14, so 14 (1.40 kr) was held (Rene)."""
     evening_kwh = sum(data.evening_need.get(h, 0.0) for h in _DAY_PLAN_EVENING_HOURS)
     kept_kwh = (
         evening_kwh / len(_DAY_PLAN_EVENING_HOURS)
         + sum(data.day_need.get(h, 0.0) for h in day_plan_hours if h >= hour)
         + sum(kwh for h, kwh in tenants_hourly.items() if h >= hour)
     )
-    return evening_reserve + math.ceil(kept_kwh * data.battery_factor / data.battery_size * 100)
+
+    def points(kwh: float) -> int:
+        return math.ceil(kwh * data.battery_factor / data.battery_size * 100)
+
+    reserve = evening_reserve + points(kept_kwh)
+    hours_left = [h for h in day_plan_hours if h >= hour]
+    if day_plan_reserve is not None and hours_left:
+        plan_kwh = sum(data.day_need.get(h, 0.0) + tenants_hourly.get(h, 0.0) for h in hours_left)
+        reserve = max(reserve, day_plan_reserve + points(plan_kwh))
+    return reserve
 
 
 def plan_pv_release(
@@ -1930,7 +1946,12 @@ def calculate_battery_data(
         )
         grid_reserve = (
             grid_release_reserve(
-                reserve, hour, day_plan_hours, inputs.tenants_reserve_hourly, inputs.pv_release
+                reserve,
+                hour,
+                day_plan_hours,
+                inputs.tenants_reserve_hourly,
+                inputs.pv_release,
+                day_plan_reserve,
             )
             if reserve is not None
             and not night_charge_manual
