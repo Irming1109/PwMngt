@@ -143,7 +143,9 @@ def keep_stated(entry: ConfigEntry, sessions: CarSessions, cid: str, control: Ch
     state = sessions.states.get(cid)
     if state is not None and state.known and state.soc is not None:
         if _stated_car(entry, sessions, cid, control) is not None:
-            control.tonight_soc = round(state.soc, 1)
+            # A car taken to be empty stays so: what was charged since doesn't
+            # tell what is on it after a drive.
+            control.tonight_soc = 0.0 if state.assumed_empty else round(state.soc, 1)
 
 
 def _done_night(car: Car | None) -> date | None:

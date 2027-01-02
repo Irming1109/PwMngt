@@ -148,6 +148,9 @@ class CarState:
     known: bool = False
     # The charge since the car's own data is worked out and added.
     estimated: bool = False
+    # Stated as 0: most likely not filled in, so the car is planned as empty
+    # but its figures aren't shown as its own (Claus 2027-01-02).
+    assumed_empty: bool = False
     soc: float | None = None
     range_km: float | None = None
     updated_at: datetime | None = None
@@ -314,6 +317,7 @@ def car_state(car: Car, session: CarSession, reading: CarReading, session_kwh: f
     return CarState(
         known=known,
         estimated=known and delivered >= ESTIMATED_MIN_KWH,
+        assumed_empty=not car.intelligent and reading.figure == 0,
         soc=None if soc is None else min(100.0, max(0.0, soc)),
         range_km=range_km,
         updated_at=reading.updated_at,

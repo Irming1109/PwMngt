@@ -124,9 +124,12 @@ def may_be_full(
     car_state: CarState,
 ) -> bool:
     """The car has charged this night, and what is missing isn't the car's
-    own figure -- so it has probably just become full."""
+    own figure -- so it has probably just become full. A car only taken to
+    be empty may have been full from the start."""
     if car is not None and car.intelligent and car_state.known:
         return False
+    if plan.full and car_state.assumed_empty:
+        return True
     left = remaining_kwh(plan, charger, control, car, car_state)
     return left is not None and (plan.kwh or 0.0) - left >= CHARGED_MIN_KWH
 

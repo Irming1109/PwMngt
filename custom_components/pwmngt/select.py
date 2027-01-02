@@ -929,12 +929,16 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
             "intelligent": car.intelligent if car else False,
             # Issue #198, for ordering "Full": the unit last used.
             "state_unit": car.state_unit if car else None,
+            # The end of the card's slider for what is on the car.
+            "full_range_km": round(car.battery_kwh * max(car.km_per_kwh, car.range_km_per_kwh or 0))
+            if car and car.battery_kwh
+            else None,
             # The cars plugged in to the other chargers, and whether they
             # charge -- the card warns before taking one (Claus 2026-12-20).
             "elsewhere": get_car_sessions(self._entry.entry_id).elsewhere(self._entry, self._charger_id),
         }
         state = get_car_sessions(self._entry.entry_id).states.get(self._charger_id)
-        if car is not None and state is not None and (car.intelligent or state.known):
+        if car is not None and state is not None and (car.intelligent or state.updated_at is not None):
             attributes |= {
                 "battery": None if state.soc is None else round(state.soc),
                 "range_km": None if state.range_km is None else round(state.range_km),
@@ -943,6 +947,8 @@ class PwMngtCurrentCarSelect(_PwMngtChargerCarSelect):
                 "data_estimated": state.estimated,
                 # Stated on the card, not the car's own (#198).
                 "data_stated": not car.intelligent,
+                # ... as 0, so most likely not filled in: taken to be empty.
+                "data_assumed_empty": state.assumed_empty,
                 # ... and from before it was unplugged (#217).
                 "data_carried": get_car_sessions(self._entry.entry_id)
                 .session(self._charger_id)

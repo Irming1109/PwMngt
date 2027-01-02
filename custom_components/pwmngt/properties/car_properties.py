@@ -40,7 +40,7 @@ from ..const import (
     CAR_SOC_ENTITY,
     CAR_STANDARD_CHARGERS,
     CAR_STATE_UNIT,
-    CAR_UNIT_PERCENT,
+    CAR_UNIT_KM,
     SUBENTRY_TYPE_CAR,
 )
 
@@ -94,7 +94,7 @@ class Car:
     data_updated_entity: str | None = None
     refresh_entity: str | None = None
     efficiency_entity: str | None = None
-    state_unit: str = CAR_UNIT_PERCENT
+    state_unit: str = CAR_UNIT_KM
     one_period: bool = False
     range_km_per_kwh: float | None = None
     # Issue #217. Not compared: Car is used to see whether the car changed.
@@ -125,7 +125,7 @@ def car_from_subentry(subentry: ConfigSubentry) -> Car:
         data_updated_entity=data.get(CAR_DATA_UPDATED_ENTITY) or None,
         refresh_entity=data.get(CAR_REFRESH_ENTITY) or None,
         efficiency_entity=data.get(CAR_EFFICIENCY_ENTITY) or None,
-        state_unit=data.get(CAR_STATE_UNIT) or CAR_UNIT_PERCENT,
+        state_unit=data.get(CAR_STATE_UNIT) or CAR_UNIT_KM,
         one_period=bool(data.get(CAR_ONE_PERIOD)),
         range_km_per_kwh=data.get(CAR_RANGE_KM_PER_KWH),
         tonight_order=data.get(CAR_TONIGHT_ORDER) or None,
