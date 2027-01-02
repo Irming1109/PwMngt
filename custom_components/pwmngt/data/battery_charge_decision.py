@@ -363,7 +363,7 @@ import logging
 import math
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -1860,6 +1860,18 @@ def carry_to_today(status: str, attributes: dict[str, Any]) -> tuple[str, dict[s
     return status, dict(attributes)
 
 
+def missed_midnights(plan_date: str | None, today: date) -> int:
+    """Issue #246: how many local midnights passed since plan_date
+    (YYYY-MM-DD, the day the restored plan was current on). 0 when it isn't
+    known, or when it is ahead of today (the clock isn't set yet)."""
+    if plan_date is None:
+        return 0
+    try:
+        return max((today - date.fromisoformat(plan_date)).days, 0)
+    except ValueError:
+        return 0
+
+
 def sun_sale_hours(status: str | None, attributes: dict[str, Any]) -> list[int]:
     """Issue #197: the hours tomorrow the plan sells the sun straight to the
     grid (#174), also when it needs no grid charge. A "yes_today" still
@@ -2615,6 +2627,8 @@ class PwMngtBatteryChargeDecisionStoredData(restore_state.ExtraStoredData):
     auto_plan: dict[str, Any] | None = None
     # Issue #139: {"date", "end", "soc"} -- see _record_plan_end().
     plan_end: dict[str, Any] | None = None
+    # Issue #246: the day (YYYY-MM-DD) the status is as of.
+    plan_date: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -2623,6 +2637,7 @@ class PwMngtBatteryChargeDecisionStoredData(restore_state.ExtraStoredData):
             "manual": self.manual,
             "auto_plan": self.auto_plan,
             "plan_end": self.plan_end,
+            "plan_date": self.plan_date,
         }
 
     @classmethod
@@ -2633,6 +2648,7 @@ class PwMngtBatteryChargeDecisionStoredData(restore_state.ExtraStoredData):
             manual=restored.get("manual"),
             auto_plan=restored.get("auto_plan"),
             plan_end=restored.get("plan_end"),
+            plan_date=restored.get("plan_date"),
         )
 
 
@@ -2668,6 +2684,10 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         # plan ended without reaching its target, see _record_plan_end().
         # Kept outside the plan's attributes, which a new run replaces.
         self._plan_end: dict[str, Any] | None = None
+        # Issue #246: the day the status is as of -- moved on only by the
+        # midnight handling, so a midnight Home Assistant was down for shows
+        # as a date in the past at the next start.
+        self._plan_date: str = dt_util.now().date().isoformat()
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -2723,6 +2743,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             manual=self._manual,
             auto_plan=self._auto_plan,
             plan_end=self._plan_end,
+            plan_date=self._plan_date,
         )
 
     async def async_added_to_hass(self) -> None:
@@ -2741,6 +2762,7 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             self._auto_plan = data.auto_plan
             self._plan_end = data.plan_end
             self._prune_manual()
+            await self._async_catch_up_midnight(data.plan_date)
 
         # Issue #105: the battery card's manual night target.
         self.async_on_remove(
@@ -2979,6 +3001,35 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
             self.hass, signal_set_battery_command(self._entry.entry_id), _COMMAND_INTERNAL
         )
 
+    async def _async_catch_up_midnight(self, plan_date: str | None) -> None:
+        """Issue #246: Home Assistant was down at midnight, so the restored
+        plan never got _handle_midnight() -- it stood as "yes_tomorrow" all
+        night and nothing was charged (Kasper 2027-01-02). One midnight
+        missed: do its work now. A plan whose day is over -- "yes_today"
+        from yesterday, or anything older -- is dropped instead."""
+        if plan_date is None:
+            # Stored by a version before #246: the last write is the best guess.
+            last_state = await self.async_get_last_state()
+            if last_state is None:
+                return
+            plan_date = dt_util.as_local(last_state.last_updated).date().isoformat()
+        missed = missed_midnights(plan_date, dt_util.now().date())
+        if missed == 0:
+            self._plan_date = plan_date
+            return
+        before = self._attr_native_value
+        if before == _STATUS_YES_TODAY or missed > 1:
+            self._attr_native_value = _STATUS_NOT_CALCULATED
+            self._clear_plan()
+        else:
+            self._roll_over_midnight()
+        if self._attr_native_value != before:
+            LOGGER.info(
+                "PwMngt: Home Assistant was down at midnight -- the battery charge plan went from '%s' to '%s'",
+                before,
+                self._attr_native_value,
+            )
+
     @callback
     def _handle_midnight(self, _now=None) -> None:
         """Local midnight (Node-RED: inject "Midnat"). Three independent
@@ -3001,6 +3052,14 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         "no_charge_needed") is left alone. Issue #43: tonight's charge
         target carries over with the hours (carry_to_today()).
         """
+        if self._roll_over_midnight():
+            self.async_write_ha_state()
+
+    def _roll_over_midnight(self) -> bool:
+        """_handle_midnight()'s work, also done at startup when Home
+        Assistant was down at midnight (issue #246). True when something
+        changed."""
+        self._plan_date = dt_util.now().date().isoformat()
         self._prune_manual()
         direct_hours = sun_sale_hours(self._attr_native_value, self._attr_extra_state_attributes)
         status, attributes = carry_to_today(
@@ -3014,10 +3073,11 @@ class PwMngtBatteryChargeDecisionSensor(restore_state.RestoreEntity, SensorEntit
         if direct_hours:
             attributes["today_direct_date"] = dt_util.now().date().isoformat()
             attributes["today_direct_hours"] = direct_hours
-        if status != self._attr_native_value or direct_hours:
-            self._attr_native_value = status
-            self._attr_extra_state_attributes = attributes
-            self.async_write_ha_state()
+        if status == self._attr_native_value and not direct_hours:
+            return False
+        self._attr_native_value = status
+        self._attr_extra_state_attributes = attributes
+        return True
 
     def _prune_manual(self) -> None:
         """Issue #105: forget a manual target (and its snapshot) once its
