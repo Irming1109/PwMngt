@@ -99,6 +99,7 @@ CHARGER_POWER_TRANSLATION_KEYS: dict[str, str] = {
 CHARGER_ROLE_STATUS = "status"
 CHARGER_ROLE_POWER = "power"
 CHARGER_ROLE_SESSION_ENERGY = "session_energy"
+CHARGER_ROLE_LIFETIME_ENERGY = "lifetime_energy"
 CHARGER_ROLE_SET_CURRENT = "set_current"
 CHARGER_ROLE_PHASE_CURRENT = "phase_current"
 CHARGER_ROLE_ENABLED = "enabled"
@@ -115,6 +116,7 @@ CHARGER_ENTITY_TRANSLATION_KEYS: dict[str, dict[str, tuple[str, str]]] = {
         CHARGER_ROLE_STATUS: ("sensor", "easee_status"),
         CHARGER_ROLE_POWER: ("sensor", "power"),
         CHARGER_ROLE_SESSION_ENERGY: ("sensor", "session_energy"),
+        CHARGER_ROLE_LIFETIME_ENERGY: ("sensor", "lifetime_energy"),
         CHARGER_ROLE_SET_CURRENT: ("sensor", "dynamic_circuit_limit"),
         CHARGER_ROLE_PHASE_CURRENT: ("sensor", "current"),
         CHARGER_ROLE_ENABLED: ("switch", "is_enabled"),

@@ -40,7 +40,8 @@ Differences from Node-RED (#40):
   added since the last report, and each report sets the count again; it
   never goes down while the car is plugged in (SessionEnergy, Claus
   2026-12-17). An Easee that starts its count over with the car still
-  plugged in -- Enkel Energi's pauses -- adds up (Claus 2026-12-20).
+  plugged in -- Enkel Energi's pauses -- adds up (Claus 2026-12-20), also
+  when it never reports the 0 (LifetimeFloor, Claus 2027-01-02).
   Only for an Easee: a Wallbox reports in steps of 0.01 kWh, but its power
   minutes late, so it uses the Wallbox's own energy (charged_kwh()).
 
@@ -84,6 +85,7 @@ from ..const import (
     CAR_DAILY_NONE,
     CHARGER_MAX_CURRENT_A,
     CHARGER_ROLE_ENABLED,
+    CHARGER_ROLE_LIFETIME_ENERGY,
     CHARGER_ROLE_PHASE_CURRENT,
     CHARGER_ROLE_POWER,
     CHARGER_ROLE_SESSION_ENERGY,
@@ -236,12 +238,13 @@ def session_kwh(
     return energy_kwh
 
 
-def _before_fall(value) -> tuple[float, float] | None:
-    """SessionEnergy.before_fall from the restored attribute."""
+def _float_pair(value) -> tuple[float, float] | None:
+    """SessionEnergy.before_fall or LifetimeFloor.anchor from the restored
+    attribute."""
     if not isinstance(value, (list, tuple)) or len(value) != 2:
         return None
-    reported, earlier = _float(value[0]), _float(value[1])
-    return None if reported is None or earlier is None else (reported, earlier)
+    first, second = _float(value[0]), _float(value[1])
+    return None if first is None or second is None else (first, second)
 
 
 class SessionEnergy:
@@ -358,6 +361,73 @@ class SessionEnergy:
         self._at = now
         self.shown_kwh = max(self.shown_kwh or 0.0, self.earlier_kwh + reported_kwh + self.added_kwh)
         return self.shown_kwh
+
+    def raise_to(self, kwh: float) -> None:
+        """At least kwh has been charged (LifetimeFloor). Only what is shown:
+        the charger's next reports count on as before and take over once
+        they are past it."""
+        if self.shown_kwh is not None:
+            self.shown_kwh = max(self.shown_kwh, kwh)
+
+
+class LifetimeFloor:
+    """The least the car plugged in has charged, from the charger's lifetime
+    counter (issue #202).
+
+    An Easee run by Enkel Energi starts its session count over after every
+    pause, but doesn't always report the 0: on 2027-01-01 it went from 0.534
+    straight to 1.090, a new count that looked like the old one going on, and
+    0.5 kWh was lost. The lifetime counter never starts over.
+
+    An Easee sends it about once an hour, minutes late, with the value at the
+    last full hour. So it can't follow a charge, only say that at least so
+    much was charged. It counts from an anchor (the counter and what was
+    shown then), taken in a pause: the charger must not have charged since
+    that full hour, or the shown energy is ahead of the counter. A charge
+    without pauses therefore never gets one. Kept until the car leaves."""
+
+    def __init__(self) -> None:
+        # (the lifetime counter, the energy shown) -- both kWh.
+        self.anchor: tuple[float, float] | None = None
+        self._last_kwh: float | None = None
+        self._charged_at: datetime | None = None
+        self._watched_since: datetime | None = None
+
+    def update(
+        self,
+        lifetime_kwh: float | None,
+        shown_kwh: float | None,
+        power_w: float | None,
+        now: datetime,
+        connected: bool,
+    ) -> float | None:
+        """The least energy (kWh) charged, or None when it can't be told."""
+        if power_w is None:
+            # Not seen: it may have charged meanwhile.
+            self._watched_since = None
+        else:
+            self._watched_since = self._watched_since or now
+            if power_w >= CHARGING_MIN_W:
+                self._charged_at = now
+        if not connected:
+            self.anchor = None
+        if lifetime_kwh is None:
+            return None
+        reported = self._last_kwh is not None and lifetime_kwh != self._last_kwh
+        self._last_kwh = lifetime_kwh
+        if not connected or shown_kwh is None:
+            return None
+        if self.anchor is not None:
+            return self.anchor[1] + (lifetime_kwh - self.anchor[0])
+        full_hour = now.replace(minute=0, second=0, microsecond=0)
+        if (
+            reported
+            and self._watched_since is not None
+            and self._watched_since <= full_hour
+            and (self._charged_at is None or self._charged_at < full_hour)
+        ):
+            self.anchor = (lifetime_kwh, shown_kwh)
+        return None
 
 
 def grid_share(
@@ -575,6 +645,8 @@ class ChargerData:
     # What it reported before that, should the count come back
     # (SessionEnergy.before_fall).
     before_fall: tuple[float, float] | None = None
+    # LifetimeFloor.anchor.
+    lifetime_anchor: tuple[float, float] | None = None
     # When the car plugged in last charged.
     session_end: datetime | None = None
     # The last car's charge, kept after it has left: an Enkel night is over
@@ -610,6 +682,7 @@ class ChargerTracker:
         self._ended_kwh: float | None = None
         # Kept over a restart (restore_session_energy()).
         self._session_energy = SessionEnergy()
+        self._lifetime_floor = LifetimeFloor()
         self._energy_entity_id: str | None = None
         self._unsub_energy: CALLBACK_TYPE | None = None
         # This session so far, becoming data.last_session as the car leaves.
@@ -658,9 +731,11 @@ class ChargerTracker:
         shown_kwh: float | None,
         earlier_kwh: float | None,
         before_fall: tuple[float, float] | None,
+        lifetime_anchor: tuple[float, float] | None,
     ) -> None:
         """km charged from before a restart (SessionEnergy.restore())."""
         self._session_energy.restore(reported_kwh, shown_kwh, earlier_kwh, before_fall)
+        self._lifetime_floor.anchor = lifetime_anchor
 
     @callback
     def restore_ended_energy(self, ended_kwh: float | None) -> None:
@@ -747,6 +822,22 @@ class ChargerTracker:
         data.earlier_session_kwh = self._session_energy.earlier_kwh
         data.before_fall = self._session_energy.before_fall
 
+    def _check_lifetime(
+        self, status: str | None, lifetime_kwh: float | None, power_w: float | None, now: datetime
+    ) -> None:
+        """Issue #202: the session's energy is at least what the charger's
+        lifetime counter says (LifetimeFloor)."""
+        if status is None or status.startswith(_STATUS_UNREADABLE):
+            return
+        data = self.data
+        floor = self._lifetime_floor.update(
+            lifetime_kwh, data.session_kwh, power_w, now, status not in _STATUS_NO_CAR
+        )
+        data.lifetime_anchor = self._lifetime_floor.anchor
+        if floor is not None and data.session_kwh is not None and floor > data.session_kwh:
+            self._session_energy.raise_to(floor)
+            data.session_kwh = floor
+
     async def _async_update(self, _now: datetime | None = None) -> None:
         self._update()
         for listener in list(self._listeners):
@@ -805,6 +896,9 @@ class ChargerTracker:
         self._follow_energy(energy_entity_id if charger_type == CHARGER_TYPE_EASEE else None)
         energy = _energy_kwh(hass.states.get(energy_entity_id or ""))
         self._update_session(charger_type, status, energy, power_w, now)
+        if charger_type == CHARGER_TYPE_EASEE:
+            lifetime = _energy_kwh(hass.states.get(ids.get(CHARGER_ROLE_LIFETIME_ENERGY, "")))
+            self._check_lifetime(status, lifetime, power_w, now)
         # Issue #206: km per kWh and the daily limit are the car's.
         car = get_car_sessions(self.entry.entry_id).current_car(self.entry, self.charger_id)
         data.km = km_charged(data.session_kwh, car.km_per_kwh if car else DEFAULT_KM_PER_KWH)
@@ -1035,6 +1129,7 @@ PwM_CHARGER_DATA_SENSORS: list[ChargerDataSensorDescription] = [
             "ended_session_energy_kwh": data.ended_kwh,
             "earlier_session_energy_kwh": round(data.earlier_session_kwh, 3),
             "energy_before_fall": list(data.before_fall) if data.before_fall else None,
+            "lifetime_anchor": list(data.lifetime_anchor) if data.lifetime_anchor else None,
             "session_end": data.session_end.isoformat() if data.session_end else None,
             "session_cost": data.session_cost.total(data.session_kwh) if data.session_cost else None,
             # For the restart: all that is booked, also when the cost isn't
@@ -1103,7 +1198,8 @@ class PwMngtChargerDataSensor(RestoreEntity, SensorEntity):
                     _float(last_state.attributes.get("reported_session_energy_kwh")),
                     _float(last_state.attributes.get("session_energy_kwh")),
                     _float(last_state.attributes.get("earlier_session_energy_kwh")),
-                    _before_fall(last_state.attributes.get("energy_before_fall")),
+                    _float_pair(last_state.attributes.get("energy_before_fall")),
+                    _float_pair(last_state.attributes.get("lifetime_anchor")),
                 )
                 attributes = last_state.attributes
                 self._tracker.restore_ended_energy(_float(attributes.get("ended_session_energy_kwh")))
